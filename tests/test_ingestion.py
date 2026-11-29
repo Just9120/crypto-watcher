@@ -45,14 +45,50 @@ async def test_tiered_scope_promotes_and_retires_only_fast_timeframes(store, mon
             f"{candidate}/{tf}" for tf in ("5m", "15m")
         }
         assert {"spot/BTCUSDT/1m", "spot/LINKUSDT/3m"} <= radar.streams
+        base_sessions = dict(radar._sessions)
         followed.add(candidate)
         await radar.reconcile(settings)
         assert {f"{candidate}/1m", f"{candidate}/3m"} <= radar.streams
         assert f"{candidate}/1m" in radar._pending
+        assert radar._groups["linear:auto:0"] == (f"{candidate}/1m", f"{candidate}/3m")
+        assert all(radar._sessions[name] is task for name, task in base_sessions.items())
         followed.clear()
         await radar.reconcile(settings)
         assert f"{candidate}/1m" not in radar._pending
         assert f"{candidate}/5m" in radar.streams
+        assert radar._sessions == base_sessions
+    finally:
+        await radar.close()
+
+
+async def test_fast_watchlist_overflow_preserves_global_streams_and_owner_list(store, monkeypatch):
+    radar = BybitRadar(store)
+    keys = []
+    for i in range(18):
+        symbol = f"COIN{i:02d}USDT"
+        instrument, _ = classify("spot", metadata(symbol=symbol))
+        assert instrument is not None
+        keys.append(instrument.key)
+        radar.instruments[instrument.key] = instrument
+        radar.tickers[instrument.key] = {"turnover24h": "2000000", "lastPrice": "100"}
+
+    async def held_session(*args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(radar, "_session", held_session)
+    before = store.snapshot()
+    store.update(before.revision, before.settings.changed(watchlist=tuple(keys)))
+    owner = store.snapshot()
+    try:
+        await radar.reconcile(owner.settings)
+        radar.persist_diagnostics()
+        assert len(radar.streams) == 18 * 2 + 16 * 2
+        assert {f"{keys[-1]}/{tf}" for tf in ("5m", "15m")} <= radar.streams
+        assert store.get_runtime("ingestion")["timeframe_profile"] == {
+            "fast_instruments": 16,
+            "watchlist_without_fast": 2,
+        }
+        assert store.snapshot() == owner
     finally:
         await radar.close()
 

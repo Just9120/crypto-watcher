@@ -141,6 +141,7 @@ class BybitRadar(BybitREST):
         self._scope_revision: int | None = None
         self.followed_instruments: Callable[[], set[str]] | None = None
         self._scope_followed: frozenset[str] = frozenset()
+        self._fast_watchlist_overflow = 0
         self._scope_lock = asyncio.Lock()
         self._manager_failures: dict[str, Any] = {"count": 0}
         self._work_timing = {
@@ -381,26 +382,45 @@ class BybitRadar(BybitREST):
     def _requested_streams(
         self, active: list[Instrument], settings: OwnerSettings, followed: frozenset[str]
     ) -> set[str]:
+        base, automatic = self._scope_layers(active, settings, followed)
+        return base | automatic
+
+    @staticmethod
+    def _scope_layers(
+        active: list[Instrument], settings: OwnerSettings, followed: frozenset[str]
+    ) -> tuple[set[str], set[str]]:
         eligible = {instrument.key for instrument in active}
         majors = (f"{market}/{symbol}" for market in ("spot", "linear") for symbol in MAJOR_SYMBOLS)
         pinned = [key for key in dict.fromkeys((*majors, *settings.instruments())) if key in eligible]
-        fast = set(pinned[:PINNED_FAST_LIMIT])
-        fast.update(sorted((followed & eligible) - fast)[:AUTO_FAST_LIMIT])
-        return {f"{key}/{tf}" for key in eligible for tf in (TIMEFRAMES if key in fast else BASE_TIMEFRAMES)}
+        fixed = set(pinned[:PINNED_FAST_LIMIT])
+        base = {f"{key}/{tf}" for key in eligible for tf in (TIMEFRAMES if key in fixed else BASE_TIMEFRAMES)}
+        automatic = {
+            f"{key}/{tf}"
+            for key in sorted((followed & eligible) - fixed)[:AUTO_FAST_LIMIT]
+            for tf in ("1m", "3m")
+        }
+        return base, automatic
 
     async def _reconcile(self, settings: OwnerSettings) -> None:
         active, _ = active_instruments(self.instruments, self.tickers, settings)
         followed = frozenset(self.followed_instruments()) if self.followed_instruments else frozenset()
-        new_streams = self._requested_streams(active, settings, followed)
+        base, automatic = self._scope_layers(active, settings, followed)
+        new_streams = base | automatic
+        self._fast_watchlist_overflow = sum(
+            f"{key}/5m" in base and f"{key}/1m" not in new_streams for key in settings.instruments()
+        )
         current = self.store.snapshot()
         self._scope_revision = current.revision if settings == current.settings else None
         new_groups: dict[str, tuple[str, ...]] = {}
         for market in ("spot", "linear"):
-            new_groups.update(
-                _subscription_groups(
-                    market, {s for s in new_streams if s.startswith(market + "/")}, self._groups
+            # Auto rotation owns separate sockets and leaves the base sessions intact.
+            for label, layer in ((market, base), (f"{market}:auto", automatic)):
+                previous = {
+                    key: group for key, group in self._groups.items() if key.rsplit(":", 1)[0] == label
+                }
+                new_groups.update(
+                    _subscription_groups(label, {s for s in layer if s.startswith(market + "/")}, previous)
                 )
-            )
         if new_streams == self.streams and new_groups == self._groups and self.scope_synced():
             self._scope_followed = followed
             return
@@ -1240,6 +1260,10 @@ class BybitRadar(BybitREST):
                     for name, value in self.connections.items()
                 },
                 "active_streams": len(self.streams),
+                "timeframe_profile": {
+                    "fast_instruments": sum(stream.endswith("/1m") for stream in self.streams),
+                    "watchlist_without_fast": self._fast_watchlist_overflow,
+                },
                 "confirmed_sources": self.confirmed_source_diagnostic(self.server_now()),
                 "startup_recovered_buckets": sorted("/".join(bucket) for bucket in self._recovered_buckets),
                 "bootstrap_pending_streams": len(self.streams - self.sources.windows.keys()),

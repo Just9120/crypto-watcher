@@ -277,6 +277,14 @@ def source_summary(snapshot: Snapshot, ingestion: dict[str, Any], now: float) ->
             f"Источник: {amount(ingestion['active_streams'])} потоков инструмент/рынок/TF; "
             + (f"сводка {amount(round(max(age, 0), 1))} с назад" if fresh else "сводка устарела")
         )
+        profile = ingestion.get("timeframe_profile")
+        if isinstance(profile, dict):
+            result.append(
+                f"5m/15m по выбранному охвату. 1m/3m: {amount(profile.get('fast_instruments'))} инструментов."
+            )
+            if profile.get("watchlist_without_fast"):
+                count = amount(profile["watchlist_without_fast"])
+                result.append(f"Лимит 1m/3m: {count} инструментов из списка наблюдаются только на 5m/15m.")
         result.append(
             f"Пробелы: {amount(ingestion.get('historical_gaps_pending'))}; "
             f"заблокировано: {amount(ingestion.get('blocked_streams'))}; "
