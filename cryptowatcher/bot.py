@@ -238,6 +238,7 @@ class Controller:
                             "detector_input": False,
                         },
                     ),
+                    condition_independent_callbacks=True,
                     commit=commit,
                 )
 

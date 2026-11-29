@@ -543,6 +543,7 @@ class EventEngine:
         source_context: dict[str, Any] | None = None,
         enrichment: dict[str, Any] | None = None,
         context_provider: Callable[[], tuple[dict[str, Any], dict[str, Any]]] | None = None,
+        condition_independent_callbacks: bool = False,
         commit: bool = True,
     ) -> None:
         if type(commit) is not bool or not commit and not self.store.db.in_transaction:
@@ -567,6 +568,8 @@ class EventEngine:
                 )
             except Exception as exc:
                 outputs.append((family, exc))  # One family never hides another family's observation.
+        # Only callbacks with no condition reads or writes may share the batch.
+        callback_boundary = nullcontext if condition_independent_callbacks else exposed_conditions
         with self.store.db if commit else nullcontext(), condition_batch(self.history, stream):
             self._close_due(now_ms, instrument)
             for namespace in ("historical-active", "suppressed-active"):
@@ -709,7 +712,7 @@ class EventEngine:
                             continue
                     if context_provider is not None:
                         # Only meaningful updates freeze context and admit downstream work.
-                        with exposed_conditions(self.history):
+                        with callback_boundary(self.history):
                             source_context, enrichment = context_provider()
                         context_provider = None
                     if episode is None:
@@ -879,7 +882,7 @@ class EventEngine:
                         )
                     self.history.version("episode", episode)
                     if self.on_event is not None:
-                        with exposed_conditions(self.history):
+                        with callback_boundary(self.history):
                             self.on_event(
                                 event
                             )  # Source, episode and all consumer intents share the transaction.
