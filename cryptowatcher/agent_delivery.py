@@ -8,9 +8,10 @@ import hmac
 import json
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
 import httpx
@@ -69,6 +70,9 @@ class AgentConfig:
 
 
 class AgentDelivery:
+    BATCH_LIMIT = 16
+    BATCH_WALL_SECONDS = 0.35
+
     def __init__(
         self, store: Store, client: httpx.AsyncClient | None, config: AgentConfig | None = None
     ) -> None:
@@ -122,6 +126,12 @@ class AgentDelivery:
         )
         previous = self.history.get(key)
         due = previous["due_ms"] if previous else now + (0 if historical or replay else 2000)
+        if previous:
+            for index in (
+                f"agent:intent-due:{due:016d}:{identity(key)}",
+                self._due_key("intent", due, identity(key), previous["historical"]),
+            ):
+                self.history.delete(index)
         value = {
             "event_id": event["event_id"],
             "event_revision": event["revision"],
@@ -132,7 +142,40 @@ class AgentDelivery:
             "replay": replay,
         }
         self.history.put(key, value)
-        self.history.put(f"agent:intent-due:{due:016d}:{identity(key)}", {"key": key})
+        self.history.put(self._due_key("intent", due, identity(key), historical), {"key": key})
+
+    @staticmethod
+    def _due_key(queue: str, due: int, identifier: str, historical: bool) -> str:
+        priority = "history" if historical else "live"
+        return f"agent:{queue}-due:{priority}:{due:016d}:{identifier}"
+
+    def _upgrade_due(self, queue: str) -> None:
+        """Bounded, additive index transition; frozen payloads and retry times stay intact."""
+        prefix = f"agent:{queue}-due:"
+        with self.store.db:
+            for key, binding in self.history.items(prefix, self.BATCH_LIMIT):
+                if not key[len(prefix) : len(prefix) + 1].isdigit():
+                    break
+                due, identifier = key[len(prefix) :].split(":", 1)
+                record = self.history.get(
+                    binding["key"] if queue == "intent" else "agent:outbox:" + binding["delivery_id"]
+                )
+                if record is not None:
+                    historical = (
+                        record["historical"]
+                        if queue == "intent"
+                        else record["kind"] == "HISTORICAL_OUTCOME_UPDATE"
+                    )
+                    self.history.put(self._due_key(queue, int(due), identifier, historical), binding)
+                self.history.delete(key)
+
+    def _next_due(self, queue: str, now: int) -> tuple[str, dict[str, Any]] | None:
+        for priority in ("live", "history"):
+            prefix = f"agent:{queue}-due:{priority}:"
+            pending = self.history.items(prefix, 1)
+            if pending and int(pending[0][0][len(prefix) :].split(":", 1)[0]) <= now:
+                return pending[0]
+        return None
 
     def admit(self, event: dict[str, Any]) -> None:
         if self.enabled() and event["live"]:
@@ -182,7 +225,8 @@ class AgentDelivery:
         }
 
     def _freeze(self, now: int) -> None:
-        for due_key, binding in self.history.items("agent:intent-due:", 1):
+        pending = self._next_due("intent", now)
+        for due_key, binding in [pending] if pending is not None else []:
             key = binding["key"]
             intent = self.history.get(key)
             if intent is None:
@@ -259,7 +303,7 @@ class AgentDelivery:
                     self.history.put("agent:outbox:" + delivery_id, record)
                     if state == "PENDING":
                         self.history.put(
-                            f"agent:send-due:{now:016d}:{delivery_id}", {"delivery_id": delivery_id}
+                            self._due_key("send", now, delivery_id, historical), {"delivery_id": delivery_id}
                         )
                 self.history.delete(key)
                 self.history.delete(due_key)
@@ -276,153 +320,176 @@ class AgentDelivery:
                     record.update(state="PENDING", reason=None, next_ms=now)
                     self.history.put("agent:outbox:" + record["delivery_id"], record)
                     self.history.put(
-                        f"agent:send-due:{now:016d}:{record['delivery_id']}",
+                        self._due_key(
+                            "send", now, record["delivery_id"], record["kind"] == "HISTORICAL_OUTCOME_UPDATE"
+                        ),
                         {"delivery_id": record["delivery_id"]},
                     )
                     count += 1
             self.history.put("agent:target", {"state": "READY", "at_ms": now, "reason": "OWNER_RETRY"})
         return count
 
-    async def work(self, now: int) -> None:
+    async def work(self, now: int, *, clock: Callable[[], int] | None = None) -> None:
         if not self.enabled() or self.config.state != "READY" or self.lock.locked() or self.client is None:
             return
         if self.history.get("agent:target", {}).get("state") == "BLOCKED":
             return
         async with self.lock:
-            self._freeze(now)
-            pending = self.history.items("agent:send-due:", 1)
-            if not pending:
-                return
-            due_key, binding = pending[0]
-            record = self.history.get("agent:outbox:" + binding["delivery_id"])
-            if record is None:
-                with self.store.db:
-                    self.history.delete(due_key)
-                return
-            if record["next_ms"] > now:
-                return
-            if record["kind"] != "HISTORICAL_OUTCOME_UPDATE" and (
-                now > record["expires_ms"] or record["settings_revision"] != self.store.snapshot().revision
-            ):
-                with self.store.db:
-                    record.update(state="SUPERSEDED", reason="EXPIRED_OR_SETTINGS_CHANGED")
-                    self.history.put("agent:outbox:" + record["delivery_id"], record)
-                    self.history.delete(due_key)
-                    intent = record["intent"]
-                    event = self.history.get(f"event:{intent['event_id']}:{intent['event_revision']:010d}")
-                    self._intent(intent["episode"], event, now, intent["outcomes"], replay=True)
-                return
-            body = record["body"].encode("utf-8")
-            if hashlib.sha256(body).hexdigest() != record["body_sha256"]:
-                raise StateError("Immutable agent body digest mismatch")
-            headers = {
-                "Content-Type": "application/json",
-                "x-cryptowatcher-signature": hmac.new(
-                    self.config.secret.encode("utf-8"), body, hashlib.sha256
-                ).hexdigest(),
-            }
-            if self.config.access_id:
-                headers.update(
-                    {
-                        "CF-Access-Client-Id": self.config.access_id,
-                        "CF-Access-Client-Secret": self.config.access_secret,
-                    }
-                )
-            with self.store.db:
-                if record["state"] == "IN_FLIGHT":
-                    self.history.put(
-                        f"agent:attempt:{record['delivery_id']}:{record['attempts']:010d}",
-                        {
-                            "at_ms": now,
-                            "attempt": record["attempts"],
-                            "state": "AMBIGUOUS_ACK",
-                            "reason": "INTERRUPTED_IN_FLIGHT",
-                            "body_sha256": record["body_sha256"],
-                        },
-                    )
-                record.update(state="IN_FLIGHT", attempts=record["attempts"] + 1)
-                self.history.put("agent:outbox:" + record["delivery_id"], record)
-            status, acknowledged, retry_after = None, False, 0
-            try:
-                # Shared client receives these secrets only on this qualified request.
-                async with asyncio.timeout(12):
-                    async with self.client.stream(
-                        "POST",
-                        self.config.url,
-                        content=body,
-                        headers=headers,
-                        timeout=12,
-                        follow_redirects=False,
-                    ) as response:
-                        status = response.status_code
-                        raw_retry = response.headers.get("Retry-After", "")
-                        if status == 429:
-                            if raw_retry.isdecimal() and len(raw_retry) < 10:
-                                retry_after = int(raw_retry)
-                            else:
-                                try:
-                                    retry_at = parsedate_to_datetime(raw_retry)
-                                    if retry_at.utcoffset() is not None:
-                                        retry_after = max(0, int(retry_at.timestamp() - now / 1000))
-                                except (ValueError, TypeError, OverflowError):
-                                    pass
-                        raw_body = bytearray()
-                        if status == 200:
-                            async for chunk in response.aiter_bytes():
-                                if len(raw_body) + len(chunk) > 4096:
-                                    raise ValueError("Oversized acknowledgement")
-                                raw_body.extend(chunk)
-                if status == 200:
-                    ack = json.loads(raw_body)
-                    acknowledged = (
-                        isinstance(ack, dict)
-                        and ack.get("event_id") == record["event_id"]
-                        and type(ack.get("revision")) is int
-                        and ack["revision"] == record["revision"]
-                        and re.fullmatch(r"[0-9a-f]{64}", str(ack.get("receipt_id", ""))) is not None
-                        and ack.get("trading_authorized") is False
-                        and ack.get("model_invoked") is False
-                    )
-            except (httpx.HTTPError, ValueError, TimeoutError):
-                pass  # Errors/response bodies may contain secrets; persist only classifications.
+            started = time.monotonic()
+            self._upgrade_due("intent")
+            self._upgrade_due("send")
+            for _ in range(self.BATCH_LIMIT):
+                if time.monotonic() - started >= self.BATCH_WALL_SECONDS:
+                    break
+                current = clock() if clock is not None else now
+                self._freeze(current)
+                pending = self._next_due("send", current)
+                if pending is None:
+                    break
+                await self._send(current, *pending, clock=clock)
+                if self.history.get("agent:target", {}).get("state") == "BLOCKED":
+                    break
+                await asyncio.sleep(0)
+
+    async def _send(
+        self, now: int, due_key: str, binding: dict[str, Any], *, clock: Callable[[], int] | None = None
+    ) -> None:
+        # Called with the consumer lock held. HTTP remains outside SQLite transactions.
+        assert self.client is not None
+        record = self.history.get("agent:outbox:" + binding["delivery_id"])
+        if record is None:
             with self.store.db:
                 self.history.delete(due_key)
-                record["state"] = (
-                    "DELIVERED"
-                    if acknowledged
-                    else "BLOCKED"
-                    if (status is not None and 300 <= status < 500 and status not in (408, 425, 429))
-                    else "PENDING"
-                )
-                record["reason"] = (
-                    None if acknowledged else "AMBIGUOUS_ACK" if status in (None, 200) else f"HTTP_{status}"
-                )
-                attempt = {
-                    "at_ms": now,
-                    "attempt": record["attempts"],
-                    "state": record["state"],
-                    "reason": record["reason"],
-                    "body_sha256": record["body_sha256"],
-                }
-                self.history.put(f"agent:attempt:{record['delivery_id']}:{record['attempts']:010d}", attempt)
-                if acknowledged and record["kind"] != "HISTORICAL_OUTCOME_UPDATE":
-                    previous = self.history.get("agent:successful:" + record["episode_id"], {})
-                    if previous.get("episode_revision", 0) <= record["intent"]["episode"]["revision"]:
-                        self.history.put(
-                            "agent:successful:" + record["episode_id"],
-                            {**record["notice"], "episode_revision": record["intent"]["episode"]["revision"]},
-                        )
-                if record["state"] == "PENDING":
-                    delay = max(retry_after, min(300, 2 ** min(record["attempts"] - 1, 9)))
-                    record["next_ms"] = now + delay * 1000
-                    self.history.put(
-                        f"agent:send-due:{record['next_ms']:016d}:{record['delivery_id']}",
-                        {"delivery_id": record["delivery_id"]},
-                    )
+            return
+        if record["next_ms"] > now:
+            return
+        if record["kind"] != "HISTORICAL_OUTCOME_UPDATE" and (
+            now > record["expires_ms"] or record["settings_revision"] != self.store.snapshot().revision
+        ):
+            with self.store.db:
+                record.update(state="SUPERSEDED", reason="EXPIRED_OR_SETTINGS_CHANGED")
                 self.history.put("agent:outbox:" + record["delivery_id"], record)
+                self.history.delete(due_key)
+                intent = record["intent"]
+                event = self.history.get(f"event:{intent['event_id']}:{intent['event_revision']:010d}")
+                self._intent(intent["episode"], event, now, intent["outcomes"], replay=True)
+            return
+        body = record["body"].encode("utf-8")
+        if hashlib.sha256(body).hexdigest() != record["body_sha256"]:
+            raise StateError("Immutable agent body digest mismatch")
+        headers = {
+            "Content-Type": "application/json",
+            "x-cryptowatcher-signature": hmac.new(
+                self.config.secret.encode("utf-8"), body, hashlib.sha256
+            ).hexdigest(),
+        }
+        if self.config.access_id:
+            headers.update(
+                {
+                    "CF-Access-Client-Id": self.config.access_id,
+                    "CF-Access-Client-Secret": self.config.access_secret,
+                }
+            )
+        with self.store.db:
+            if record["state"] == "IN_FLIGHT":
                 self.history.put(
-                    "agent:target", {"state": record["state"], "reason": record["reason"], "at_ms": now}
+                    f"agent:attempt:{record['delivery_id']}:{record['attempts']:010d}",
+                    {
+                        "at_ms": now,
+                        "attempt": record["attempts"],
+                        "state": "AMBIGUOUS_ACK",
+                        "reason": "INTERRUPTED_IN_FLIGHT",
+                        "body_sha256": record["body_sha256"],
+                    },
                 )
+            record.update(state="IN_FLIGHT", attempts=record["attempts"] + 1)
+            self.history.put("agent:outbox:" + record["delivery_id"], record)
+        status, acknowledged, retry_after = None, False, 0
+        try:
+            # Shared client receives these secrets only on this qualified request.
+            async with asyncio.timeout(12):
+                async with self.client.stream(
+                    "POST",
+                    self.config.url,
+                    content=body,
+                    headers=headers,
+                    timeout=12,
+                    follow_redirects=False,
+                ) as response:
+                    status = response.status_code
+                    raw_retry = response.headers.get("Retry-After", "")
+                    if status == 429:
+                        if raw_retry.isdecimal() and len(raw_retry) < 10:
+                            retry_after = int(raw_retry)
+                        else:
+                            try:
+                                retry_at = parsedate_to_datetime(raw_retry)
+                                if retry_at.utcoffset() is not None:
+                                    retry_after = max(0, int(retry_at.timestamp() - now / 1000))
+                            except (ValueError, TypeError, OverflowError):
+                                pass
+                    raw_body = bytearray()
+                    if status == 200:
+                        async for chunk in response.aiter_bytes():
+                            if len(raw_body) + len(chunk) > 4096:
+                                raise ValueError("Oversized acknowledgement")
+                            raw_body.extend(chunk)
+            if status == 200:
+                ack = json.loads(raw_body)
+                acknowledged = (
+                    isinstance(ack, dict)
+                    and ack.get("event_id") == record["event_id"]
+                    and type(ack.get("revision")) is int
+                    and ack["revision"] == record["revision"]
+                    and re.fullmatch(r"[0-9a-f]{64}", str(ack.get("receipt_id", ""))) is not None
+                    and ack.get("trading_authorized") is False
+                    and ack.get("model_invoked") is False
+                )
+        except (httpx.HTTPError, ValueError, TimeoutError):
+            pass  # Errors/response bodies may contain secrets; persist only classifications.
+        with self.store.db:
+            self.history.delete(due_key)
+            record["state"] = (
+                "DELIVERED"
+                if acknowledged
+                else "BLOCKED"
+                if (status is not None and 300 <= status < 500 and status not in (408, 425, 429))
+                else "PENDING"
+            )
+            record["reason"] = (
+                None if acknowledged else "AMBIGUOUS_ACK" if status in (None, 200) else f"HTTP_{status}"
+            )
+            attempt = {
+                "at_ms": clock() if clock is not None else now,
+                "attempt": record["attempts"],
+                "state": record["state"],
+                "reason": record["reason"],
+                "body_sha256": record["body_sha256"],
+            }
+            self.history.put(f"agent:attempt:{record['delivery_id']}:{record['attempts']:010d}", attempt)
+            if acknowledged and record["kind"] != "HISTORICAL_OUTCOME_UPDATE":
+                previous = self.history.get("agent:successful:" + record["episode_id"], {})
+                if previous.get("episode_revision", 0) <= record["intent"]["episode"]["revision"]:
+                    self.history.put(
+                        "agent:successful:" + record["episode_id"],
+                        {**record["notice"], "episode_revision": record["intent"]["episode"]["revision"]},
+                    )
+            if record["state"] == "PENDING":
+                delay = max(retry_after, min(300, 2 ** min(record["attempts"] - 1, 9)))
+                record["next_ms"] = now + delay * 1000
+                self.history.put(
+                    self._due_key(
+                        "send",
+                        record["next_ms"],
+                        record["delivery_id"],
+                        record["kind"] == "HISTORICAL_OUTCOME_UPDATE",
+                    ),
+                    {"delivery_id": record["delivery_id"]},
+                )
+            self.history.put("agent:outbox:" + record["delivery_id"], record)
+            self.history.put(
+                "agent:target", {"state": record["state"], "reason": record["reason"], "at_ms": now}
+            )
 
     def diagnostics(self) -> dict[str, Any]:
         start = PREFIX + "agent:outbox:"

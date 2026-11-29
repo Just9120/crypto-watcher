@@ -797,8 +797,10 @@ class Controller:
             return  # Establish exchange clock after restart before deciding pending expiry.
         self.engine.tick(now_ms)
         await self.delivery.send_due(context.bot, now_ms, clock=self.market.server_now)
-        self.digest.schedule(self.market.server_now())
-        await self.digest.send_due(context.bot, self.market.server_now())
+        pending_live = self.history.items("pending:telegram:", 1)
+        if not pending_live or int(pending_live[0][0].split(":")[2]) > self.market.server_now():
+            self.digest.schedule(self.market.server_now())
+            await self.digest.send_due(context.bot, self.market.server_now())
 
     async def analytics_job(self, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not isinstance(self.market, BybitRadar) or self.recovery is None:
@@ -1089,7 +1091,7 @@ class Controller:
         if now <= 0:
             return
         try:
-            await self.agent.work(now)
+            await self.agent.work(now, clock=self.market.server_now)
         except Exception as exc:
             self.agent._diagnostic("FAILED_" + type(exc).__name__, now)
             logger.error("Optional agent delivery failure: %s", type(exc).__name__)
