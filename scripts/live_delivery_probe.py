@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import os
 import resource
 import signal
 import sys
@@ -74,6 +75,7 @@ async def case():
             TELEGRAM_BOT_TOKEN="100002:fixture_no_credentials_123456789",
             DATABASE_FILE=str(PATH),
             STATE_FILE=str(WORK / "unused.json"),
+            SOURCE_REVISION=os.environ["SOURCE_REVISION"],
         )
     )
     store = Store(PATH, infra.owner_id)
@@ -285,6 +287,7 @@ async def case():
             origins_preserved &= outcome["window_start_ms"] == origin["reference_time_ms"]
         result = dict(
             schema="cryptowatcher.live-delivery-probe.v1",
+            source_revision=infra.source_revision,
             offered_sha256=ingress_hash.hexdigest(),
             before_second=before_second,
             pool_checkpoints=pool_checkpoints,
