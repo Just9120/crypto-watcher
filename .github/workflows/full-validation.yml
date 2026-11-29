@@ -3,17 +3,22 @@ on:
   workflow_dispatch:
     inputs:
       revision:
-        description: Exact current main SHA, no branch/tag
+        description: Exact source SHA (current main for full regression)
         required: true
         type: string
+      mode:
+        description: Explicitly authorized validation scope; neither mode deploys
+        type: choice
+        default: full
+        options: [full, tiered-radar]
 permissions:
   contents: read
 concurrency:
-  group: cryptowatcher-full-validation
+  group: cryptowatcher-validation-${{ inputs.mode || 'full' }}
   cancel-in-progress: false
 jobs:
   full:
-    if: github.repository == 'Just9120/crypto-watcher' && github.ref == 'refs/heads/main'
+    if: github.repository == 'Just9120/crypto-watcher' && github.ref == 'refs/heads/main' && (inputs.mode == 'full' || inputs.mode == '')
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
@@ -52,5 +57,52 @@ jobs:
             ${{ env.VALIDATION_REPORT }}/*.log
             ${{ env.VALIDATION_REPORT }}/package/manifest.json
             ${{ env.VALIDATION_REPORT }}/package/bundle.sha256
+          retention-days: 14
+          if-no-files-found: warn
+  tiered-radar:
+    if: github.repository == 'Just9120/crypto-watcher' && inputs.mode == 'tiered-radar'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      EXPECTED_REVISION: ${{ inputs.revision }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Verify exact candidate before setup
+        run: |
+          python - <<'PY'
+          import os,re,subprocess
+          revision=os.environ['EXPECTED_REVISION']
+          assert re.fullmatch(r'[0-9a-f]{40}',revision)
+          assert subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()==revision
+          PY
+      - name: Build the candidate runtime; no deployment
+        run: docker build --build-arg SOURCE_REVISION="$EXPECTED_REVISION" --build-arg BUILD_RUN="$GITHUB_RUN_ID" -t cw-live-probe .
+      - name: One bounded tiered-profile replay; test Telegram only
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/cw-live-proof"
+          mkdir "$report"
+          name="cw-live-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          trap 'docker inspect "$name" > "$report/container-final.json" 2>/dev/null || true; docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker create --name "$name" --cpus 2 --memory 4g --memory-swap 4g --pids-limit 128 \
+            --network none --no-healthcheck --read-only --tmpfs /tmp:rw,size=128m \
+            --user "$(id -u):$(id -g)" --env PYTHONPATH=/app \
+            --volume "$PWD/scripts/tiered_radar_probe.py:/probe.py:ro" \
+            --volume "$report:/proof:rw" --entrypoint python cw-live-probe \
+            -B /probe.py --report-directory /proof
+          docker inspect "$name" > "$report/container-before.json"
+          python - "$report/container-before.json" <<'PY'
+          import json,sys
+          config=json.load(open(sys.argv[1]))[0]['HostConfig']
+          assert config['NanoCpus']==2_000_000_000 and config['Memory']==4*1024**3
+          assert config['NetworkMode']=='none' and config['ReadonlyRootfs']
+          PY
+          timeout --signal=TERM --kill-after=10 590 docker start --attach "$name"
+      - name: Preserve bounded probe evidence including failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tiered-radar-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cw-live-proof/*.json
           retention-days: 14
           if-no-files-found: warn
