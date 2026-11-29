@@ -33,12 +33,13 @@ def proof(state, **data):
     out.replace(WORK / "result.json")
 
 
-def candle(end, tf, shock=False):
+def candle(end, tf):
     minutes = int(tf[:-1])
     step = minutes * MIN
-    o, c = (100, 106) if shock else (100, 100)
+    o = 100
+    c = {BASE: 106, BASE + 300_000: 94}.get(end, o)
     return Candle.parse(
-        [end - step, o, max(o, c) + 1, min(o, c) - 1, c, 10, 20000 if shock else 400],
+        [end - step, o, max(o, c) + 1, min(o, c) - 1, c, 10, 20000 if c != o else 400],
         tf,
         "websocket",
         end,
@@ -137,7 +138,7 @@ async def case(*, bootstrap_only=False, warm_start=True):
         )
         count = int(req.url.params["limit"])
         rows = [
-            [str(value) for value in candle(close, tf, shock=close in (BASE, BASE + 300_000)).row()]
+            [str(value) for value in candle(close, tf).row()]
             for close in range(end, max(start, end - count * step), -step)
         ]
         return httpx.Response(200, json={"retCode": 0, "time": now(), "result": {"list": rows}})
@@ -173,18 +174,24 @@ async def case(*, bootstrap_only=False, warm_start=True):
 
         c.outcomes.apply = apply
         observed = {}
+        dispatch_lags = {}
+        synchronous_ms = {}
         offered = {}
         stream_inventory = []
         original_accept = market.accept_message
 
         def accept(market_name, frame, allowed, *, received_ms=None):
+            started = now()
             original_accept(market_name, frame, allowed, received_ms=received_ms)
             tf_topic, symbol = frame["topic"].split(".")[1:]
             stream = f"{market_name}/{symbol}/{tf_topic}m"
             start = frame["data"][0]["start"]
             key = stream, start
             if key in offered and start in market.sources.windows.get(stream, {}):
-                observed[key] = now() - offered[key]
+                finished = now()
+                observed[key] = finished - offered[key]
+                dispatch_lags[key] = started - offered[key]
+                synchronous_ms[key] = finished - started
 
         market.accept_message = accept
         seed_started = time.monotonic()
@@ -320,7 +327,7 @@ async def case(*, bootstrap_only=False, warm_start=True):
                     if stream not in market.streams:
                         excluded_fast_frames += 1
                         continue
-                    v = candle(end, tf, shock=(offset in (0, 300)))
+                    v = candle(end, tf)
                     message = dict(
                         topic=f"kline.{tf[:-1]}.{symbol}",
                         ts=end,
@@ -374,6 +381,20 @@ async def case(*, bootstrap_only=False, warm_start=True):
         telegram_expiry = {}
         telegram_outside = []
         telegram_bursts = {BASE: 0, BASE + 300_000: 0}
+        burst_metrics = {}
+        for observed_at in telegram_bursts:
+            keys = [key for key, due_at in offered.items() if due_at == observed_at]
+            burst_metrics[observed_at] = {
+                "offered": len(keys),
+                "accepted": sum(key in observed for key in keys),
+                "max_dispatch_ms": max(
+                    (dispatch_lags[key] for key in keys if key in dispatch_lags), default=None
+                ),
+                "max_sync_ms": max(
+                    (synchronous_ms[key] for key in keys if key in synchronous_ms), default=None
+                ),
+                "max_source_ms": max((observed[key] for key in keys if key in observed), default=None),
+            }
         for _, record in c.history.items("outbox:telegram:"):
             state = record["state"]
             telegram_states[state] = telegram_states.get(state, 0) + 1
@@ -384,8 +405,13 @@ async def case(*, bootstrap_only=False, warm_start=True):
                 receipt = telegram_acks[record["attempts"][-1]["message_id"]]
                 telegram_lags.append(receipt - event["market_observation_ms"])
                 assert receipt <= event["fresh_until_ms"], "Expired Telegram alert"
-                observed_ms = event["market_observation_ms"]
-                if observed_ms in telegram_bursts and event["timeframe"] == "5m":
+                confirmations = set()
+                for linked_id in record["event_ids"]:
+                    linked_revision = record["event_revisions"][linked_id]
+                    linked = c.history.metadata(f"event:{linked_id}:{linked_revision:010d}")
+                    if linked["timeframe"] == "5m":
+                        confirmations.add(linked["market_observation_ms"])
+                for observed_ms in confirmations & telegram_bursts.keys():
                     telegram_bursts[observed_ms] += 1
                 if not c.episode_pool.selected(event["episode_id"]):
                     telegram_outside.append(event["event_id"])
@@ -417,6 +443,8 @@ async def case(*, bootstrap_only=False, warm_start=True):
             analytics_progress=store.get_runtime("analytics_progress:outcome", {}),
             recovery_state=store.get_runtime("analytics_recovery_worker", {}),
             telegram_5m_by_burst=telegram_bursts,
+            source_by_burst=burst_metrics,
+            ingestion_stage_timing=market._work_timing,
             profile=dict(global_tf=["5m", "15m"], fast_tf=["1m", "3m"], fixed_instruments=16, fast_cap=80),
             accepted=accepted,
             streams=len(market.streams),
