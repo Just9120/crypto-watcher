@@ -1,0 +1,533 @@
+"""One bounded two-market replay. External transports are isolated test doubles."""
+
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+
+from cryptowatcher.bot import Controller
+from cryptowatcher.config import TIMEFRAMES, Infrastructure, OwnerSettings
+from cryptowatcher.ingestion import MAJOR_SYMBOLS, MANAGER_INTERVAL_SECONDS, BybitRadar, topic
+from cryptowatcher.market_storage import enable
+from cryptowatcher.sources import Candle
+from cryptowatcher.storage import Store
+from cryptowatcher.universe import active_instruments, classify
+
+MIN = 60000
+BASE = 1_800_000_000_000
+WORK = Path("/proof")
+PATH = WORK / "case.sqlite3"
+
+
+def proof(state, **data):
+    out = WORK / "result.tmp"
+    out.write_text(json.dumps({"state": state, **data}), encoding="utf-8")
+    out.replace(WORK / "result.json")
+
+
+def candle(end, tf, shock=False):
+    minutes = int(tf[:-1])
+    step = minutes * MIN
+    o, c = (100, 106) if shock else (100, 100)
+    return Candle.parse(
+        [end - step, o, max(o, c) + 1, min(o, c) - 1, c, 10, 20000 if shock else 400],
+        tf,
+        "websocket",
+        end,
+        end,
+    )
+
+
+def metadata(symbol, market):
+    value = dict(
+        symbol=symbol,
+        baseCoin=symbol[:-4],
+        quoteCoin="USDT",
+        status="Trading",
+        symbolType="",
+        priceFilter={"tickSize": "0.01"},
+    )
+    if market == "linear":
+        value.update(contractType="LinearPerpetual", settleCoin="USDT", isPreListing=False)
+    return value
+
+
+class Socket:
+    def __init__(self):
+        self.queue = asyncio.Queue()
+        self.subscribed = set()
+        self.closed = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        await self.close()
+
+    async def close(self):
+        self.closed = True
+        self.subscribed.clear()
+
+    async def send(self, raw):
+        request = json.loads(raw)
+        if request["op"] == "subscribe":
+            self.subscribed.update(request["args"])
+            await self.queue.put(
+                json.dumps(
+                    {
+                        "op": "subscribe",
+                        "req_id": request["req_id"],
+                        "success": True,
+                    }
+                )
+            )
+
+    async def recv(self):
+        return await self.queue.get()
+
+
+async def case(*, bootstrap_only=False, warm_start=True):
+    infra = Infrastructure.from_env(
+        dict(
+            OWNER_USER_ID="100001",
+            EXPECTED_BOT_ID="100002",
+            TELEGRAM_BOT_TOKEN="100002:fixture_no_credentials_123456789",
+            DATABASE_FILE=str(PATH),
+            STATE_FILE=str(WORK / "unused.json"),
+            SOURCE_REVISION=os.environ["SOURCE_REVISION"],
+        )
+    )
+    store = Store(PATH, infra.owner_id)
+    store.initialize(OwnerSettings())
+    enable(store.db)
+    store.bounded = True
+    wall = [None]
+    clock = [BASE - 1]
+
+    def now():
+        return clock[0] if wall[0] is None else BASE + int((time.monotonic() - wall[0]) * 1000)
+
+    store.clock_ms = now
+    telegram_acks = {}
+    ingress_hash = hashlib.sha256()
+    before_second = {}
+    scope_checkpoints = []
+    excluded_fast_frames = 0
+    pool_checkpoints = []
+    due_lags = []
+    offered_count = 0
+
+    def receive(req):
+        assert req.url.path == "/v5/market/kline", f"Unexpected HTTP path: {req.url.path}"
+        tf = req.url.params["interval"] + "m"
+        step = int(tf[:-1]) * MIN
+        start = int(req.url.params.get("start", "0"))
+        end = (
+            min((now() // step) * step, (int(req.url.params["end"]) + 1) // step * step)
+            if "end" in req.url.params
+            else (now() // step) * step
+        )
+        count = int(req.url.params["limit"])
+        rows = [
+            [str(value) for value in candle(close, tf, shock=close in (BASE, BASE + 300_000)).row()]
+            for close in range(end, max(start, end - count * step), -step)
+        ]
+        return httpx.Response(200, json={"retCode": 0, "time": now(), "result": {"list": rows}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as client:
+        market = BybitRadar(store, client)
+        market.server_now = now
+        c = Controller(infra, store, market)
+        c.agent.enable(False)
+        sockets = []
+
+        def connector(url, **_options):
+            socket = Socket()
+            sockets.append((url.rsplit("/", 1)[-1], socket))
+            return socket
+
+        market.connector = connector
+
+        async def telegram_send(*args, **kwargs):
+            assert not store.db.in_transaction
+            message_id = len(telegram_acks) + 1
+            telegram_acks[message_id] = now()
+            return SimpleNamespace(message_id=message_id)
+
+        bot = SimpleNamespace(send_message=telegram_send)
+        ctx = SimpleNamespace(bot=bot)
+        work = c.outcomes.apply
+
+        def apply(job, event, binding, result, at):
+            work(job, event, binding, result, at)
+            if result["state"] == "COMPLETE":
+                due_lags.append(max(0, at - job["due_ms"]))
+
+        c.outcomes.apply = apply
+        observed = {}
+        offered = {}
+        stream_inventory = []
+        original_accept = market.accept_message
+
+        def accept(market_name, frame, allowed, *, received_ms=None):
+            original_accept(market_name, frame, allowed, received_ms=received_ms)
+            tf_topic, symbol = frame["topic"].split(".")[1:]
+            stream = f"{market_name}/{symbol}/{tf_topic}m"
+            start = frame["data"][0]["start"]
+            key = stream, start
+            if key in offered and start in market.sources.windows.get(stream, {}):
+                observed[key] = now() - offered[key]
+
+        market.accept_message = accept
+        seed_started = time.monotonic()
+        for kind in ("spot", "linear"):
+            for i in range(206 if warm_start else 20):
+                symbol = MAJOR_SYMBOLS[i] if i < len(MAJOR_SYMBOLS) else f"SIM{i:03d}USDT"
+                inst, reason = classify(kind, metadata(symbol, kind))
+                assert inst is not None, reason
+                market.instruments[inst.key] = inst
+                market.tickers[inst.key] = {"turnover24h": "2000000", "lastPrice": "100"}
+                stream_inventory.extend((kind, symbol, tf, f"{inst.key}/{tf}") for tf in TIMEFRAMES)
+        owner = store.snapshot()
+        store.update(
+            owner.revision,
+            owner.settings.changed(
+                watchlist=tuple(f"{m}/SIM{i:03d}USDT" for m in ("spot", "linear") for i in range(4, 8))
+            ),
+        )
+        settings = store.snapshot().settings
+        if warm_start:
+            # The burst experiment starts from a saved baseline, like a warm
+            # restart. 856 cold requests at the real 200ms limiter cannot fit
+            # in the 50s setup allowance. New fast streams still use REST.
+            active, _ = active_instruments(market.instruments, market.tickers, settings)
+            for stream in sorted(market._requested_streams(active, settings, frozenset())):
+                tf = stream.rsplit("/", 1)[1]
+                step = int(tf[:-1]) * MIN
+                end = now() // step * step
+                market.sources.put(stream, [candle(end - i * step, tf) for i in range(48)], recovery=True)
+                market.sources.remove_window(stream)
+        await market.reconcile(settings)
+        workers = [asyncio.create_task(market._worker()) for _ in range(4)]
+        try:
+            async with asyncio.timeout(50):
+                while market._pending or market._working or not market.scope_synced():
+                    for worker in workers:
+                        if worker.done():
+                            worker.result()
+                    await asyncio.sleep(0.05)
+        except BaseException as exc:
+            details = {
+                "pending": len(market._pending),
+                "working": len(market._working),
+                "blocked": list(market.sources.blocked.items())[:5],
+                "sockets": {key: value["state"] for key, value in market.connections.items()},
+            }
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            await market.close()
+            store.close()
+            raise RuntimeError(f"Bootstrap failed: {details}") from exc
+        assert not market.sources.blocked
+        assert c.history.count("pending:telegram:") == 0
+        seed_wall = time.monotonic() - seed_started
+        if bootstrap_only:
+            proof(
+                "BOOTSTRAP_PASS",
+                instruments=len(market.instruments),
+                streams=len(market.streams),
+                acknowledged=sum(item["acknowledged"] for item in market.connections.values()),
+                windows=len(market.sources.windows),
+                wall_seconds=seed_wall,
+            )
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            await market.close()
+            store.close()
+            return
+        # Readiness inputs are fixed synthetic discovery/poll evidence. Reconcile,
+        # subscription ACKs, bootstrap and maintenance checks run unchanged.
+        store.put_runtime(
+            "last_poll_status",
+            {
+                "state": "OK",
+                "at": time.time(),
+                "available": len(market.streams),
+                "requested": len(market.streams),
+            },
+        )
+        wall[0] = time.monotonic()
+
+        async def diagnostics(_context):
+            market.persist_diagnostics()
+
+        async def reconcile(_context):
+            await market.reconcile(settings)
+            scope_checkpoints.append(
+                {
+                    "at": now(),
+                    "fast": sum(s.endswith("/1m") for s in market.streams),
+                    "streams": len(market.streams),
+                }
+            )
+
+        async def periodically(callback, interval, first):
+            tick = float(first)
+            while True:
+                await asyncio.sleep(max(0, wall[0] + tick - time.monotonic()))
+                await callback(ctx)
+                tick = max(tick + interval, time.monotonic() - wall[0])
+
+        jobs = [
+            asyncio.create_task(periodically(cb, interval, first))
+            for cb, interval, first in (
+                (c.deliver, 2, 2),
+                (c.analytics_job, 5, 5),
+                (c.repack_job, 1, 3),
+                (c.backfill_job, 1, 4),
+                (diagnostics, 5, 1),
+                (reconcile, MANAGER_INTERVAL_SECONDS, 1),
+            )
+        ]
+        try:
+            for offset in range(0, 421, 60):
+                await asyncio.sleep(max(0, wall[0] + offset - time.monotonic()))
+                if offset == 300:
+                    before_second["telegram"] = c.history.count("pending:telegram:")
+                pool_checkpoints.append({"offset": offset, "selected": len(c.episode_pool.instruments())})
+                end = BASE + offset * 1000
+                # Capture eligibility and routing at the exchange close. A new
+                # subscription gets past data through REST, not a fabricated WS frame.
+                route = {
+                    (kind, name): socket
+                    for kind, socket in sockets
+                    if not socket.closed
+                    for name in socket.subscribed
+                }
+                for kind, symbol, tf, stream in stream_inventory:
+                    if offset % (int(tf[:-1]) * 60):
+                        continue
+                    if stream not in market.streams:
+                        excluded_fast_frames += 1
+                        continue
+                    v = candle(end, tf, shock=(offset in (0, 300)))
+                    message = dict(
+                        topic=f"kline.{tf[:-1]}.{symbol}",
+                        ts=end,
+                        data=[
+                            dict(
+                                interval=tf[:-1],
+                                start=v.start,
+                                end=v.end - 1,
+                                open=v.open,
+                                high=v.high,
+                                low=v.low,
+                                close=v.close,
+                                volume=v.volume,
+                                turnover=v.turnover,
+                                confirm=True,
+                            )
+                        ],
+                    )
+                    ingress_hash.update(
+                        json.dumps([kind, message], sort_keys=True, separators=(",", ":")).encode()
+                    )
+                    offered_count += 1
+                    offered[stream, v.start] = end
+                    socket = route.get((kind, topic(stream)))
+                    if socket is not None:
+                        socket.queue.put_nowait(json.dumps(message))
+            await asyncio.sleep(max(0, wall[0] + 450 - time.monotonic()))
+        finally:
+            for job in [*jobs, *workers]:
+                job.cancel()
+            states = await asyncio.gather(*jobs, *workers, return_exceptions=True)
+            await market.close()
+            for state in states:
+                if isinstance(state, BaseException) and not isinstance(state, asyncio.CancelledError):
+                    raise state
+        accepted = len(observed)
+        lags = list(observed.values())
+        now_ms = now()
+        import resource
+
+        pending = [v for _, v in c.history.items("outcome-job:") if v["state"] != "COMPLETE"]
+        due = [v for v in pending if v["due_ms"] <= now_ms]
+        files = {
+            s: Path(str(PATH) + s).stat().st_size
+            for s in ("", "-wal", "-shm")
+            if Path(str(PATH) + s).exists()
+        }
+        lags.sort()
+        telegram_lags = []
+        telegram_states = {}
+        telegram_expiry = {}
+        telegram_outside = []
+        telegram_bursts = {BASE: 0, BASE + 300_000: 0}
+        for _, record in c.history.items("outbox:telegram:"):
+            state = record["state"]
+            telegram_states[state] = telegram_states.get(state, 0) + 1
+            event_id = record.get("event_id", record["event_ids"][0])
+            revision = record["event_revisions"][event_id]
+            event = c.history.metadata(f"event:{event_id}:{revision:010d}")
+            if state.startswith("DELIVERED"):
+                receipt = telegram_acks[record["attempts"][-1]["message_id"]]
+                telegram_lags.append(receipt - event["market_observation_ms"])
+                assert receipt <= event["fresh_until_ms"], "Expired Telegram alert"
+                observed_ms = event["market_observation_ms"]
+                if observed_ms in telegram_bursts and event["timeframe"] == "5m":
+                    telegram_bursts[observed_ms] += 1
+                if not c.episode_pool.selected(event["episode_id"]):
+                    telegram_outside.append(event["event_id"])
+            elif state == "EXPIRED_LIVE":
+                tf = event["timeframe"]
+                cause = "processing" if event["available_at_ms"] > event["fresh_until_ms"] else "queue"
+                key = tf + ":" + cause
+                telegram_expiry[key] = telegram_expiry.get(key, 0) + 1
+        origins_preserved = True
+        for _, outcome in c.history.items("outcome-head:"):
+            origin = c.history.metadata(f"event:{outcome['event_id']}:{outcome['event_revision']:010d}")
+            origins_preserved &= outcome["window_start_ms"] == origin["reference_time_ms"]
+        result = dict(
+            schema="cryptowatcher.live-delivery-probe.v1",
+            source_revision=infra.source_revision,
+            offered_sha256=ingress_hash.hexdigest(),
+            before_second=before_second,
+            pool_checkpoints=pool_checkpoints,
+            telegram_max_e2e_ms=max(telegram_lags, default=None),
+            telegram_states=telegram_states,
+            telegram_expiry_by_tf_cause=telegram_expiry,
+            telegram_outside_pool=len(telegram_outside),
+            telegram_p95_e2e_ms=sorted(telegram_lags)[int(len(telegram_lags) * 0.95) - 1]
+            if telegram_lags
+            else None,
+            offered=offered_count,
+            excluded_fast_closed_frames=excluded_fast_frames,
+            scope_checkpoints=scope_checkpoints,
+            analytics_progress=store.get_runtime("analytics_progress:outcome", {}),
+            recovery_state=store.get_runtime("analytics_recovery_worker", {}),
+            telegram_5m_by_burst=telegram_bursts,
+            profile=dict(global_tf=["5m", "15m"], fast_tf=["1m", "3m"], fixed_instruments=16, fast_cap=80),
+            accepted=accepted,
+            streams=len(market.streams),
+            seed_seconds=seed_wall,
+            ingress_window_seconds=time.monotonic() - wall[0],
+            max_source_lag_ms=max(lags, default=None),
+            source_p95_ms=lags[int(len(lags) * 0.95) - 1] if lags else None,
+            late_source_streams=market.confirmed_source_diagnostic(now_ms)["late_streams"],
+            complete_due=len(due_lags),
+            max_due_lag_ms=max(due_lags + [now_ms - j["due_ms"] for j in due], default=None),
+            due_remaining=len(due),
+            future_outcomes=len(pending) - len(due),
+            events=c.history.count("event-head:"),
+            telegram_sent=len(telegram_acks),
+            telegram_pending=c.history.count("pending:telegram:"),
+            agent_pending=c.history.count("agent:intent-due:") + c.history.count("agent:send-due:"),
+            pool=dict(store.db.execute("SELECT state,count(*) FROM episode_pool GROUP BY state")),
+            process_cpu_seconds=time.process_time(),
+            peak_rss_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
+            working_files=files,
+        )
+        result["limits"] = dict(
+            cpus=2, memory_bytes=4 * 1024**3, cpu_seconds=450, wall_seconds=510, outer_seconds=600
+        )
+        result["linux_usage"] = usage()
+        checks = dict(
+            all_candles=accepted == offered_count and accepted > 0,
+            fast_bounded=all(x["fast"] <= 80 for x in scope_checkpoints),
+            auto_promoted=bool(scope_checkpoints) and max(x["fast"] for x in scope_checkpoints) > 16,
+            base_scope_retained=all(x["streams"] - 2 * x["fast"] == 824 for x in scope_checkpoints),
+            source_30s=result["max_source_lag_ms"] is not None and result["max_source_lag_ms"] <= 30000,
+            due_60s=bool(due_lags) and not due and result["max_due_lag_ms"] <= 60000,
+            agent_disabled=not c.agent.enabled() and result["agent_pending"] == 0,
+            telegram_live=all(telegram_bursts.values()),
+            telegram_outside_pool=bool(telegram_outside),
+            recovery_executed=result["recovery_state"].get("state") == "OK",
+            origins_preserved=origins_preserved,
+            agent_queue_drains=result["agent_pending"] == 0,
+            telegram_queue_drains=result["telegram_pending"] == 0 and before_second["telegram"] == 0,
+        )
+        result["checks"] = checks
+        result["limitations"] = [
+            "Synthetic closed candles; real SQLite/native runtime; test WebSocket, REST and Telegram adapters only",
+            "No real Bybit Trading Main account or personal advisory acceptance",
+            "Source/due latency gates unchanged; reported delivery latency does not extend freshness",
+            "A single hosted Linux run does not prove shared VPS or 24h stability",
+        ]
+        proof("PASS" if all(checks.values()) else "FAIL", **result)
+        store.close()
+
+
+def usage():
+    values = {}
+    for name in ("cpu.stat", "memory.peak", "memory.events", "io.stat"):
+        path = Path("/sys/fs/cgroup") / name
+        if path.exists():
+            values[name] = path.read_text()
+    proc = Path("/proc/self/io")
+    if proc.exists():
+        values["process_io"] = proc.read_text()
+    return values
+
+
+def deadline(signum, frame):
+    raise TimeoutError("Bounded probe resource deadline")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--report-directory", type=Path, required=True)
+    parser.add_argument(
+        "--bootstrap-only", action="store_true", help="Exercise subscriptions and source warm-up only"
+    )
+    parser.add_argument("--cold", action="store_true", help="Use the small cold-start bootstrap fixture")
+    args = parser.parse_args()
+    if args.cold and not args.bootstrap_only:
+        parser.error("--cold is only supported with --bootstrap-only")
+    WORK = args.report_directory
+    WORK.mkdir(parents=True, exist_ok=True)
+    PATH = WORK / "case.sqlite3"
+    if PATH.exists() or (WORK / "result.json").exists():
+        raise SystemExit("Refusing to overwrite probe evidence")
+    if not args.bootstrap_only:
+        import resource
+
+        signal.signal(signal.SIGALRM, deadline)
+        signal.signal(signal.SIGXCPU, deadline)
+        resource.setrlimit(resource.RLIMIT_CPU, (450, 451))
+        signal.alarm(510)
+    proof("STARTED", limits=dict(cpus=2, memory_bytes=4 * 1024**3, cpu_seconds=450, wall_seconds=510))
+    try:
+        asyncio.run(case(bootstrap_only=args.bootstrap_only, warm_start=not args.cold))
+    except BaseException as exc:
+        proof("ERROR", error=type(exc).__name__, linux_usage=usage())
+        raise
+    finally:
+        if not args.bootstrap_only:
+            signal.alarm(0)
+        removed = []
+        for suffix in ("", "-wal", "-shm"):
+            path = Path(str(PATH) + suffix)
+            if path.exists():
+                path.unlink()
+                removed.append(path.name)
+        target = WORK / "result.json"
+        result = json.loads(target.read_text())
+        result["temporary_database_removed"] = not any(
+            Path(str(PATH) + suffix).exists() for suffix in ("", "-wal", "-shm")
+        )
+        result["removed_files"] = removed
+        proof(result.pop("state"), **result)
+    result = json.loads((WORK / "result.json").read_text())
+    print(json.dumps(result, sort_keys=True))
+    sys.exit(0 if result["state"] in ("PASS", "BOOTSTRAP_PASS") else 1)
