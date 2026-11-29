@@ -22,6 +22,41 @@ from .test_universe import metadata
 NOW = 1_800_000_000_000
 
 
+async def test_tiered_scope_promotes_and_retires_only_fast_timeframes(store, monkeypatch):
+    radar = BybitRadar(store)
+    for market, symbol in (("spot", "BTCUSDT"), ("spot", "LINKUSDT"), ("linear", "LINKUSDT")):
+        row = metadata(symbol=symbol, market=market)
+        instrument, _ = classify(market, row)
+        assert instrument is not None
+        radar.instruments[instrument.key] = instrument
+        radar.tickers[instrument.key] = {"turnover24h": "2000000", "lastPrice": "100"}
+
+    async def held_session(*args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(radar, "_session", held_session)
+    followed = set()
+    radar.followed_instruments = lambda: followed
+    settings = store.snapshot().settings.changed(watchlist=("spot/LINKUSDT",))
+    try:
+        await radar.reconcile(settings)
+        candidate = "linear/LINKUSDT"
+        assert {s for s in radar.streams if s.startswith(candidate + "/")} == {
+            f"{candidate}/{tf}" for tf in ("5m", "15m")
+        }
+        assert {"spot/BTCUSDT/1m", "spot/LINKUSDT/3m"} <= radar.streams
+        followed.add(candidate)
+        await radar.reconcile(settings)
+        assert {f"{candidate}/1m", f"{candidate}/3m"} <= radar.streams
+        assert f"{candidate}/1m" in radar._pending
+        followed.clear()
+        await radar.reconcile(settings)
+        assert f"{candidate}/1m" not in radar._pending
+        assert f"{candidate}/5m" in radar.streams
+    finally:
+        await radar.close()
+
+
 def test_sync_work_timing_keeps_results_failures_and_excludes_unrelated_work(store, monkeypatch):
     radar = BybitRadar(store)
     wall, cpu = [0.0], [0.0]
@@ -718,7 +753,7 @@ def test_subscription_churn_keeps_exact_coverage_market_isolation_and_original_b
 
 
 async def test_universe_prepend_retires_only_partial_socket_and_preserves_other_markets(radar):
-    for i in range(50):
+    for i in range(100):
         item, _ = classify("spot", metadata(f"C{i:03d}USDT"))
         assert item is not None
         radar.instruments[item.key] = item
@@ -744,7 +779,10 @@ async def test_universe_prepend_retires_only_partial_socket_and_preserves_other_
             for name in before
             if name != "spot:2"
         )
-        assert {f"spot/AAUSDT/{tf}" for tf in TIMEFRAMES} <= radar.streams
+        assert {s for s in radar.streams if s.startswith("spot/AAUSDT/")} == {
+            "spot/AAUSDT/5m",
+            "spot/AAUSDT/15m",
+        }
         assert len(radar._pending) <= len(radar.streams)
         await radar.reconcile(OwnerSettings(alert_universe_mode="custom"))
         assert not radar._sessions and not radar.streams and not radar._pending
@@ -1145,7 +1183,7 @@ async def test_snapshot_settings_stay_exact_for_each_market_tf_and_watchlist_coh
     try:
         result = await radar.snapshot(settings)
         assert not result.errors
-        assert len(result.quotes) == result.requested == (8 if mode == "custom" else 24)
+        assert len(result.quotes) == result.requested == (8 if mode == "custom" else 20)
         for stream, quote in result.quotes.items():
             market, symbol, tf = stream.split("/")
             multiplier = (
@@ -1186,10 +1224,10 @@ async def test_snapshot_rederives_after_owner_revision_and_keeps_per_stream_fail
         )
         updated = radar.store.snapshot()
         assert updated.revision == before.revision + 1
-        radar.sources.blocked["spot/ADAUSDT/3m"] = "original_source_error"
+        radar.sources.blocked["spot/ADAUSDT/15m"] = "original_source_error"
         radar.sources.remove_window("linear/ADAUSDT/5m")
         second = await radar.snapshot(updated.settings)
-        assert second.errors["spot/ADAUSDT/3m"] == "original_source_error"
+        assert second.errors["spot/ADAUSDT/15m"] == "original_source_error"
         assert second.errors["linear/ADAUSDT/5m"] == "bootstrap_pending"
         assert second.quotes["spot/ETHUSDT/1m"]["effective_settings"]["price_move_min"] == 2.6
         assert second.quotes["spot/BTCUSDT/1m"]["effective_settings"]["price_move_min"] == 3.25

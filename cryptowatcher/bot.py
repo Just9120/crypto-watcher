@@ -174,6 +174,8 @@ class Controller:
             replay_admission=not isinstance(market, BybitRadar),
         )
         self.episode_pool = EpisodePool(self.outcomes) if isinstance(market, BybitRadar) else None
+        if isinstance(market, BybitRadar) and self.episode_pool is not None:
+            market.followed_instruments = self.episode_pool.instruments
         self.retention = Retention(store)
         self.digest = Digest(store, infrastructure.delivery_chat_id)
         self.analytics_lock = asyncio.Lock()

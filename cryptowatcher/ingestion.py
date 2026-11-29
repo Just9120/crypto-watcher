@@ -32,6 +32,10 @@ from .universe import CLASSIFICATION_VERSION, Instrument, active_instruments, di
 SUBSCRIPTION_BUFFER_MESSAGES = 128
 SUBSCRIPTION_BUFFER_BYTES = 2 * 1024 * 1024
 SUBSCRIPTION_SHARD_TOPICS = 100
+BASE_TIMEFRAMES = ("5m", "15m")
+MAJOR_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT")
+PINNED_FAST_LIMIT = 16
+AUTO_FAST_LIMIT = 64
 SESSION_SHUTDOWN_SECONDS = 15
 MANAGER_INTERVAL_SECONDS = 5
 ObservationCallback = Callable[[str, list[Candle], float, float, int, bool], None]
@@ -135,6 +139,8 @@ class BybitRadar(BybitREST):
         self._recovered_buckets: set[tuple[str, str]] = set()
         self._started = False
         self._scope_revision: int | None = None
+        self.followed_instruments: Callable[[], set[str]] | None = None
+        self._scope_followed: frozenset[str] = frozenset()
         self._scope_lock = asyncio.Lock()
         self._manager_failures: dict[str, Any] = {"count": 0}
         self._work_timing = {
@@ -372,9 +378,20 @@ class BybitRadar(BybitREST):
         async with self._scope_lock:
             await self._reconcile(settings)
 
+    def _requested_streams(
+        self, active: list[Instrument], settings: OwnerSettings, followed: frozenset[str]
+    ) -> set[str]:
+        eligible = {instrument.key for instrument in active}
+        majors = (f"{market}/{symbol}" for market in ("spot", "linear") for symbol in MAJOR_SYMBOLS)
+        pinned = [key for key in dict.fromkeys((*majors, *settings.instruments())) if key in eligible]
+        fast = set(pinned[:PINNED_FAST_LIMIT])
+        fast.update(sorted((followed & eligible) - fast)[:AUTO_FAST_LIMIT])
+        return {f"{key}/{tf}" for key in eligible for tf in (TIMEFRAMES if key in fast else BASE_TIMEFRAMES)}
+
     async def _reconcile(self, settings: OwnerSettings) -> None:
         active, _ = active_instruments(self.instruments, self.tickers, settings)
-        new_streams = {f"{instrument.key}/{tf}" for instrument in active for tf in TIMEFRAMES}
+        followed = frozenset(self.followed_instruments()) if self.followed_instruments else frozenset()
+        new_streams = self._requested_streams(active, settings, followed)
         current = self.store.snapshot()
         self._scope_revision = current.revision if settings == current.settings else None
         new_groups: dict[str, tuple[str, ...]] = {}
@@ -385,6 +402,7 @@ class BybitRadar(BybitREST):
                 )
             )
         if new_streams == self.streams and new_groups == self._groups and self.scope_synced():
+            self._scope_followed = followed
             return
         removed = self.streams - new_streams
         added = new_streams - self.streams
@@ -446,6 +464,7 @@ class BybitRadar(BybitREST):
                     name="ingestion:ws:" + name,
                 )
         self._groups = new_groups
+        self._scope_followed = followed
 
     async def _manager(self) -> None:
         while True:
@@ -480,7 +499,12 @@ class BybitRadar(BybitREST):
         # Metadata/ticker refresh remains owned by the manager, with the same policy.
         while True:
             snapshot = self.store.snapshot()
-            if snapshot.revision != self._scope_revision or not self.scope_synced():
+            followed = frozenset(self.followed_instruments()) if self.followed_instruments else frozenset()
+            if (
+                snapshot.revision != self._scope_revision
+                or followed != self._scope_followed
+                or not self.scope_synced()
+            ):
                 try:
                     await self.reconcile(snapshot.settings)
                     self.market_errors.pop("configuration", None)
@@ -994,6 +1018,7 @@ class BybitRadar(BybitREST):
 
     def _snapshot(self, settings: OwnerSettings) -> RadarResult:
         active, excluded = active_instruments(self.instruments, self.tickers, settings)
+        requested = self._requested_streams(active, settings, self._scope_followed)
         quotes: dict[str, dict[str, Any]] = {}
         errors: dict[str, str] = {}
         now_ms = self.server_now()
@@ -1003,6 +1028,8 @@ class BybitRadar(BybitREST):
             market, symbol = instrument.market, instrument.symbol
             for tf in TIMEFRAMES:
                 stream = f"{instrument.key}/{tf}"
+                if stream not in requested:
+                    continue
                 try:
                     if market in self.market_errors:
                         raise MarketError(self.market_errors[market])
@@ -1068,7 +1095,7 @@ class BybitRadar(BybitREST):
             errors["manager"] = self.market_errors["manager"]
         if "configuration" in self.market_errors:
             errors["configuration"] = self.market_errors["configuration"]
-        return RadarResult(quotes, errors, len(active) * len(TIMEFRAMES))
+        return RadarResult(quotes, errors, len(requested))
 
     def delivery_ready(self, result: RadarResult) -> bool:
         if not self.components_healthy() or {"manager", "configuration"} & self.market_errors.keys():

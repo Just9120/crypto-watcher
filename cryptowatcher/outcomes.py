@@ -414,9 +414,10 @@ class OutcomeWorker:
         read_seconds = time.monotonic() - started
         applied = 0
         completed_lags = []
+        slowest: dict[str, int] | None = None
 
         def apply_prepared(item: Any) -> None:
-            nonlocal applied
+            nonlocal applied, slowest
             job, event, binding, result = item
             # Owner operations or a restarted worker cannot be overwritten by an old read.
             if self.history.get("outcome-job:" + job["outcome_id"]) == job:
@@ -424,13 +425,18 @@ class OutcomeWorker:
                     self.apply(job, event, binding, result, clock())
                 applied += 1
                 if result["state"] == "COMPLETE":
-                    completed_lags.append(
-                        max(
-                            0,
-                            clock()
-                            - job.get("due_ms", event["reference_time_ms"] + job["horizon_min"] * MINUTE),
-                        )
-                    )
+                    due_ms = job.get("due_ms", event["reference_time_ms"] + job["horizon_min"] * MINUTE)
+                    finished_ms = clock()
+                    lag_ms = max(0, finished_ms - due_ms)
+                    completed_lags.append(lag_ms)
+                    if slowest is None or lag_ms > slowest["lag_ms"]:
+                        slowest = {
+                            "lag_ms": lag_ms,
+                            "due_ms": due_ms,
+                            "batch_started_ms": now_ms,
+                            "completed_ms": finished_ms,
+                            "attempts_before_batch": job.get("attempts", 0),
+                        }
 
         await publish(prepared, apply_prepared)
         from .queue_health import completed_batch
@@ -443,6 +449,7 @@ class OutcomeWorker:
             time.monotonic() - started,
             read_seconds=read_seconds,
             timing=timing,
+            slowest=slowest,
         )
         return applied
 
