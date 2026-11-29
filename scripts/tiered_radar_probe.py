@@ -95,7 +95,7 @@ class Socket:
         return await self.queue.get()
 
 
-async def case(*, bootstrap_only=False, warm_start=True):
+async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False):
     infra = Infrastructure.from_env(
         dict(
             OWNER_USER_ID="100001",
@@ -307,7 +307,8 @@ async def case(*, bootstrap_only=False, warm_start=True):
             )
         ]
         try:
-            for offset in range(0, 421, 60):
+            offsets = (0, 60) if first_burst_only else range(0, 421, 60)
+            for offset in offsets:
                 await asyncio.sleep(max(0, wall[0] + offset - time.monotonic()))
                 if offset == 300:
                     before_second["telegram"] = c.history.count("pending:telegram:")
@@ -354,7 +355,8 @@ async def case(*, bootstrap_only=False, warm_start=True):
                     socket = route.get((kind, topic(stream)))
                     if socket is not None:
                         socket.queue.put_nowait(json.dumps(message))
-            await asyncio.sleep(max(0, wall[0] + 450 - time.monotonic()))
+            observation_seconds = 115 if first_burst_only else 450
+            await asyncio.sleep(max(0, wall[0] + observation_seconds - time.monotonic()))
         finally:
             for job in [*jobs, *workers]:
                 job.cancel()
@@ -366,7 +368,11 @@ async def case(*, bootstrap_only=False, warm_start=True):
         accepted = len(observed)
         lags = list(observed.values())
         now_ms = now()
-        import resource
+        peak_rss_bytes = None
+        if sys.platform == "linux":
+            import resource
+
+            peak_rss_bytes = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
 
         pending = [v for _, v in c.history.items("outcome-job:") if v["state"] != "COMPLETE"]
         due = [v for v in pending if v["due_ms"] <= now_ms]
@@ -463,13 +469,22 @@ async def case(*, bootstrap_only=False, warm_start=True):
             agent_pending=c.history.count("agent:intent-due:") + c.history.count("agent:send-due:"),
             pool=dict(store.db.execute("SELECT state,count(*) FROM episode_pool GROUP BY state")),
             process_cpu_seconds=time.process_time(),
-            peak_rss_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
+            peak_rss_bytes=peak_rss_bytes,
             working_files=files,
         )
         result["limits"] = dict(
             cpus=2, memory_bytes=4 * 1024**3, cpu_seconds=450, wall_seconds=510, outer_seconds=600
         )
         result["linux_usage"] = usage()
+        if first_burst_only:
+            result.pop("limits")
+            result["limitations"] = [
+                "Diagnostic only: first 5m/15m burst and next 1m boundary, no two-burst acceptance",
+                "Use stage timings to locate cost. Platform, CPU, disk and memory can differ from Linux CI.",
+            ]
+            proof("DIAGNOSTIC", **result)
+            store.close()
+            return
         checks = dict(
             all_candles=accepted == offered_count and accepted > 0,
             fast_bounded=all(x["fast"] <= 80 for x in scope_checkpoints),
@@ -519,29 +534,41 @@ if __name__ == "__main__":
         "--bootstrap-only", action="store_true", help="Exercise subscriptions and source warm-up only"
     )
     parser.add_argument("--cold", action="store_true", help="Use the small cold-start bootstrap fixture")
+    parser.add_argument(
+        "--first-burst", action="store_true", help="Run a short diagnostic without accepting the profile"
+    )
     args = parser.parse_args()
     if args.cold and not args.bootstrap_only:
         parser.error("--cold is only supported with --bootstrap-only")
+    if args.bootstrap_only and args.first_burst:
+        parser.error("--bootstrap-only and --first-burst are separate diagnostics")
     WORK = args.report_directory
     WORK.mkdir(parents=True, exist_ok=True)
     PATH = WORK / "case.sqlite3"
     if PATH.exists() or (WORK / "result.json").exists():
         raise SystemExit("Refusing to overwrite probe evidence")
-    if not args.bootstrap_only:
+    full_probe = not (args.bootstrap_only or args.first_burst)
+    if full_probe:
         import resource
 
         signal.signal(signal.SIGALRM, deadline)
         signal.signal(signal.SIGXCPU, deadline)
         resource.setrlimit(resource.RLIMIT_CPU, (450, 451))
         signal.alarm(510)
-    proof("STARTED", limits=dict(cpus=2, memory_bytes=4 * 1024**3, cpu_seconds=450, wall_seconds=510))
+    proof("STARTED", full_probe=full_probe)
     try:
-        asyncio.run(case(bootstrap_only=args.bootstrap_only, warm_start=not args.cold))
+        asyncio.run(
+            case(
+                bootstrap_only=args.bootstrap_only,
+                warm_start=not args.cold,
+                first_burst_only=args.first_burst,
+            )
+        )
     except BaseException as exc:
         proof("ERROR", error=type(exc).__name__, linux_usage=usage())
         raise
     finally:
-        if not args.bootstrap_only:
+        if full_probe:
             signal.alarm(0)
         removed = []
         for suffix in ("", "-wal", "-shm"):
@@ -558,4 +585,4 @@ if __name__ == "__main__":
         proof(result.pop("state"), **result)
     result = json.loads((WORK / "result.json").read_text())
     print(json.dumps(result, sort_keys=True))
-    sys.exit(0 if result["state"] in ("PASS", "BOOTSTRAP_PASS") else 1)
+    sys.exit(0 if result["state"] in ("PASS", "BOOTSTRAP_PASS", "DIAGNOSTIC") else 1)
