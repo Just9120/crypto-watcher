@@ -38,16 +38,23 @@ class EpisodePool:
             return
         episode_id = event["episode_id"]
         reference = event["reference_time_ms"]
-        if reference != event["market_observation_ms"]:
-            self.store.db.execute(
-                "UPDATE episode_pool SET strength=MAX(strength,?),fresh_ms=MAX(fresh_ms,?) "
-                "WHERE episode_id=? AND state='WAITING'",
-                (event["strength"], event["fresh_until_ms"], episode_id),
-            )
+        existing = self.store.db.execute(
+            "SELECT state FROM episode_pool WHERE episode_id=?", (episode_id,)
+        ).fetchone()
+        if existing is not None:
+            if existing[0] == "WAITING":
+                self.store.db.execute(
+                    "UPDATE episode_pool SET strength=MAX(strength,?),fresh_ms=MAX(fresh_ms,?) "
+                    "WHERE episode_id=?",
+                    (event["strength"], event["fresh_until_ms"], episode_id),
+                )
             return
         episode = self.history.metadata("episode-head:" + episode_id)
-        if episode is None or episode["origin_event_id"] != event["event_id"]:
+        if episode is None or episode["state"] != "ACTIVE":
             return
+        # A real live observation can continue an episode recovered by REST.
+        # Rank with the fresh observation and calculate from the frozen origin.
+        origin_id = episode["origin_event_id"]
         instrument = f"{event['market_type']}/{event['symbol']}"
         priority = int(instrument in self.store.snapshot().settings.instruments())
         rank = (priority, event["strength"], -reference)
@@ -63,7 +70,7 @@ class EpisodePool:
             "INSERT OR IGNORE INTO episode_pool VALUES(?,?,?,?,?,?,?,?,'WAITING',NULL,NULL)",
             (
                 episode_id,
-                event["event_id"],
+                origin_id,
                 instrument,
                 priority,
                 event["strength"],
@@ -149,7 +156,7 @@ class EpisodePool:
                 if episode is None or episode["state"] != "ACTIVE":
                     db.execute("DELETE FROM episode_pool WHERE episode_id=?", (episode_id,))
                     continue
-                event = self.history.get("event-head:" + event_id)
+                event = self.history.get(f"event:{event_id}:0000000001")
                 if event is None:
                     db.execute("DELETE FROM episode_pool WHERE episode_id=?", (episode_id,))
                     continue

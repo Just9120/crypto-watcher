@@ -860,6 +860,100 @@ async def wait_condition(predicate):
             await asyncio.sleep(0.01)
 
 
+async def test_global_signal_promotes_fast_subscription_and_delivers_without_agent(store, infrastructure):
+    radar = BybitRadar(store)
+    clock = NOW
+    radar.server_now = lambda: clock
+    sockets = []
+
+    def connector(url, **options):
+        socket = Socket()
+        sockets.append((url.rsplit("/", 1)[-1], socket))
+        return socket
+
+    async def rest(path, params):
+        assert path == "/v5/market/kline"
+        tf = params["interval"] + "m"
+        step = int(params["interval"]) * 60_000
+        end = clock // step * step
+        rows = history(tf, count=params["limit"])
+        for row in rows:
+            row[0] += end - NOW
+        return {"time": clock, "result": {"list": rows}}
+
+    def socket_for(market, topic_name):
+        return next(
+            socket
+            for name, socket in sockets
+            if name == market and any(topic_name in request.get("args", []) for request in socket.sent)
+        )
+
+    radar.connector = connector
+    radar._get = rest
+    for market in ("spot", "linear"):
+        instrument, _ = classify(market, metadata("LINKUSDT", market))
+        assert instrument is not None
+        radar.instruments[instrument.key] = instrument
+        radar.tickers[instrument.key] = {"turnover24h": "2000000", "lastPrice": "106"}
+    controller = Controller(infrastructure, store, radar)
+    assert controller.episode_pool is not None
+    assert not controller.agent.enabled()
+    bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=8)))
+    context = SimpleNamespace(bot=bot)
+    recovery = asyncio.create_task(radar._worker())
+    try:
+        settings = store.snapshot().settings
+        await radar.reconcile(settings)
+        assert len(radar.streams) == 4
+        await wait_condition(lambda: radar.scope_synced() and not radar._pending and not radar._working)
+        assert not controller.history.items("pending:telegram:")
+        base_socket = socket_for("spot", "kline.5.LINKUSDT")
+        clock += 300_000
+        broad = message("5m", symbol="LINKUSDT", close="115", high="116")
+        await base_socket.messages.put(json.dumps(broad))
+        await wait_condition(lambda: bool(controller.history.items("pending:telegram:")))
+        clock += 2_001
+        await controller.deliver(context)
+        bot.send_message.assert_awaited_once()
+        assert "LINKUSDT" in bot.send_message.call_args.args[1]
+        assert not controller.history.items("pending:telegram:")
+
+        controller.episode_pool.advance(clock)
+        assert "spot/LINKUSDT" in controller.episode_pool.instruments(), [
+            (event["live"], event["reference_time_ms"], event["market_observation_ms"])
+            for event in controller.history.events()
+        ]
+        obligations = [job for _, job in controller.history.items("outcome-job:")]
+        horizons_by_origin = {}
+        for job in obligations:
+            origin = controller.history.get(f"event:{job['event_id']}:{job['event_revision']:010d}")
+            assert not origin["live"] and origin["reference_time_ms"] == NOW
+            assert job["due_ms"] == NOW + job["horizon_min"] * 60_000
+            horizons_by_origin.setdefault(origin["event_id"], []).append(job["horizon_min"])
+        assert horizons_by_origin and all(
+            sorted(values) == [5, 15, 30, 60] for values in horizons_by_origin.values()
+        )
+        await radar.reconcile(settings)
+        await wait_condition(lambda: radar.scope_synced() and not radar._pending and not radar._working)
+        assert not base_socket.closed
+        assert not controller.history.items("pending:telegram:")
+        fast_socket = socket_for("spot", "kline.1.LINKUSDT")
+        assert fast_socket is not base_socket
+        clock = NOW + 360_000
+        fast = message("1m", symbol="LINKUSDT", start=NOW + 300_000, close="125", high="126")
+        await fast_socket.messages.put(json.dumps(fast))
+        await wait_condition(lambda: bool(controller.history.items("pending:telegram:")))
+        clock += 2_001
+        await controller.deliver(context)
+        assert bot.send_message.await_count == 2
+        assert not controller.history.items("pending:telegram:")
+        assert not controller.history.items("agent:intent:")
+    finally:
+        recovery.cancel()
+        await asyncio.gather(recovery, return_exceptions=True)
+        await radar.close()
+
+
 async def test_acknowledged_resubscribe_after_rejection_and_bounded_batches(radar):
     sockets = []
 

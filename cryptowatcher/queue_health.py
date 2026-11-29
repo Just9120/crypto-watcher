@@ -102,7 +102,7 @@ def completed_batch(
     *,
     read_seconds: float | None = None,
     timing: BatchTiming | None = None,
-    slowest: dict[str, int] | None = None,
+    slowest: dict[str, Any] | None = None,
 ) -> None:
     key = "analytics_progress:" + name
     previous = store.get_runtime(key, {})

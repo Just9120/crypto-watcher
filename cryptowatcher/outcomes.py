@@ -414,7 +414,7 @@ class OutcomeWorker:
         read_seconds = time.monotonic() - started
         applied = 0
         completed_lags = []
-        slowest: dict[str, int] | None = None
+        slowest: dict[str, Any] | None = None
 
         def apply_prepared(item: Any) -> None:
             nonlocal applied, slowest
@@ -435,7 +435,8 @@ class OutcomeWorker:
                             "due_ms": due_ms,
                             "batch_started_ms": now_ms,
                             "completed_ms": finished_ms,
-                            "attempts_before_batch": job.get("attempts", 0),
+                            "state_before_batch": job["state"],
+                            "eligible_for_retry_ms": job["next_attempt_ms"],
                         }
 
         await publish(prepared, apply_prepared)
