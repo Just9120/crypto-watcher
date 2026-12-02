@@ -133,9 +133,11 @@ python -m ruff format .
 
 Canonical entrypoint: `python scripts/checks.py full`; inventory без выполнения:
 `python scripts/checks.py full --plan`. Полный запуск — отдельное поручение владельца,
-не побочный эффект аудита/обычного CI. Новый manual workflow `full-validation.yml`
-доступен только отmain, не вызываетrelease/CD и не получает production credentials.
-Его настройка не означает запуск или успешную полную регрессию.
+поэтому обычный CI его не запускает. Workflow `Full regression` (`full-validation.yml`)
+выполняется по ручному запросу с точным SHA `main`, без production credentials.
+Прицельный двухволновой сценарий запускается отдельно через `Tiered radar diagnostic`
+(`tiered-radar-validation.yml`) на указанном SHA кандидата. Он использует тестовый
+Telegram, изолированный контейнер и сохраняет отчёт при провале порогов.
 
 На отдельном Linux/Python3.11 checkout после fresh fetch и безопасногоfast-forward
 на точныйmainSHA, с установленными hash-locked bootstrap/dev dependencies, gcc/bash
@@ -175,7 +177,14 @@ Telegram/agent и30min/24h observation: для них нужны свои усл
 полный manual профиль их не запускает и не выдаёт себя за поставку.
 
 
-`quality` проверяет canonical doc links/fences, Ruff lint/format и mypy. `test` запускает meaningful regression suite; `all` объединяет оба этапа. PR CI исполняет оба с конечной numeric qualification между ними; trusted release проверяет `all`. Во время разработки допустим точечный pytest по затронутому риску. Coverage target не задан. Основной merge gate — GitHub `ci-required` на актуальной PR test merge revision; local PASS его не заменяет.
+`quality` проверяет ссылки и блоки документации, Ruff lint/format и mypy.
+`test` запускает регрессионные тесты. `all` объединяет оба этапа.
+Workflow `CI` (`ci.yml`) на PR использует `scripts/impact.py` для выбора docs
+или полного PR-профиля с совместной numeric/storage qualification, проверкой
+образа и пакета. Влияющие на runtime изменения в `main` проходят `Deploy`
+(`release.yml`) на точном SHA через штатную проверку `all` и production gates.
+Документационные изменения проходят selector без сборки и поставки.
+Merge gate — `ci-required` на актуальной PR test merge revision.
 
 После native build и quality Linux PR CI выполняет `python scripts/qualify_numeric_boundary.py`:
 конечная временная SQLite с129572frames/8292608owners/313564240metrics,

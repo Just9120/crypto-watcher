@@ -1,4 +1,4 @@
-name: Release and production delivery
+name: Deploy
 on:
   push:
     branches: [main]
