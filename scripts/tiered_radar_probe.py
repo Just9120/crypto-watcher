@@ -15,7 +15,7 @@ import httpx
 
 from cryptowatcher.bot import Controller
 from cryptowatcher.config import TIMEFRAMES, Infrastructure, OwnerSettings
-from cryptowatcher.detectors import VERSIONS
+from cryptowatcher.detectors import VERSIONS, freshness
 from cryptowatcher.events import event_identity
 from cryptowatcher.ingestion import MAJOR_SYMBOLS, MANAGER_INTERVAL_SECONDS, BybitRadar, topic
 from cryptowatcher.market_storage import enable
@@ -233,6 +233,23 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
         c = Controller(infra, store, market)
         c.agent.enable(False)
         sockets = []
+        rendered_watchlist_confirmations = {}
+        render_notification = c.delivery.renderer
+
+        def capture_confirmation(event, record, sent_at):
+            text = render_notification(event, record, sent_at)
+            instrument = f"{event['market_type']}/{event['symbol']}"
+            if instrument in watchlist:
+                rendered_watchlist_confirmations[record["delivery_id"]] = [
+                    (value["event_id"], value["market_observation_ms"])
+                    for value in record["episode_snapshot"]["confirmations"].values()
+                    if value["timeframe"] == "5m"
+                    and value["settings_revision"] == event["settings_revision"]
+                    and freshness(value, sent_at) == "FRESH"
+                ]
+            return text
+
+        c.delivery.renderer = capture_confirmation
 
         def connector(url, **_options):
             socket = Socket()
@@ -521,18 +538,8 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
                 receipt = message_id, acknowledged_at
                 telegram_lags.append(acknowledged_at - event["market_observation_ms"])
                 assert acknowledged_at <= event["fresh_until_ms"], "Expired Telegram alert"
-                instrument = f"{event['market_type']}/{event['symbol']}"
-                if instrument in watchlist:
-                    sent_at = record["attempts"][-1]["at_ms"]
-                    for value in record["episode_snapshot"]["confirmations"].values():
-                        if (
-                            value["timeframe"] == "5m"
-                            and value["settings_revision"] == event["settings_revision"]
-                            and sent_at <= value["fresh_until_ms"]
-                        ):
-                            priority_confirmations.setdefault(value["event_id"], []).append(
-                                acknowledged_at - value["market_observation_ms"]
-                            )
+                for event_key, close in rendered_watchlist_confirmations.get(record["delivery_id"], ()):
+                    priority_confirmations.setdefault(event_key, []).append(acknowledged_at - close)
                 if not c.episode_pool.selected(event["episode_id"]):
                     telegram_outside.append(event["event_id"])
             elif state == "EXPIRED_LIVE":
