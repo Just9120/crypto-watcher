@@ -98,6 +98,11 @@ root-owned0644, без secrets; operator root0600. На работающем с�
 выполняется через read-only file mount и штатные private/storage APIs этого image.
 Перед исполнением сверяются hashes/head/CI и совместимость этих APIs. Canonical
 target/host/account/image/generation/config/lock/reserves/deadlines сохраняются.
+При явном discard временный контейнер работает с CPU1, RAM512MiB и без swap.
+Он читает private state и проверяет только свежую малую БД. Оператор
+проверяет память хоста до private preflight и после остановки writer,
+сохраняя 1536MiB сверх лимита контейнера. Полный архив и штатный CD
+по-прежнему требуют свой профиль с RAM4GiB.
 
 Старой удаляемой истории не приписывается integrity/restore proof и не создаётся
 новый полный архив. Проверяются точный predecessor и независимый private restore,

@@ -257,7 +257,7 @@ def test_full_discard_operator_deletes_only_after_successful_private_runtime_rea
         Path,
         "read_text",
         lambda path, *a, **kw: (
-            "MemAvailable: 10000000 kB\n"
+            "MemAvailable: 3145728 kB\n"
             if path.as_posix() == "/proc/meminfo"
             else original_read(path, *a, **kw)
         ),
@@ -300,6 +300,7 @@ def test_full_discard_operator_deletes_only_after_successful_private_runtime_rea
             actions.append(verb)
             return "container-id"
         assert verb == "run"
+        assert "--memory=512m" in args and "--memory-swap=512m" in args
         words = args[args.index("-B") + 1 :]
         if "--discard-test-history" in words:
 
