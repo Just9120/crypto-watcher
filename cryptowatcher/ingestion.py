@@ -41,6 +41,7 @@ PINNED_FAST_LIMIT = 16
 AUTO_FAST_LIMIT = 64
 SESSION_SHUTDOWN_SECONDS = 15
 MANAGER_INTERVAL_SECONDS = 5
+AUTO_ROTATION_GUARD_MS = 8_000
 ObservationCallback = Callable[[str, list[Candle], float, float, int, bool], None]
 
 
@@ -142,6 +143,7 @@ class BybitRadar(BybitREST):
         self._recovered_buckets: set[tuple[str, str]] = set()
         self._started = False
         self._scope_revision: int | None = None
+        self._scope_deferred = False
         self.followed_instruments: Callable[[], set[str]] | None = None
         self._scope_followed: frozenset[str] = frozenset()
         self._fast_watchlist_overflow = 0
@@ -443,7 +445,7 @@ class BybitRadar(BybitREST):
             for key in settings.instruments()
         )
         current = self.store.snapshot()
-        self._scope_revision = current.revision if settings == current.settings else None
+        scope_revision = current.revision if settings == current.settings else None
         new_groups: dict[str, tuple[str, ...]] = {}
         for market in ("spot", "linear"):
             # Auto rotation owns separate sockets and leaves the base sessions intact.
@@ -454,7 +456,28 @@ class BybitRadar(BybitREST):
                 new_groups.update(
                     _subscription_groups(label, {s for s in layer if s.startswith(market + "/")}, previous)
                 )
-        if new_streams == self.streams and new_groups == self._groups and self.scope_synced():
+        changed_groups = {
+            name
+            for name in self._groups.keys() | new_groups.keys()
+            if self._groups.get(name) != new_groups.get(name)
+        }
+        minute_ms = now % 60_000
+        near_close = minute_ms < AUTO_ROTATION_GUARD_MS or minute_ms >= 60_000 - AUTO_ROTATION_GUARD_MS
+        self._scope_deferred = bool(
+            now > 0
+            and near_close
+            and changed_groups
+            and all(":auto:" in name for name in changed_groups)
+            and scope_revision is not None
+            and scope_revision == self._scope_revision
+            and self.scope_synced()
+        )
+        # A scheduled rotation can retire an old socket just as a closed minute
+        # arrives. Keep healthy sockets through that boundary and retry between closes.
+        if self._scope_deferred:
+            return
+        self._scope_revision = scope_revision
+        if not changed_groups and new_streams == self.streams and self.scope_synced():
             self._scope_followed = followed
             return
         removed = self.streams - new_streams
@@ -555,6 +578,7 @@ class BybitRadar(BybitREST):
             followed = frozenset(self.followed_instruments()) if self.followed_instruments else frozenset()
             if (
                 snapshot.revision != self._scope_revision
+                or self._scope_deferred
                 or followed != self._scope_followed
                 or self.watchlist.refresh_due(self.server_now())
                 or not self.scope_synced()

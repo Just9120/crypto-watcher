@@ -278,6 +278,7 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
 
         c.outcomes.apply = apply
         observed = {}
+        routed = set()
         dispatch_lags = {}
         synchronous_ms = {}
         offered = {}
@@ -481,6 +482,7 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
                     offered[stream, v.start] = end
                     socket = route.get((kind, topic(stream)))
                     if socket is not None:
+                        routed.add((stream, v.start))
                         socket.queue.put_nowait(json.dumps(message))
             observation_seconds = 115 if first_burst_only else 450
             await asyncio.sleep(max(0, wall[0] + observation_seconds - time.monotonic()))
@@ -493,6 +495,13 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
                 if isinstance(state, BaseException) and not isinstance(state, asyncio.CancelledError):
                     raise state
         accepted = len(observed)
+        missed_sources = {}
+        for key in offered.keys() - observed.keys():
+            stream, _ = key
+            close = offered[key]
+            by_close = missed_sources.setdefault(close, {})
+            label = stream.rsplit("/", 1)[-1] + (":routed" if key in routed else ":no_socket")
+            by_close[label] = by_close.get(label, 0) + 1
         lags = list(observed.values())
         now_ms = now()
         peak_rss_bytes = None
@@ -630,8 +639,14 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
             recovery_state=store.get_runtime("analytics_recovery_worker", {}),
             telegram_5m_by_burst=telegram_bursts,
             source_by_burst=burst_metrics,
+            missed_sources_by_close=missed_sources,
             ingestion_stage_timing=market._work_timing,
-            profile=dict(global_tf=["5m", "15m"], fast_tf=["1m", "3m"], fixed_instruments=16, fast_cap=80),
+            profile=dict(
+                global_tf=["5m", "15m"],
+                fast_tf=["1m", "3m"],
+                fixed_instruments=16,
+                fast_cap=80 + 2 * WATCHLIST_LIMIT,
+            ),
             accepted=accepted,
             streams=len(market.streams),
             seed_seconds=seed_wall,
