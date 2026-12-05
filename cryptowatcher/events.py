@@ -14,6 +14,7 @@ from typing import Any, Callable, Iterator
 
 from .condition_state import batch as condition_batch
 from .condition_state import exposed as exposed_conditions
+from .config import BASE_TIMEFRAMES, OwnerSettings
 from .detector_config import FAMILIES, effective_parameters
 from .detectors import FORMULAS, UNITS, VERSIONS, Detection, DetectorUnavailable, atr14, evaluate, freshness
 from .history_codec import Codec
@@ -23,6 +24,15 @@ from .storage import RUNTIME_UPSERT, StateError, Store, encode
 PREFIX = "radar:v1:"
 HEAD_SCHEMA = "cryptowatcher.history-head.v1"
 DECISION_HEAD = "_cw_decision_revision"
+TELEGRAM_PENDING = "pending:telegram:"
+TELEGRAM_PRIORITY = TELEGRAM_PENDING + "!:"
+
+
+def telegram_pending_key(candidate: dict[str, Any]) -> str:
+    prefix = TELEGRAM_PRIORITY if candidate.get("priority") else TELEGRAM_PENDING
+    return f"{prefix}{candidate['next_attempt_ms']:016d}:{candidate['delivery_id']}"
+
+
 # SQL summaries use these small fields; public readers dereference the immutable record.
 HEAD_FIELDS = {
     "event": (
@@ -443,6 +453,9 @@ class EventEngine:
         on_episode: Callable[[dict[str, Any]], None] | None = None,
         retain_enrichment: Callable[[str], bool] | None = None,
         wide_universe: bool = False,
+        watchlist_priority: Callable[[int], tuple[str, ...]] | None = None,
+        on_watch_candidate: Callable[[dict[str, Any], list[Candle], OwnerSettings, float], None]
+        | None = None,
     ) -> None:
         if not re.fullmatch(r"[0-9a-f]{40}|UNSET", source_revision):
             raise ValueError("Invalid detector source revision")
@@ -454,6 +467,8 @@ class EventEngine:
         self.on_episode = on_episode
         self.retain_enrichment = retain_enrichment
         self.wide_universe = wide_universe
+        self.watchlist_priority = watchlist_priority
+        self.on_watch_candidate = on_watch_candidate
         with store.db:
             for family in FAMILIES:
                 key = f"detector-metadata:{family}:{VERSIONS[family]}"
@@ -562,6 +577,7 @@ class EventEngine:
             return
         market, symbol, tf = stream.split("/")
         instrument = f"{market}/{symbol}"
+        watch_candidate: dict[str, Any] | None = None
         outputs: list[tuple[str, Detection | Exception]] = []
         for family in snapshot.settings.active_detectors:
             try:
@@ -859,6 +875,9 @@ class EventEngine:
                     }
                     if policy := episode.get("outcome_selection_policy"):
                         event["outcome_selection_policy"] = policy
+                    if self.on_watch_candidate is not None and tf in BASE_TIMEFRAMES and event["live"]:
+                        if freshness(event, now_ms) == "FRESH":
+                            watch_candidate = event
                     self.history.version("event", event)
                     self.history.put(f"history:{current.end:016d}:{event_id}", {"event_id": event_id})
                     self.history.put(
@@ -895,6 +914,9 @@ class EventEngine:
                                 event
                             )  # Source, episode and all consumer intents share the transaction.
 
+            if watch_candidate is not None and self.on_watch_candidate is not None:
+                self.on_watch_candidate(watch_candidate, candles, snapshot.settings, liquidity)
+
     def _notify(self, episode: dict[str, Any], event: dict[str, Any], now_ms: int) -> None:
         previous = episode["last_notified"]
         if previous and previous.get("settings_revision") != event["settings_revision"]:
@@ -928,6 +950,14 @@ class EventEngine:
             else "unchanged_episode"
         )
         decision_id = event["event_id"]
+        watched = (
+            self.watchlist_priority(now_ms) if self.watchlist_priority is not None else settings.instruments()
+        )
+        priority = episode["instrument"] in watched or (
+            reason not in ("first_detection", "unchanged_episode")
+            and self.retain_enrichment is not None
+            and self.retain_enrichment(episode["episode_id"])
+        )
         candidate_id = episode["pending_notification"]
         candidate = self.history.get("outbox:telegram:" + candidate_id) if candidate_id else None
         if (
@@ -959,6 +989,11 @@ class EventEngine:
                 candidate["event_ids"] = sorted(set((*candidate["event_ids"], event["event_id"])))
                 candidate["event_revisions"][event["event_id"]] = event["revision"]
                 candidate["notification_state"] = notification_state
+                if priority and not candidate.get("priority"):
+                    self.history.delete(candidate["pending_key"])
+                    candidate["priority"] = True
+                    candidate["pending_key"] = telegram_pending_key(candidate)
+                    self.history.put(candidate["pending_key"], {"delivery_id": candidate_id})
                 self.history.put("outbox:telegram:" + candidate_id, candidate)
         elif reason != "unchanged_episode":
             episode["notification_sequence"] += 1
@@ -974,12 +1009,13 @@ class EventEngine:
                 "event_revisions": {event["event_id"]: event["revision"]},
                 "notification_state": notification_state,
                 "reason": reason,
+                "priority": priority,
                 "state": "PENDING",
                 "created_ms": now_ms,
                 "next_attempt_ms": now_ms + 2000,
                 "attempts": [],
             }
-            candidate["pending_key"] = f"pending:telegram:{candidate['next_attempt_ms']:016d}:{candidate_id}"
+            candidate["pending_key"] = telegram_pending_key(candidate)
             self.history.put("outbox:telegram:" + candidate_id, candidate)
             self.history.put(candidate["pending_key"], {"delivery_id": candidate_id})
         self.decision(

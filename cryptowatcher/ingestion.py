@@ -31,6 +31,7 @@ from .source_context import save
 from .sources import WINDOW_SIZE, Candle, Sources
 from .storage import RUNTIME_UPSERT, Store, encode
 from .universe import CLASSIFICATION_VERSION, Instrument, active_instruments, discover
+from .watchlist import Watchlist
 
 SUBSCRIPTION_BUFFER_MESSAGES = 128
 SUBSCRIPTION_BUFFER_BYTES = 2 * 1024 * 1024
@@ -145,6 +146,7 @@ class BybitRadar(BybitREST):
         self._scope_followed: frozenset[str] = frozenset()
         self._fast_watchlist_overflow = 0
         self._scope_lock = asyncio.Lock()
+        self.watchlist = Watchlist(store)
         self._manager_failures: dict[str, Any] = {"count": 0}
         self._work_timing = {
             name: {"calls": 0, "failures": 0, "active_seconds": 0.0, "cpu_seconds": 0.0}
@@ -382,29 +384,57 @@ class BybitRadar(BybitREST):
     def _requested_streams(
         self, active: list[Instrument], settings: OwnerSettings, followed: frozenset[str]
     ) -> set[str]:
-        base, automatic = self._scope_layers(active, settings, followed)
+        manual = self.watchlist.manual(settings, self.instruments)
+        automatic_keys = tuple(
+            row.instrument for row in self.watchlist.automatic(settings, self.instruments, self.server_now())
+        )
+        base, automatic = self._scope_layers(active, settings, followed, manual, automatic_keys)
         return base | automatic
 
     @staticmethod
     def _scope_layers(
-        active: list[Instrument], settings: OwnerSettings, followed: frozenset[str]
+        active: list[Instrument],
+        settings: OwnerSettings,
+        followed: frozenset[str],
+        manual: tuple[str, ...] | None = None,
+        watchlist_auto: tuple[str, ...] = (),
     ) -> tuple[set[str], set[str]]:
         eligible = {instrument.key for instrument in active}
         majors = (f"{market}/{symbol}" for market in ("spot", "linear") for symbol in MAJOR_SYMBOLS)
-        pinned = tuple(dict.fromkeys((*majors, *settings.instruments())))
-        fast = {key: settings.fast_timeframes(key) for key in eligible.intersection((*pinned, *followed))}
+        pinned = tuple(dict.fromkeys((*majors, *(settings.instruments() if manual is None else manual))))
+        watched = (*watchlist_auto, *(manual or ()))
+        fast = {
+            key: settings.fast_timeframes(key)
+            for key in eligible.intersection((*pinned, *followed, *watched))
+        }
         pinned_with_fast = [key for key in pinned if fast.get(key)]
         fixed = set(pinned_with_fast[:PINNED_FAST_LIMIT])
         base = {f"{key}/{tf}" for key in eligible for tf in BASE_TIMEFRAMES}
         base.update(f"{key}/{tf}" for key in fixed for tf in fast[key])
+        watchlist_fast = {key for key in watched if key not in fixed and fast.get(key)}
         candidates = [key for key in sorted(followed - fixed) if fast.get(key)]
-        automatic = {f"{key}/{tf}" for key in candidates[:AUTO_FAST_LIMIT] for tf in fast[key]}
+        automatic = {
+            f"{key}/{tf}" for key in watchlist_fast.union(candidates[:AUTO_FAST_LIMIT]) for tf in fast[key]
+        }
         return base, automatic
 
     async def _reconcile(self, settings: OwnerSettings) -> None:
         active, _ = active_instruments(self.instruments, self.tickers, settings)
         followed = frozenset(self.followed_instruments()) if self.followed_instruments else frozenset()
-        base, automatic = self._scope_layers(active, settings, followed)
+        now = self.server_now()
+        # The other market's discovery failure must not evict already selected instruments.
+        eligible = {item.key for item in active if not self._started or self.discovery_fresh(item.market)}
+        eligible.update(
+            row.instrument
+            for row in self.watchlist.selected
+            if not self.discovery_fresh(row.instrument.split("/", 1)[0])
+        )
+        self.watchlist.refresh(settings, self.instruments, eligible, now)
+        manual = self.watchlist.manual(settings, self.instruments)
+        automatic_keys = tuple(
+            row.instrument for row in self.watchlist.automatic(settings, self.instruments, now)
+        )
+        base, automatic = self._scope_layers(active, settings, followed, manual, automatic_keys)
         new_streams = base | automatic
         self._fast_watchlist_overflow = sum(
             f"{key}/5m" in base
@@ -526,6 +556,7 @@ class BybitRadar(BybitREST):
             if (
                 snapshot.revision != self._scope_revision
                 or followed != self._scope_followed
+                or self.watchlist.refresh_due(self.server_now())
                 or not self.scope_synced()
             ):
                 try:
@@ -910,7 +941,7 @@ class BybitRadar(BybitREST):
 
             if len(batch) > 1:
                 followed = self.followed_instruments() if self.followed_instruments is not None else set()
-                priority = followed.union(self.store.snapshot().settings.instruments())
+                priority = followed.union(self.watchlist_instruments(self.server_now()))
 
                 def rank(item: tuple[dict[str, Any], int]) -> int:
                     message = item[0]
@@ -1058,6 +1089,12 @@ class BybitRadar(BybitREST):
                 self.persist_diagnostics()
                 await asyncio.sleep(random.uniform(backoff / 2, backoff))
                 backoff = min(60, backoff * 2)
+
+    def watchlist_instruments(self, now_ms: int) -> tuple[str, ...]:
+        settings = self.store.snapshot().settings
+        return self.watchlist.manual(settings, self.instruments) + tuple(
+            row.instrument for row in self.watchlist.automatic(settings, self.instruments, now_ms)
+        )
 
     async def validate_instruments(self, keys: tuple[str, ...]) -> None:
         for key in keys:

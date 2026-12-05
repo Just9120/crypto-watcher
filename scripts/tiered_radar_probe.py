@@ -22,6 +22,7 @@ from cryptowatcher.market_storage import enable
 from cryptowatcher.sources import Candle
 from cryptowatcher.storage import Store
 from cryptowatcher.universe import active_instruments, classify
+from cryptowatcher.watchlist import WATCHLIST_LIMIT
 
 MIN = 60000
 BASE = 1_800_000_000_000
@@ -87,7 +88,7 @@ async def seed_followed_episodes(controller, context, clock):
     return episode_ids
 
 
-def summarize_priority(samples, watchlist, seeded, wave_closes):
+def summarize_priority(samples, watched_by_close, seeded, wave_closes):
     watchlist_5m = {close: set() for close in wave_closes}
     first_wave_continuations = set()
     observed = []
@@ -99,7 +100,7 @@ def summarize_priority(samples, watchlist, seeded, wave_closes):
     for event, instrument, receipt in samples:
         close = event["market_observation_ms"]
         if event["timeframe"] == "5m":
-            if close in watchlist_5m and instrument in watchlist:
+            if close in watchlist_5m and instrument in watched_by_close[close]:
                 watchlist_5m[close].add(instrument)
             if close == BASE and seeded.get(instrument) == event["episode_id"]:
                 first_wave_continuations.add(instrument)
@@ -114,7 +115,9 @@ def summarize_priority(samples, watchlist, seeded, wave_closes):
         observed.append(delay)
         send_lags.append(acknowledged_at - available)
         late += not 0 <= delay <= PRIORITY_ACK_MS
-    missing_watchlist = {close: sorted(watchlist - seen) for close, seen in watchlist_5m.items()}
+    missing_watchlist = {
+        close: sorted(watched_by_close[close] - seen) for close, seen in watchlist_5m.items()
+    }
     missing_continuations = sorted(seeded.keys() - first_wave_continuations)
     return dict(
         observations_with_ack=len(observed),
@@ -380,6 +383,7 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
         assert all(instrument + "/5m" in market.streams for instrument in CONTINUATIONS)
         seeded = await seed_followed_episodes(c, ctx, clock)
         followed_by_close = {}
+        watched_by_close = {}
         wall[0] = time.monotonic()
 
         async def diagnostics(_context):
@@ -428,7 +432,8 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
                 )
                 followed_by_close[end] = followed.keys()
                 pool_checkpoints.append({"offset": offset, "selected": len(set(followed.values()))})
-                priority_instruments = watchlist | set(followed.values())
+                watched_by_close[end] = frozenset(market.watchlist_instruments(end))
+                priority_instruments = watched_by_close[end] | set(followed.values())
                 inventory = sorted(
                     stream_inventory, key=lambda row: f"{row[0]}/{row[1]}" in priority_instruments
                 )
@@ -560,13 +565,13 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
                     confirmations.add(close)
                 instrument = f"{linked['market_type']}/{linked['symbol']}"
                 if close in followed_by_close and (
-                    instrument in watchlist or linked["episode_id"] in followed_by_close[close]
+                    instrument in watched_by_close[close] or linked["episode_id"] in followed_by_close[close]
                 ):
                     priority_samples.append((linked, instrument, receipt))
             for observed_ms in confirmations & telegram_bursts.keys():
                 telegram_bursts[observed_ms] += 1
         priority = summarize_priority(
-            priority_samples, watchlist, seeded, (BASE,) if first_burst_only else (BASE, SECOND_BURST)
+            priority_samples, watched_by_close, seeded, (BASE,) if first_burst_only else (BASE, SECOND_BURST)
         )
         missing_watchlist_decisions = {}
         for close, instruments in priority["missing_watchlist_5m"].items():
@@ -609,6 +614,11 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
             telegram_expiry_by_tf_cause=telegram_expiry,
             telegram_outside_pool=len(telegram_outside),
             priority_telegram=priority,
+            watchlist_by_wave={
+                close: sorted(watched_by_close[close])
+                for close in (BASE, SECOND_BURST)
+                if close in watched_by_close
+            },
             missing_watchlist_decisions=missing_watchlist_decisions,
             telegram_p95_e2e_ms=sorted(telegram_lags)[int(len(telegram_lags) * 0.95) - 1]
             if telegram_lags
@@ -660,7 +670,14 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
             return
         checks = dict(
             all_candles=accepted == offered_count and accepted > 0,
-            fast_bounded=all(x["fast"] <= 80 for x in scope_checkpoints),
+            fast_bounded=all(x["fast"] <= 80 + 2 * WATCHLIST_LIMIT for x in scope_checkpoints),
+            watchlist_autofilled=(
+                watchlist <= watched_by_close[SECOND_BURST]
+                and len(market.watchlist.grouped(tuple(watched_by_close[SECOND_BURST]), market.instruments))
+                == WATCHLIST_LIMIT
+                and watched_by_close[BASE] == watchlist
+                and store.snapshot() == configuration
+            ),
             auto_promoted=bool(scope_checkpoints) and max(x["fast"] for x in scope_checkpoints) > 16,
             base_scope_retained=all(x["streams"] - 2 * x["fast"] == 824 for x in scope_checkpoints),
             due_60s=bool(due_lags) and not due and result["max_due_lag_ms"] <= 60000,

@@ -12,7 +12,7 @@ from telegram import MessageEntity
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 
 from .detectors import freshness
-from .events import History
+from .events import PREFIX, TELEGRAM_PENDING, TELEGRAM_PRIORITY, History, telegram_pending_key
 from .storage import Store
 
 logger = logging.getLogger(__name__)
@@ -97,11 +97,26 @@ class TelegramDelivery:
         episode["available_at_ms"] = now_ms
         self.history.version("episode", episode)
 
+    def due(self, now_ms: int) -> list[tuple[str, Any]]:
+        until = f"{now_ms + 1:016d}"
+        priority_prefix = PREFIX + TELEGRAM_PRIORITY
+        normal_prefix = PREFIX + TELEGRAM_PENDING
+        priority = list(self.store.scan_runtime(priority_prefix, 20, before=priority_prefix + until))
+        normal = list(
+            self.store.scan_runtime(
+                normal_prefix, 20, after=normal_prefix + "/", before=normal_prefix + until
+            )
+        )
+        # Reserve up to four sends for the normal queue whenever both have due work.
+        priority_count = min(len(priority), 20 - min(len(normal), 4))
+        batch = priority[:priority_count] + normal[: 20 - priority_count]
+        return [(key[len(PREFIX) :], value) for key, value in batch]
+
     async def send_due(self, bot: Any, now_ms: int, *, clock: Callable[[], int] | None = None) -> None:
         clock = clock or (lambda: now_ms)
         async with self.lock:
             # A bounded batch yields to commands, heartbeat and ingestion even after an outage.
-            for pending, binding in self.history.items("pending:telegram:", 20):
+            for pending, binding in self.due(clock()):
                 candidate = self.history.get("outbox:telegram:" + binding["delivery_id"])
                 if candidate is None:
                     with self.store.db:
@@ -183,9 +198,7 @@ class TelegramDelivery:
                             if not isinstance(exc, RetryAfter):
                                 candidate["attempts"][-1]["acknowledgement"] = "UNKNOWN"
                         self.history.delete(candidate["pending_key"])
-                        candidate["pending_key"] = (
-                            f"pending:telegram:{candidate['next_attempt_ms']:016d}:{candidate['delivery_id']}"
-                        )
+                        candidate["pending_key"] = telegram_pending_key(candidate)
                         self.history.put(candidate["pending_key"], {"delivery_id": candidate["delivery_id"]})
                         self.history.put("outbox:telegram:" + candidate["delivery_id"], candidate)
                     self.store.put_runtime(
