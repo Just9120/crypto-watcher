@@ -23,6 +23,9 @@ from cryptowatcher.universe import active_instruments, classify
 
 MIN = 60000
 BASE = 1_800_000_000_000
+SECOND_BURST = BASE + 5 * MIN
+PRIORITY_ACK_MS = 60_000
+CONTINUATIONS = frozenset(("spot/ETHUSDT", "linear/ETHUSDT"))
 WORK = Path("/proof")
 PATH = WORK / "case.sqlite3"
 
@@ -44,6 +47,85 @@ def candle(end, tf):
         "websocket",
         end,
         end,
+    )
+
+
+def continuation_candle(end, tf):
+    start = end - int(tf[:-1]) * MIN
+    close = 113 if tf == "5m" else 100
+    return Candle.parse(
+        [start, 100, close + 1, 99, close, 10, 40000 if tf == "5m" else 400],
+        tf,
+        "websocket",
+        end,
+        end,
+    )
+
+
+async def seed_followed_episodes(controller, context, clock):
+    """Create already-admitted episodes with a 1m origin before the first wave."""
+    origin = BASE - MIN
+    clock[0] = origin
+    episode_ids = {}
+    for instrument in sorted(CONTINUATIONS):
+        inputs = [candle(close, "1m") for close in range(origin - 47 * MIN, origin, MIN)]
+        inputs.append(
+            Candle.parse([origin - MIN, 100, 105, 99, 104, 10, 30000], "1m", "websocket", origin, origin)
+        )
+        controller.engine.observe(instrument + "/1m", inputs, 2_000_000.0, 0.01, origin, live=True)
+        binding = controller.history.get(f"active:{instrument}/UP")
+        episode_id = binding["episode_id"]
+        controller.episode_pool.advance(origin)
+        assert controller.episode_pool.selected(episode_id)
+        episode_ids[instrument] = episode_id
+    clock[0] = origin + 3000
+    await controller.deliver(context)
+    assert controller.history.count("pending:telegram:") == 0
+    clock[0] = BASE - 1
+    return episode_ids
+
+
+def summarize_priority(samples, watchlist, seeded, wave_closes):
+    watchlist_5m = {close: set() for close in wave_closes}
+    first_wave_continuations = set()
+    observed = []
+    ready_lags = []
+    send_lags = []
+    receipts = set()
+    missing = 0
+    late = 0
+    for event, instrument, receipt in samples:
+        close = event["market_observation_ms"]
+        if event["timeframe"] == "5m":
+            if close in watchlist_5m and instrument in watchlist:
+                watchlist_5m[close].add(instrument)
+            if close == BASE and seeded.get(instrument) == event["episode_id"]:
+                first_wave_continuations.add(instrument)
+        available = event["available_at_ms"]
+        ready_lags.append(available - close)
+        if receipt is None:
+            missing += 1
+            continue
+        message_id, acknowledged_at = receipt
+        receipts.add(message_id)
+        delay = acknowledged_at - close
+        observed.append(delay)
+        send_lags.append(acknowledged_at - available)
+        late += not 0 <= delay <= PRIORITY_ACK_MS
+    missing_watchlist = {close: sorted(watchlist - seen) for close, seen in watchlist_5m.items()}
+    missing_continuations = sorted(seeded.keys() - first_wave_continuations)
+    return dict(
+        observations_with_ack=len(observed),
+        distinct_messages_with_ack=len(receipts),
+        max_ready_ms=max(ready_lags, default=None),
+        max_ready_to_ack_ms=max(send_lags, default=None),
+        max_ack_ms=max(observed, default=None),
+        without_ack=missing,
+        late=late,
+        missing_watchlist_5m=missing_watchlist,
+        missing_first_wave_continuations=missing_continuations,
+        passed=bool(observed and seeded)
+        and not (missing or late or any(missing_watchlist.values()) or missing_continuations),
     )
 
 
@@ -273,6 +355,11 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
                 "requested": len(market.streams),
             },
         )
+        watchlist = frozenset(settings.instruments())
+        assert not (watchlist & CONTINUATIONS)
+        assert all(instrument + "/5m" in market.streams for instrument in CONTINUATIONS)
+        seeded = await seed_followed_episodes(c, ctx, clock)
+        followed_by_close = {}
         wall[0] = time.monotonic()
 
         async def diagnostics(_context):
@@ -312,8 +399,19 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
                 await asyncio.sleep(max(0, wall[0] + offset - time.monotonic()))
                 if offset == 300:
                     before_second["telegram"] = c.history.count("pending:telegram:")
-                pool_checkpoints.append({"offset": offset, "selected": len(c.episode_pool.instruments())})
                 end = BASE + offset * 1000
+                followed = dict(
+                    store.db.execute(
+                        "SELECT episode_id,instrument FROM episode_pool WHERE state='SELECTED' AND selected_ms<?",
+                        (end,),
+                    )
+                )
+                followed_by_close[end] = followed.keys()
+                pool_checkpoints.append({"offset": offset, "selected": len(set(followed.values()))})
+                priority_instruments = watchlist | set(followed.values())
+                inventory = sorted(
+                    stream_inventory, key=lambda row: f"{row[0]}/{row[1]}" in priority_instruments
+                )
                 # Capture eligibility and routing at the exchange close. A new
                 # subscription gets past data through REST, not a fabricated WS frame.
                 route = {
@@ -322,13 +420,17 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
                     if not socket.closed
                     for name in socket.subscribed
                 }
-                for kind, symbol, tf, stream in stream_inventory:
+                for kind, symbol, tf, stream in inventory:
                     if offset % (int(tf[:-1]) * 60):
                         continue
                     if stream not in market.streams:
                         excluded_fast_frames += 1
                         continue
-                    v = candle(end, tf)
+                    v = (
+                        continuation_candle(end, tf)
+                        if end == BASE and f"{kind}/{symbol}" in CONTINUATIONS
+                        else candle(end, tf)
+                    )
                     message = dict(
                         topic=f"kline.{tf[:-1]}.{symbol}",
                         ts=end,
@@ -386,7 +488,8 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
         telegram_states = {}
         telegram_expiry = {}
         telegram_outside = []
-        telegram_bursts = {BASE: 0, BASE + 300_000: 0}
+        telegram_bursts = {BASE: 0, SECOND_BURST: 0}
+        priority_samples = []
         burst_metrics = {}
         for observed_at in telegram_bursts:
             keys = [key for key, due_at in offered.items() if due_at == observed_at]
@@ -407,18 +510,13 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
             event_id = record.get("event_id", record["event_ids"][0])
             revision = record["event_revisions"][event_id]
             event = c.history.metadata(f"event:{event_id}:{revision:010d}")
+            receipt = None
             if state.startswith("DELIVERED"):
-                receipt = telegram_acks[record["attempts"][-1]["message_id"]]
-                telegram_lags.append(receipt - event["market_observation_ms"])
-                assert receipt <= event["fresh_until_ms"], "Expired Telegram alert"
-                confirmations = set()
-                for linked_id in record["event_ids"]:
-                    linked_revision = record["event_revisions"][linked_id]
-                    linked = c.history.metadata(f"event:{linked_id}:{linked_revision:010d}")
-                    if linked["timeframe"] == "5m":
-                        confirmations.add(linked["market_observation_ms"])
-                for observed_ms in confirmations & telegram_bursts.keys():
-                    telegram_bursts[observed_ms] += 1
+                message_id = record["attempts"][-1]["message_id"]
+                acknowledged_at = telegram_acks[message_id]
+                receipt = message_id, acknowledged_at
+                telegram_lags.append(acknowledged_at - event["market_observation_ms"])
+                assert acknowledged_at <= event["fresh_until_ms"], "Expired Telegram alert"
                 if not c.episode_pool.selected(event["episode_id"]):
                     telegram_outside.append(event["event_id"])
             elif state == "EXPIRED_LIVE":
@@ -426,6 +524,27 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
                 cause = "processing" if event["available_at_ms"] > event["fresh_until_ms"] else "queue"
                 key = tf + ":" + cause
                 telegram_expiry[key] = telegram_expiry.get(key, 0) + 1
+            confirmations = set()
+            for linked_id in record["event_ids"]:
+                linked_revision = record["event_revisions"][linked_id]
+                linked = (
+                    event
+                    if linked_id == event_id
+                    else c.history.metadata(f"event:{linked_id}:{linked_revision:010d}")
+                )
+                close = linked["market_observation_ms"]
+                if receipt is not None and linked["timeframe"] == "5m":
+                    confirmations.add(close)
+                instrument = f"{linked['market_type']}/{linked['symbol']}"
+                if close in followed_by_close and (
+                    instrument in watchlist or linked["episode_id"] in followed_by_close[close]
+                ):
+                    priority_samples.append((linked, instrument, receipt))
+            for observed_ms in confirmations & telegram_bursts.keys():
+                telegram_bursts[observed_ms] += 1
+        priority = summarize_priority(
+            priority_samples, watchlist, seeded, (BASE,) if first_burst_only else (BASE, SECOND_BURST)
+        )
         origins_preserved = True
         for _, outcome in c.history.items("outcome-head:"):
             origin = c.history.metadata(f"event:{outcome['event_id']}:{outcome['event_revision']:010d}")
@@ -440,6 +559,7 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
             telegram_states=telegram_states,
             telegram_expiry_by_tf_cause=telegram_expiry,
             telegram_outside_pool=len(telegram_outside),
+            priority_telegram=priority,
             telegram_p95_e2e_ms=sorted(telegram_lags)[int(len(telegram_lags) * 0.95) - 1]
             if telegram_lags
             else None,
@@ -494,6 +614,7 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
             due_60s=bool(due_lags) and not due and result["max_due_lag_ms"] <= 60000,
             agent_disabled=not c.agent.enabled() and result["agent_pending"] == 0,
             telegram_live=all(telegram_bursts.values()),
+            priority_telegram_60s=priority["passed"],
             telegram_outside_pool=bool(telegram_outside),
             recovery_executed=result["recovery_state"].get("state") == "OK",
             origins_preserved=origins_preserved,
