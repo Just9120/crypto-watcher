@@ -359,7 +359,16 @@ Prospective cohorts новой methodology2 считают уникальные 
 membership отдельно; group N непригодны для сложения между overlapping groups.
 Это metadata-only bounded explicit probe, не доказательство годовой population mix.
 Legacy methodology1/CQ5/comparator fixtures сохранены как compatibility evidence,
-не задают forecast новой модели. Общие источники72h; только реально использованные
+не задают forecast новой модели. В capacity поле backup_space показывает текущий
+размер pinned snapshot, свободные байты на томе копии и два сценария роста:
+точечный прогноз и допустимый предел рабочего набора. На общем томе прирост
+работает против свободного места. Для framed copy показаны отдельные пределы
+входа и размещения без компрессии. Объём будущего raw snapshot принят равным
+всему рабочему набору сценария, включая журналы, как консервативное допущение.
+Проекция относится к месту, длительность и восстановление проверяются
+отдельно. Фактический framed backup фиксирует размер raw+archive до удаления
+raw и свободные байты до capture и при наличии обеих копий.
+Общие источники72h; только реально использованные
 inputs имеют30d detail leases. При недостаточном usage window forecast консервативно
 предполагает все inputs использованными; никто не сокращает данные ради оценки.
 
@@ -455,7 +464,7 @@ Status/каждый sample/baseline/final/result сохраняются atomical
 интервалу не присваивается устойчивый суточный темп. Interval report содержит physical
 DB/index/WAL deltas, logical namespace deltas и cumulative cleanup counters; отсутствие
 полного boundary ledger явно UNSET. Даже успешные24h и controlled-clock tests сами
-по себе не подтверждают population mix следующего года или соблюдение текущего предела30GB.
+по себе не подтверждают population mix следующего года или соблюдение текущего предела 35 ГБ.
 
 `sample-attempt-NNNN.json.probes` сохраняет каждый из максимум4quick calls до
 baseline и единственный call после него: номер, время начала, PENDING, затем

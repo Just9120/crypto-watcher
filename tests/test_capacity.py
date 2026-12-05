@@ -87,6 +87,49 @@ def test_owner_desired_target_is_advisory_and_complete_thirty_five_gb_limit_is_i
     assert store.db.total_changes == changes
 
 
+def test_backup_space_accounts_for_working_growth_and_archive_reserves(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from cryptowatcher import backup_space
+    from cryptowatcher.native_disk_backup import archive_overhead, capacity
+
+    database = tmp_path / "state.sqlite3"
+    database.touch()
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    gib = 1024**3
+    raw = 4 * gib
+    free = 9 * gib + gib // 2
+    monkeypatch.setattr(backup_space, "disk_usage", lambda path: SimpleNamespace(free=free))
+    storage = {
+        "allocated_database_bytes": gib,
+        "working_bytes": gib + 1024,
+        "projected_working_bytes": raw,
+        "budget_bytes": 35_000_000_000,
+    }
+
+    result = backup_space.measure(database, storage)
+    assert result["working_and_backup_share_volume"] is True
+    current = result["current_snapshot"]
+    assert current["mode"] == "DISK_STREAMING" and current["state"] == "FITS_WITHOUT_COMPRESSION"
+    assert current["minimum_headroom_bytes"] == gib + 1536 * 1024**2
+    projected = result["projected_working_set"]
+    assert projected["available_after_working_growth_bytes"] == free - (raw - storage["working_bytes"])
+    assert projected["minimum_headroom_bytes"] == raw + 7 * gib + archive_overhead(raw) + 1
+    assert projected["uncompressed_headroom_bytes"] == 2 * raw + 7 * gib + archive_overhead(raw)
+    assert projected["state"] == "INSUFFICIENT_SPACE"
+    assert result["working_budget"]["state"] == "INSUFFICIENT_SPACE"
+
+    storage.update(allocated_database_bytes=raw, working_bytes=raw, projected_working_bytes=None)
+    free = raw + 7 * gib + archive_overhead(raw) + gib
+    result = backup_space.measure(database, storage)
+    assert result["projected_working_set"] is None
+    assert result["current_snapshot"]["state"] == "FITS_IF_ARCHIVE_COMPRESSES"
+    assert capacity(raw, free) == archive_overhead(raw) + gib
+    free = raw * 2 + 7 * gib + archive_overhead(raw)
+    assert backup_space.measure(database, storage)["current_snapshot"]["state"] == "FITS_WITHOUT_COMPRESSION"
+
+
 async def test_repack_sync_measurement_wraps_each_slice_and_preserves_result_and_failure(store):
     bounded(store)
     measured = []

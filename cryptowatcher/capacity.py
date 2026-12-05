@@ -10,6 +10,7 @@ import time
 from collections import Counter, defaultdict
 from typing import Any
 
+from .backup_space import measure as measure_backup_space
 from .config import (
     CLOSED_CANDLE_GRACE_MS,
     METADATA_REFRESH_SECONDS,
@@ -738,6 +739,12 @@ def snapshot(store: Store, *, deep: bool = False, cohorts: bool = False) -> dict
     store.db.execute("BEGIN")
     try:
         storage = report(store)
+        backup_space = measure_backup_space(store.path, storage)
+        blockers = stable_reason(store)
+        if storage["state"] == "BUDGET_EXCEEDED":
+            blockers.append("WORKING_SET_BUDGET_EXCEEDED")
+        if backup_space.get("current_snapshot", {}).get("state") == "INSUFFICIENT_SPACE":
+            blockers.append("BACKUP_SPACE_INSUFFICIENT")
         quality: dict[str, Any] = {
             "blocks": storage.get("categories", {}).get("quality", {}).get("records", 0),
             "facts": None,
@@ -769,7 +776,8 @@ def snapshot(store: Store, *, deep: bool = False, cohorts: bool = False) -> dict
             "history_generation": store.get_runtime("history_generation"),
             "configuration_revision": store.snapshot().revision,
             "storage": storage,
-            "stability_blockers": stable_reason(store),
+            "backup_space": backup_space,
+            "stability_blockers": blockers,
             "ingestion": store.get_runtime("ingestion"),
             "repack": store.get_runtime("storage_repack"),
             "analytics": store.get_runtime("analytics"),

@@ -28,9 +28,13 @@ def capture_directory(destination: Path) -> Path:
     return destination.with_name(destination.name + ".capture")
 
 
-def capacity(raw_bytes: int, free: int) -> int:
+def archive_overhead(raw_bytes: int) -> int:
     count = (raw_bytes + BLOCK - 1) // BLOCK
-    overhead = PREFIX_BYTES + 8 + HEADER.size + ENTRY.size * count + 32 + TAIL.size + count * 128
+    return PREFIX_BYTES + 8 + HEADER.size + ENTRY.size * count + 32 + TAIL.size + count * 128
+
+
+def capacity(raw_bytes: int, free: int) -> int:
+    overhead = archive_overhead(raw_bytes)
     admitted = min(raw_bytes + overhead, free - raw_bytes - DISK_RESERVE_BYTES - CONCURRENT_HEADROOM_BYTES)
     if raw_bytes <= 0 or admitted <= overhead:
         raise QualificationError("ARCHIVE_DISK_RESERVE")
@@ -103,7 +107,8 @@ def backup(
             if row is None or row[0] != owner or pages is None or page is None:
                 raise QualificationError("VALIDATED_OWNER_MISMATCH")
             raw_size = pages[0] * page[0]
-            admitted = capacity(raw_size, shutil.disk_usage(destination.parent).free)
+            free_before_capture = shutil.disk_usage(destination.parent).free
+            admitted = capacity(raw_size, free_before_capture)
             capture.mkdir(mode=0o700)
             handle = os.open(raw, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             created = os.fstat(handle)
@@ -185,6 +190,7 @@ def backup(
             arena.assert_unchanged()
             stage("ARCHIVE_FINGERPRINT")
             archive_hash, archive_bytes = fingerprint(destination, deadline)
+            free_with_copies = shutil.disk_usage(destination.parent).free
             arena.assert_unchanged()
             arena.close()
             arena = None
@@ -219,6 +225,9 @@ def backup(
                 "disk_reserve_bytes": DISK_RESERVE_BYTES,
                 "concurrent_disk_headroom_bytes": CONCURRENT_HEADROOM_BYTES,
                 "temporary_raw_bytes": raw_size,
+                "peak_snapshot_and_archive_bytes": raw_size + archive_bytes,
+                "filesystem_free_before_capture_bytes": free_before_capture,
+                "filesystem_free_with_both_copies_bytes": free_with_copies,
                 "raw_snapshot_removed": raw_removed,
                 "sqlite_cache_kib": CACHE_KIB,
                 "mmap_limit_bytes": MMAP_BYTES,
