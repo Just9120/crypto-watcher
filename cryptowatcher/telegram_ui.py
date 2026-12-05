@@ -179,7 +179,7 @@ class ControlDeck:
         text = (
             f"{symbol} · {market(category)}\n"
             f"Алерты · {', '.join(alerts) or 'выключены'}\n"
-            f"Подписки сейчас · {subscriptions}\n"
+            f"Запрошенные WS-потоки · {subscriptions}\n"
             f"Пороги цены · {prices}\n"
             f"Порог оборота · ×{amount(parameters['turnover_ratio'])}"
         )
