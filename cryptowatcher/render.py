@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from math import isfinite
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, ReplyKeyboardMarkup
@@ -280,8 +281,57 @@ def enrichment_text(value: dict[str, Any], now_ms: int) -> str:
     return "\n".join(lines)
 
 
+def breakout_scenario(event: dict[str, Any]) -> str | None:
+    direction = event.get("direction")
+    if event.get("detector_id") != "breakout" or direction not in ("UP", "DOWN"):
+        return None
+    metrics = event["metrics"]
+    upper = direction == "UP"
+    boundary = metrics.get("range_high" if upper else "range_low")
+    buffer = metrics.get("breakout_buffer")
+    distance = metrics.get("breakout_distance")
+    if not all(
+        type(value) in (float, int) and isfinite(value) and value > 0
+        for value in (boundary, buffer, distance)
+    ):
+        return None
+    sign = 1 if upper else -1
+    trigger = boundary + sign * buffer
+    inputs = event.get("source_inputs", ())
+    candle = inputs[-1] if inputs else {}
+    closed = candle.get("close") if candle.get("end") == event["market_observation_ms"] else None
+    if closed is None:
+        closed = boundary + sign * distance
+    if (
+        type(closed) not in (float, int)
+        or not isfinite(closed)
+        or closed <= 0
+        or trigger <= 0
+        or sign * (closed - trigger) <= 0
+    ):
+        return None
+
+    side, beyond, invalidated = ("лонга", "выше", "ниже") if upper else ("шорта", "ниже", "выше")
+    timeframe = event["timeframe"]
+    return (
+        f"Сценарий для {side} · {timeframe}\n"
+        f"Свеча закрылась по {amount(closed)} USDT, {beyond} порога {amount(trigger)} USDT.\n"
+        f"Отмена при закрытии свечи {timeframe} на {amount(boundary)} USDT или {invalidated}."
+    )
+
+
 def notification_text(event: dict[str, Any], candidate: dict[str, Any], now_ms: int) -> str:
     episode = candidate["episode_snapshot"]
+    breakouts = [
+        item
+        for item in candidate.get("fresh_events", (event,))
+        if item["detector_id"] == "breakout" and freshness(item, now_ms) == "FRESH"
+    ]
+    scenario = (
+        breakout_scenario(max(breakouts, key=lambda item: (item["market_observation_ms"], item["strength"])))
+        if breakouts
+        else None
+    )
     reasons = {
         "first_detection": "Первое уведомление",
         "new_detector": "Подтверждение другим детектором",
@@ -309,6 +359,7 @@ def notification_text(event: dict[str, Any], candidate: dict[str, Any], now_ms: 
         + reasons[candidate["reason"]]
         + "\n\n"
         + event_summary(event, now_ms)
+        + (f"\n\n{scenario}" if scenario else "")
         + f"\n\nАктуальные подтверждения:\n{confirmations or 'нет'}."
         + (f"\nУстаревших подтверждений этой настройки: {expired}." if expired else "")
         + (f"\nИз других версий настроек: {other_settings}." if other_settings else "")

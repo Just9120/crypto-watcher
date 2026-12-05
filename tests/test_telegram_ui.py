@@ -555,6 +555,48 @@ def test_notification_full_confirmation_grid_fits_without_mutating_event(deck):
     assert json.dumps([event, delivery], sort_keys=True) == original
 
 
+@pytest.mark.parametrize(
+    ("direction", "side", "close", "trigger", "boundary", "invalidated"),
+    [
+        ("UP", "лонга", 102, 101, 100, "ниже"),
+        ("DOWN", "шорта", 88, 89, 90, "выше"),
+    ],
+)
+def test_combined_alert_explains_fresh_breakout_and_invalidation(
+    deck, direction, side, close, trigger, boundary, invalidated
+):
+    from cryptowatcher.events import EventEngine
+    from cryptowatcher.render import notification_entities, notification_text
+
+    from .test_events import NOW, candidate, observe
+
+    engine = EventEngine(deck.store)
+    observe(engine)
+    delivery = candidate(engine.history)
+    event = engine.history.get("event-head:" + delivery["event_ids"][0])
+    breakout = {
+        **event,
+        "detector_id": "breakout",
+        "timeframe": "5m",
+        "direction": direction,
+        "metrics": {"range_high": 100, "range_low": 90, "breakout_buffer": 1, "breakout_distance": 2},
+        "source_inputs": [{"end": NOW, "close": close}],
+    }
+    shown = notification_text(event, {**delivery, "fresh_events": [event, breakout]}, NOW)
+    assert f"Сценарий для {side} · 5m" in shown
+    assert f"по {close} USDT" in shown and f"порога {trigger} USDT" in shown
+    assert f"на {boundary} USDT или {invalidated}" in shown
+    assert len(shown.encode("utf-16-le")) // 2 < 4096
+    assert notification_entities(shown)
+    assert "Сценарий для" not in notification_text(event, delivery, NOW)
+    stale = {**breakout, "fresh_until_ms": NOW - 1}
+    assert "Сценарий для" not in notification_text(event, {**delivery, "fresh_events": [event, stale]}, NOW)
+    unresolved = {**breakout, "source_inputs": [{"end": NOW, "close": trigger}]}
+    assert "Сценарий для" not in notification_text(
+        event, {**delivery, "fresh_events": [event, unresolved]}, NOW
+    )
+
+
 async def test_domain_detector_buttons_are_revision_safe_and_independent_from_legacy_notifications(deck):
     original = deck.store.snapshot()
     delivery = (deck.store.enabled(), deck.digest.preference())
