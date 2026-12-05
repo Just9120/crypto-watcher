@@ -1003,8 +1003,12 @@ class EventEngine:
             and freshness(e, now_ms) == "FRESH"
         ]
         if eligible:
+            newest_first = sorted(eligible, key=lambda event: event["detection_ms"], reverse=True)
             with self.store.db:
-                self._notify(episode, max(eligible, key=lambda e: e["detection_ms"]), now_ms)
+                # Keep each fresh confirmation associated with the follow-up ACK.
+                # The newest opens the notification; the rest join that candidate.
+                for event in newest_first:
+                    self._notify(episode, event, now_ms)
                 episode["revision"] += 1
                 episode["available_at_ms"] = now_ms
                 self.history.version("episode", episode)
