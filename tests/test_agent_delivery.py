@@ -8,7 +8,7 @@ import pytest
 
 from cryptowatcher.agent_contract import V2_SETTINGS_FIELDS, envelope, public_settings, timestamp
 from cryptowatcher.agent_delivery import AgentConfig, AgentDelivery
-from cryptowatcher.config import OwnerSettings
+from cryptowatcher.config import InstrumentProfile, OwnerSettings
 from cryptowatcher.events import EventEngine, History
 from cryptowatcher.outcomes import OutcomeWorker
 from cryptowatcher.sources import Candle, Sources
@@ -73,7 +73,8 @@ def test_invalid_transport_is_isolated_and_never_echoes_values(changes):
     assert AgentConfig.from_env({}).state == "UNSET"
 
 
-async def test_atomic_admission_coalescing_and_telegram_independence(store):
+@pytest.mark.parametrize("custom_instrument", [False, True])
+async def test_atomic_admission_coalescing_and_telegram_independence(store, custom_instrument):
     requests = []
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda r: requests.append(r) or ack(r))
@@ -84,6 +85,13 @@ async def test_atomic_admission_coalescing_and_telegram_independence(store):
         assert store.snapshot() == before
         store.set_enabled(False)
         store.mute("spot/BTCUSDT", (NOW + 999999) / 1000)
+        if custom_instrument:
+            store.update(
+                before.revision,
+                before.settings.with_instrument_profile(
+                    "spot/BTCUSDT", InstrumentProfile(price_move_min=1.25)
+                ),
+            )
         radar = engine(store, delivery)
         observe(radar)
         assert delivery.diagnostics()["intents"] == 1
@@ -96,6 +104,11 @@ async def test_atomic_admission_coalescing_and_telegram_independence(store):
         assert payload["market_observed_at"] < payload["produced_at"]
         assert delivery.history.count("agent:successful:") == 1
         assert payload["reference_price"] == 102
+        assert set(payload["settings_snapshot"]) == V2_SETTINGS_FIELDS
+        if custom_instrument:
+            assert payload["effective_parameters"]["price_5m"] == 1.25
+            event = delivery.history.get(f"event:{payload['event_id']}:0000000001")
+            assert event["settings_snapshot"]["instrument_profiles"]
         assert SECRET not in encode(delivery.history.items("agent:"))
 
 

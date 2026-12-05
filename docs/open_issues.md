@@ -212,6 +212,14 @@ Native 5582657 / ac31b4cd25744ee5b34c766aec0702e3: 213 профильных те
 сразу берёт один bounded batch под общей блокировкой. Набор проверок
 не изменён. 174 профильных теста и quality PASS. Нужен точный Linux replay.
 
+Portable suite на ae7108e: 2454 PASS, 174 platform skips. Совокупное
+review обнаружило отклонение в закрытом контракте Agent v2: внутреннее
+instrument_profiles мешало проекции, если владелец настроил профиль.
+Проекция сохраняет прежний набор полей, передаёт применённые пороги
+через existing effective_parameters, полные настройки остаются в истории.
+57 тестов Agent, replay и пробуждения outcomes PASS. Изолированный Linux
+524bf8bf92f44bae8f82a7f41c83cc25 проверяет 868e243 с Agent выключенным.
+
 ## Checkpoint 2 декабря · штатный профиль радара и Telegram
 
 Checkpoint 2 декабря. Base `7ab2f617f714`, Draft PR #100 на `4fbd602`.

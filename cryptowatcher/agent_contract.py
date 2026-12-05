@@ -50,9 +50,9 @@ V2_SETTINGS_FIELDS = frozenset(
 
 
 def public_settings(value: dict[str, Any]) -> dict[str, Any]:
-    if set(value) - V2_SETTINGS_FIELDS - {"active_detectors"}:
+    if set(value) - V2_SETTINGS_FIELDS - {"active_detectors", "instrument_profiles"}:
         raise ValueError("Unsupported public v2 settings fields")
-    # Keep original values and legacy absences; never fill current defaults.
+    # Preserve the closed v2 settings shape. The event carries applied thresholds separately.
     return {key: item for key, item in value.items() if key in V2_SETTINGS_FIELDS}
 
 
