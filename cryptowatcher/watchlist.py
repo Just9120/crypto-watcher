@@ -20,6 +20,22 @@ CANDIDATE_LIMIT = 128
 SELECTION_DELAY_MS = 20_000
 HOLD_MS = 15 * 60_000
 RUNTIME_KEY = "watchlist:automatic:v1"
+# Verified against the listed Bybit Spot and USDT Perpetual units. Other
+# numeric prefixes may be part of an unrelated asset's ticker.
+LINEAR_BASE_ASSETS = {
+    "1000000BABYDOGE": "BABYDOGE",
+    "1000000MOG": "MOG",
+    "10000SATS": "SATS",
+    "1000BONK": "BONK",
+    "1000BTT": "BTT",
+    "1000CAT": "CAT",
+    "1000FLOKI": "FLOKI",
+    "1000LUNC": "LUNC",
+    "1000NEIROCTO": "NEIROCTO",
+    "1000PEPE": "PEPE",
+    "1000RATS": "RATS",
+    "1000TOSHI": "TOSHI",
+}
 
 
 @dataclass(frozen=True)
@@ -33,8 +49,9 @@ class Candidate:
     price_move: float
     turnover_ratio: float
 
-    def rank(self) -> tuple[float, int, str]:
-        return -self.score, -self.closed_ms, self.instrument
+    def rank(self) -> tuple[float, int, str, str]:
+        market, symbol = self.instrument.split("/", 1)
+        return -self.score, -self.closed_ms, symbol, market
 
 
 class Watchlist:
@@ -48,7 +65,9 @@ class Watchlist:
     @staticmethod
     def token(key: str, instruments: Mapping[str, Instrument]) -> str:
         item = instruments.get(key)
-        return item.base.upper() if item else key.split("/", 1)[1].removesuffix("USDT")
+        market, symbol = key.split("/", 1)
+        base = item.base.upper() if item else symbol.removesuffix("USDT")
+        return LINEAR_BASE_ASSETS.get(base, base) if market == "linear" else base
 
     def grouped(self, keys: Sequence[str], instruments: Mapping[str, Instrument]) -> dict[str, list[str]]:
         tokens: dict[str, list[str]] = {}

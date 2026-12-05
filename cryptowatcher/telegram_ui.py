@@ -596,8 +596,8 @@ class ControlDeck:
                 text,
                 keyboard(
                     [
-                        [("Добавить", "ui:addcoin"), ("Удалить", "ui:removecoin")],
-                        [("Очистить список", "ui:clear"), ("Уведомления", "ui:alerts")],
+                        [("Закрепить", "ui:addcoin"), ("Снять закрепление", "ui:removecoin")],
+                        [("Снять все закрепления", "ui:clear"), ("Уведомления", "ui:alerts")],
                         [("Заглушённые монеты", "ui:mutes")],
                         *([pages] if pages else []),
                     ]
@@ -1089,7 +1089,7 @@ class ControlDeck:
             if len(parts) == 1 and snapshot.settings.instruments():
                 await self.c.send(
                     update,
-                    f"Очистить все {len(snapshot.settings.instruments())} инструментов моего списка?",
+                    f"Снять все ручные закрепления ({len(snapshot.settings.instruments())} пар)?",
                     keyboard(
                         [
                             [("Очистить", f"ui:clear:{snapshot.revision}")],

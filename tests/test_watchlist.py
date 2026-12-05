@@ -120,3 +120,13 @@ def test_priority_queue_keeps_normal_capacity_and_ignores_future_retries(store):
             delivery.history.delete(key)
     following = [binding["delivery_id"] for _, binding in delivery.due(CLOSE)]
     assert following == [f"True-{i:02d}" for i in range(16, 22)] + [f"False-{i:02d}" for i in range(4, 18)]
+
+
+def test_contract_multiplier_does_not_create_a_second_token_slot(store):
+    keys = ("spot/PEPEUSDT", "linear/1000PEPEUSDT", "spot/1000PEPEUSDT", "linear/1000UNRELATEDUSDT")
+    watch = Watchlist(store)
+    assert watch.grouped(keys, populate(keys)) == {
+        "PEPE": list(keys[:2]),
+        "1000PEPE": [keys[2]],
+        "1000UNRELATED": [keys[3]],
+    }

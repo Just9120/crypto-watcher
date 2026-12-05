@@ -618,3 +618,17 @@ async def test_audit_copy_uses_primary_payload_and_its_error_does_not_block_prim
         assert engine.history.get("target:telegram") is None
     finally:
         await transport.close_audit()
+
+
+def test_first_telegram_for_an_existing_followed_episode_gets_priority(state):
+    admitted = set()
+    engine = EventEngine(state, selected("composite"), retain_enrichment=admitted.__contains__)
+    state.set_enabled(False)
+    observe(engine, NOW - 60_000)
+    admitted.add(engine.history.events()[0]["episode_id"])
+    state.set_enabled(True)
+    observe(engine, NOW, tf="5m", close=106)
+    pending = candidate(engine.history)
+    assert pending["episode_id"] in admitted
+    assert pending["reason"] == "first_detection"
+    assert pending["priority"] is True

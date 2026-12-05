@@ -954,7 +954,8 @@ class EventEngine:
             self.watchlist_priority(now_ms) if self.watchlist_priority is not None else settings.instruments()
         )
         priority = episode["instrument"] in watched or (
-            reason not in ("first_detection", "unchanged_episode")
+            reason != "unchanged_episode"
+            and episode["started_ms"] < event["market_observation_ms"]
             and self.retain_enrichment is not None
             and self.retain_enrichment(episode["episode_id"])
         )
