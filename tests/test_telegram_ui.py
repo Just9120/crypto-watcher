@@ -380,6 +380,7 @@ async def test_all_visible_readonly_panels_have_working_callbacks_and_bounded_da
         "ui:alerts:off",
         "ui:agenttoggle:",
         "ui:cardset:",
+        "ui:instedit:",
         "digest:on",
         "digest:off",
         "enrichment:on",
@@ -423,6 +424,8 @@ async def test_all_visible_readonly_panels_have_working_callbacks_and_bounded_da
                     pending.append(request)
     assert {
         "ui:card",
+        "ui:instruments",
+        "ui:instrument:spot/BTCUSDT",
         "ui:parameter_group:price",
         "ui:field:breakout_lookback",
         "ui:diag:storage",
@@ -430,6 +433,44 @@ async def test_all_visible_readonly_panels_have_working_callbacks_and_bounded_da
         "ui:commands",
         "ui:groups:analytics:detector",
     } <= seen
+
+
+async def test_owner_configures_major_instrument_markets_independently(deck):
+    before = deck.store.snapshot()
+    opened = update(callback="ui:instruments")
+    await deck.handle(opened, None)
+    buttons = {
+        item.callback_data
+        for row in opened.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard
+        for item in row
+    }
+    assert {"ui:instrument:spot/BTCUSDT", "ui:instrument:linear/BTCUSDT"} <= buttons
+    assert all(len(value.encode()) <= 64 for value in buttons if value)
+
+    toggle = f"ui:instedit:spot/BTCUSDT:1m:{before.revision}"
+    request = update(callback=toggle)
+    await deck.handle(request, None)
+    toggled = deck.store.snapshot()
+    assert "Алерты · 3m, 5m, 15m" in request.callback_query.edit_message_text.call_args.args[0]
+    assert toggled.settings.instrument_timeframes("linear/BTCUSDT") == ("1m", "3m", "5m", "15m")
+    await deck.handle(update(callback=toggle), None)
+    assert deck.store.snapshot() == toggled
+
+    await deck.handle(update(callback=f"ui:instedit:spot/BTCUSDT:price:{toggled.revision}"), None)
+    await deck.handle(update("1,25"), None)
+    spot = deck.store.snapshot()
+    assert spot.settings.instrument_profile("spot/BTCUSDT").price_move_min == 1.25
+    await deck.handle(update(callback=f"ui:instedit:linear/BTCUSDT:turnover:{spot.revision}"), None)
+    await deck.handle(update("1"), None)
+    assert deck.store.snapshot() == spot and deck.store.get_runtime(INPUT)
+    await deck.handle(update("4,5"), None)
+    both = deck.store.snapshot()
+    assert both.settings.instrument_profile("linear/BTCUSDT").turnover_spike_min == 4.5
+    await deck.handle(update(callback=f"ui:instedit:spot/BTCUSDT:reset:{both.revision}"), None)
+    reset = deck.store.snapshot().settings
+    assert reset.instrument_profile("spot/BTCUSDT") is None
+    assert reset.instrument_profile("linear/BTCUSDT") == both.settings.instrument_profile("linear/BTCUSDT")
+    assert reset.instruments() == before.settings.instruments()
 
 
 async def test_watchlist_pages_keep_all_instruments_without_message_flood(deck):
@@ -553,6 +594,48 @@ def test_notification_full_confirmation_grid_fits_without_mutating_event(deck):
     assert len(shown.encode("utf-16-le")) // 2 < 4096
     assert "<b>" not in shown and "**" not in shown
     assert json.dumps([event, delivery], sort_keys=True) == original
+
+
+@pytest.mark.parametrize(
+    ("direction", "side", "close", "trigger", "boundary", "invalidated"),
+    [
+        ("UP", "лонга", 102, 101, 100, "ниже"),
+        ("DOWN", "шорта", 88, 89, 90, "выше"),
+    ],
+)
+def test_combined_alert_explains_fresh_breakout_and_invalidation(
+    deck, direction, side, close, trigger, boundary, invalidated
+):
+    from cryptowatcher.events import EventEngine
+    from cryptowatcher.render import notification_entities, notification_text
+
+    from .test_events import NOW, candidate, observe
+
+    engine = EventEngine(deck.store)
+    observe(engine)
+    delivery = candidate(engine.history)
+    event = engine.history.get("event-head:" + delivery["event_ids"][0])
+    breakout = {
+        **event,
+        "detector_id": "breakout",
+        "timeframe": "5m",
+        "direction": direction,
+        "metrics": {"range_high": 100, "range_low": 90, "breakout_buffer": 1, "breakout_distance": 2},
+        "source_inputs": [{"end": NOW, "close": close}],
+    }
+    shown = notification_text(event, {**delivery, "fresh_events": [event, breakout]}, NOW)
+    assert f"Сценарий для {side} · 5m" in shown
+    assert f"по {close} USDT" in shown and f"порога {trigger} USDT" in shown
+    assert f"на {boundary} USDT или {invalidated}" in shown
+    assert len(shown.encode("utf-16-le")) // 2 < 4096
+    assert notification_entities(shown)
+    assert "Сценарий для" not in notification_text(event, delivery, NOW)
+    stale = {**breakout, "fresh_until_ms": NOW - 1}
+    assert "Сценарий для" not in notification_text(event, {**delivery, "fresh_events": [event, stale]}, NOW)
+    unresolved = {**breakout, "source_inputs": [{"end": NOW, "close": trigger}]}
+    assert "Сценарий для" not in notification_text(
+        event, {**delivery, "fresh_events": [event, unresolved]}, NOW
+    )
 
 
 async def test_domain_detector_buttons_are_revision_safe_and_independent_from_legacy_notifications(deck):

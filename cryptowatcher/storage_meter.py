@@ -107,13 +107,12 @@ def report(store: Store, now_ms: int | None = None) -> dict[str, Any]:
         for r in store.db.execute("SELECT * FROM market_counts")
     }
     settings = store.snapshot().settings
-    from dataclasses import asdict
     from hashlib import sha256
 
     from .storage import encode
 
     scope_key = sha256(
-        encode([store.get_runtime("history_generation", {}), asdict(settings)]).encode()
+        encode([store.get_runtime("history_generation", {}), settings.payload()]).encode()
     ).hexdigest()
     samples = store.get_runtime("storage_samples", [])
     same_scope = [

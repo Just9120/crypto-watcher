@@ -243,11 +243,12 @@ def test_generation_boundary_does_not_recreate_bootstrap_events_episodes_or_deli
     assert history.events(20)
 
 
-async def test_bounded_signed_delivery_and_telegram_independence(store):
+@pytest.mark.parametrize("custom_instrument", [False, True])
+async def test_bounded_signed_delivery_and_telegram_independence(store, custom_instrument):
     from .test_agent_delivery import test_atomic_admission_coalescing_and_telegram_independence as scenario
 
     bounded(store)
-    await scenario(store)
+    await scenario(store, custom_instrument)
 
 
 async def test_bounded_signed_retry_restart_reuses_identical_bytes(store):

@@ -15,6 +15,9 @@ import httpx
 from websockets.asyncio.client import connect
 
 from .config import (
+    BASE_TIMEFRAMES,
+    FAST_TIMEFRAMES,
+    MAJOR_SYMBOLS,
     METADATA_REFRESH_SECONDS,
     SOURCE_REFRESH_GRACE_SECONDS,
     TICKER_REFRESH_SECONDS,
@@ -33,8 +36,6 @@ SUBSCRIPTION_BUFFER_MESSAGES = 128
 SUBSCRIPTION_BUFFER_BYTES = 2 * 1024 * 1024
 SUBSCRIPTION_SHARD_TOPICS = 100
 LIVE_READ_AHEAD_SECONDS = 0.010
-BASE_TIMEFRAMES = ("5m", "15m")
-MAJOR_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT")
 PINNED_FAST_LIMIT = 16
 AUTO_FAST_LIMIT = 64
 SESSION_SHUTDOWN_SECONDS = 15
@@ -390,14 +391,14 @@ class BybitRadar(BybitREST):
     ) -> tuple[set[str], set[str]]:
         eligible = {instrument.key for instrument in active}
         majors = (f"{market}/{symbol}" for market in ("spot", "linear") for symbol in MAJOR_SYMBOLS)
-        pinned = [key for key in dict.fromkeys((*majors, *settings.instruments())) if key in eligible]
-        fixed = set(pinned[:PINNED_FAST_LIMIT])
-        base = {f"{key}/{tf}" for key in eligible for tf in (TIMEFRAMES if key in fixed else BASE_TIMEFRAMES)}
-        automatic = {
-            f"{key}/{tf}"
-            for key in sorted((followed & eligible) - fixed)[:AUTO_FAST_LIMIT]
-            for tf in ("1m", "3m")
-        }
+        pinned = tuple(dict.fromkeys((*majors, *settings.instruments())))
+        fast = {key: settings.fast_timeframes(key) for key in eligible.intersection((*pinned, *followed))}
+        pinned_with_fast = [key for key in pinned if fast.get(key)]
+        fixed = set(pinned_with_fast[:PINNED_FAST_LIMIT])
+        base = {f"{key}/{tf}" for key in eligible for tf in BASE_TIMEFRAMES}
+        base.update(f"{key}/{tf}" for key in fixed for tf in fast[key])
+        candidates = [key for key in sorted(followed - fixed) if fast.get(key)]
+        automatic = {f"{key}/{tf}" for key in candidates[:AUTO_FAST_LIMIT] for tf in fast[key]}
         return base, automatic
 
     async def _reconcile(self, settings: OwnerSettings) -> None:
@@ -406,7 +407,10 @@ class BybitRadar(BybitREST):
         base, automatic = self._scope_layers(active, settings, followed)
         new_streams = base | automatic
         self._fast_watchlist_overflow = sum(
-            f"{key}/5m" in base and f"{key}/1m" not in new_streams for key in settings.instruments()
+            f"{key}/5m" in base
+            and bool(settings.fast_timeframes(key))
+            and not any(f"{key}/{tf}" in new_streams for tf in FAST_TIMEFRAMES)
+            for key in settings.instruments()
         )
         current = self.store.snapshot()
         self._scope_revision = current.revision if settings == current.settings else None
@@ -905,18 +909,21 @@ class BybitRadar(BybitREST):
                 receive_error = exc
 
             if len(batch) > 1:
-                priority = set(self.store.snapshot().settings.instruments())
-                if self.followed_instruments is not None:
-                    priority.update(self.followed_instruments())
+                followed = self.followed_instruments() if self.followed_instruments is not None else set()
+                priority = followed.union(self.store.snapshot().settings.instruments())
 
-                def ordinary(item: tuple[dict[str, Any], int]) -> bool:
+                def rank(item: tuple[dict[str, Any], int]) -> int:
                     message = item[0]
                     parts = str(message.get("topic", "")).split(".") if isinstance(message, dict) else ()
-                    return len(parts) != 3 or f"{market}/{parts[2]}" not in priority
+                    if len(parts) != 3:
+                        return 2
+                    instrument = f"{market}/{parts[2]}"
+                    if parts[1] == "1" and instrument in followed:
+                        return 0  # Closed minute inputs unblock followed episode outcomes.
+                    return 1 if instrument in priority else 2
 
-                # The stable sort preserves order for each stream, including
-                # multiple frames for the same priority instrument.
-                batch.sort(key=ordinary)
+                # The stable sort preserves order within each stream.
+                batch.sort(key=rank)
             last_accepted_ms = 0
             for frame, at_ms in batch:
                 self.accept_message(market, frame, allowed, received_ms=at_ms)
@@ -1295,7 +1302,13 @@ class BybitRadar(BybitREST):
                 },
                 "active_streams": len(self.streams),
                 "timeframe_profile": {
-                    "fast_instruments": sum(stream.endswith("/1m") for stream in self.streams),
+                    "fast_instruments": len(
+                        {
+                            stream.rsplit("/", 1)[0]
+                            for stream in self.streams
+                            if stream.endswith(("/1m", "/3m"))
+                        }
+                    ),
                     "watchlist_without_fast": self._fast_watchlist_overflow,
                 },
                 "confirmed_sources": self.confirmed_source_diagnostic(self.server_now()),

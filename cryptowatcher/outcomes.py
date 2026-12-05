@@ -421,6 +421,7 @@ class OutcomeWorker:
             job, event, binding, result = item
             # Owner operations or a restarted worker cannot be overwritten by an old read.
             if self.history.get("outcome-job:" + job["outcome_id"]) == job:
+                previous_state = job["state"]
                 with timing.applying():
                     self.apply(job, event, binding, result, clock())
                 applied += 1
@@ -435,7 +436,7 @@ class OutcomeWorker:
                             "due_ms": due_ms,
                             "batch_started_ms": now_ms,
                             "completed_ms": finished_ms,
-                            "state_before_batch": job["state"],
+                            "state_before_batch": previous_state,
                             "eligible_for_retry_ms": job["next_attempt_ms"],
                         }
 

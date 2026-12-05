@@ -6,7 +6,7 @@ import pytest
 from telegram import MessageEntity
 from telegram.error import Forbidden, NetworkError, RetryAfter
 
-from cryptowatcher.config import OwnerSettings
+from cryptowatcher.config import InstrumentProfile, OwnerSettings
 from cryptowatcher.detectors import FORMULAS, Detection, evaluate
 from cryptowatcher.events import EventEngine
 from cryptowatcher.render import event_keyboard, notification_text
@@ -72,6 +72,27 @@ def delivery(state):
         lambda event, outbox, now: event["event_id"] + ":" + outbox["reason"],
         lambda event: None,
     )
+
+
+def test_instrument_alert_timeframes_do_not_disable_market_observations(state):
+    owner = state.snapshot()
+    state.update(
+        owner.revision, owner.settings.with_instrument_profile("spot/BTCUSDT", InstrumentProfile(("5m",)))
+    )
+    engine = EventEngine(state, selected("composite"))
+    observe(engine)
+    (legacy_timeframe_event,) = engine.history.events()
+    assert legacy_timeframe_event["timeframe"] == "1m"
+    assert (
+        engine.history.get("decision:telegram:" + legacy_timeframe_event["event_id"])["reason"]
+        == "timeframe_silent"
+    )
+    assert not engine.history.items("pending:telegram:")
+    observe(engine, tf="5m")
+    followup = candidate(engine.history)
+    assert followup["notification_state"]["timeframes"] == ["5m"]
+    observe(engine, market="linear")
+    assert len(engine.history.items("pending:telegram:")) == 2
 
 
 def test_atomic_history_identity_markets_settings_and_inputs(state):

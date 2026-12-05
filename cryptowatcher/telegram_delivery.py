@@ -149,7 +149,8 @@ class TelegramDelivery:
                         candidate["attempts"][-1]["result"] = "AMBIGUOUS_AFTER_RESTART"
                     if "text" not in candidate:
                         candidate["event_id"] = event["event_id"]
-                        candidate["text"] = self.renderer(event, candidate, clock())
+                        render_context = {**candidate, "fresh_events": fresh}
+                        candidate["text"] = self.renderer(event, render_context, clock())
                         if self.emphasis is not None:
                             candidate["text_entities"] = [
                                 entity.to_dict() for entity in self.emphasis(candidate["text"])

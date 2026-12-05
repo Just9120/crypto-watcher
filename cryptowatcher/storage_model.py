@@ -251,7 +251,6 @@ def measure_episodes(*, episodes: int = 512, members: int = 4) -> dict[str, Any]
     settings/definition reuse. Values vary at full float precision. Source
     arrays are absent because 12-month results do not own them.
     """
-    from dataclasses import asdict
     from uuid import NAMESPACE_URL, uuid5
 
     from .config import OwnerSettings
@@ -269,7 +268,7 @@ def measure_episodes(*, episodes: int = 512, members: int = 4) -> dict[str, Any]
         """)
         install(db)
         empty_pages = db.execute("PRAGMA page_count").fetchone()[0]
-        settings = asdict(OwnerSettings())
+        settings = OwnerSettings().payload()
         digest = hashlib.sha256()
         with db:
             for i in range(episodes):

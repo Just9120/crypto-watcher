@@ -1,11 +1,13 @@
 """Read-only snapshot races and bounded recovery completion must not wait a minute."""
 
 import copy
+import time
 from unittest.mock import AsyncMock
 
 import pytest
 
 from cryptowatcher.analytics_recovery import AnalyticsRecovery
+from cryptowatcher.bot import Controller
 from cryptowatcher.events import History, identity
 from cryptowatcher.ingestion import BybitRadar
 from cryptowatcher.market_storage import enable
@@ -78,6 +80,43 @@ async def test_completed_source_gap_wakes_due_job_before_one_minute_retry(store,
         worker.work(now + 2000)
         assert worker.history.get("outcome-head:" + job["outcome_id"])["state"] == "COMPLETE"
         assert recovery.history.count("analytics-gap-pending:") == 0
+    finally:
+        await radar.close()
+
+
+async def test_live_bootstrap_blocks_only_rest_and_still_wakes_arrived_outcomes(store, infrastructure):
+    now, radar, recovery, worker, job, event = prepare(store)
+    try:
+        controller = Controller(infrastructure, store, radar)
+        feed = {
+            "at": time.time(),
+            "bootstrap_pending_streams": 0,
+            "blocked_streams": 0,
+            "recovery_pending": 0,
+            "recovery_working": 0,
+        }
+        store.put_runtime("ingestion", feed)
+        store.put_runtime(
+            "last_poll_status", {"state": "OK", "at": time.time(), "available": 1, "requested": 1}
+        )
+        assert controller.maintenance_ready()
+        store.put_runtime("ingestion", {**feed, "recovery_pending": 1})
+        worker.apply(job, event, {"outcome_id": job["outcome_id"]}, worker.calculate(store, job, event), now)
+        assert recovery.history.count("analytics-gap-pending:") == 1
+        radar._get = AsyncMock()
+        assert not controller.maintenance_ready()
+        await controller.backfill_job(None)
+        assert recovery.history.count("analytics-gap-pending:") == 1
+
+        Sources(store).put(job["stream"], future())
+        await controller.backfill_job(None)
+        assert worker.history.get("outcome-job:" + job["outcome_id"]) is None
+        assert not recovery.history.count("analytics-gap-pending:")
+        assert store.get_runtime("analytics_recovery_worker")["mode"] == "LOCAL_ONLY"
+        radar._get.assert_not_awaited()
+        outcome = worker.history.get("outcome-head:" + job["outcome_id"])
+        assert outcome["state"] == "COMPLETE" and outcome["available_at_ms"] == now
+        assert outcome["window_end_ms"] == NOW + 5 * MINUTE
     finally:
         await radar.close()
 

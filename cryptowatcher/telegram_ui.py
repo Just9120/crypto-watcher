@@ -8,17 +8,18 @@ import json
 import re
 import time
 import uuid
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from telegram import Update
 
 from .analytics import cohorts
 from .analytics_worker import read_snapshot
-from .config import TIMEFRAMES, ConfigError, instrument_key
+from .config import MAJOR_INSTRUMENTS, TIMEFRAMES, ConfigError, InstrumentProfile, instrument_key
 from .detector_config import FAMILIES, PARAMETERS, effective_parameters
 from .diagnostics import snapshot as diagnostic_snapshot
 from .ingestion import BybitRadar
-from .storage import RevisionConflict
+from .storage import RevisionConflict, Snapshot
 from .telegram_views import (
     DIRECTION,
     FAMILY,
@@ -45,6 +46,10 @@ if TYPE_CHECKING:
 INPUT = "ui:v1:input"
 CUSTOM = "ui:v1:custom_parameters"
 PAGE_SIZE = 4
+INSTRUMENT_FIELDS = {
+    "price": ("price_move_min", "Порог цены"),
+    "turnover": ("turnover_spike_min", "Порог оборота"),
+}
 
 
 class ControlDeck:
@@ -58,6 +63,8 @@ class ControlDeck:
         field = value.get("field", "")
         if value.get("kind") in ("add", "remove"):
             return "radar"
+        if value.get("kind") == "instrument_parameter":
+            return "instrument:" + value["instrument"]
         for group, fields in {
             "price": ["price_move_min", *["price_" + tf for tf in TIMEFRAMES]],
             "turnover": ["turnover_ratio", "turnover_lookback"],
@@ -132,6 +139,7 @@ class ControlDeck:
             "alerts_disabled": "уведомления были выключены",
             "muted": "монета была заглушена",
             "detector_silent": "семейство не выбрано для уведомлений",
+            "timeframe_silent": "таймфрейм выключен для уведомлений этого инструмента",
             "not_fresh": "наблюдение уже не было свежим",
             "historical_observation": "историческое наблюдение",
             "awaiting_rearm": "ожидалось новое независимое движение",
@@ -157,20 +165,59 @@ class ControlDeck:
             content = io.BytesIO(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False).encode())
             await update.effective_message.reply_document(document=content, filename=name)
 
+    async def instrument(self, update: Update, snapshot: Snapshot, instrument: str) -> None:
+        if instrument not in MAJOR_INSTRUMENTS:
+            raise ConfigError("Выберите основной инструмент")
+        category, symbol = instrument.split("/")
+        parameters = effective_parameters(snapshot.settings, instrument)
+        alerts = snapshot.settings.instrument_timeframes(instrument)
+        subscriptions = "ожидают данных"
+        if isinstance(self.c.market, BybitRadar) and self.c.market.streams:
+            active = [tf for tf in TIMEFRAMES if f"{instrument}/{tf}" in self.c.market.streams]
+            subscriptions = ", ".join(active) or "нет активных"
+        prices = " · ".join(f"{tf} {amount(parameters['price_' + tf])}%" for tf in TIMEFRAMES)
+        text = (
+            f"{symbol} · {market(category)}\n"
+            f"Алерты · {', '.join(alerts) or 'выключены'}\n"
+            f"Запрошенные WS-потоки · {subscriptions}\n"
+            f"Пороги цены · {prices}\n"
+            f"Порог оборота · ×{amount(parameters['turnover_ratio'])}"
+        )
+        controls = [
+            [
+                (("✓ " if tf in alerts else "") + tf, f"ui:instedit:{instrument}:{tf}:{snapshot.revision}")
+                for tf in TIMEFRAMES
+            ],
+            [
+                (label, f"ui:instedit:{instrument}:{field}:{snapshot.revision}")
+                for field, (_, label) in INSTRUMENT_FIELDS.items()
+            ],
+        ]
+        if snapshot.settings.instrument_profile(instrument) is not None:
+            controls.append(
+                [("Сбросить настройки монеты", f"ui:instedit:{instrument}:reset:{snapshot.revision}")]
+            )
+        await self.c.send(update, text, keyboard(controls, back="instruments"))
+
     async def prompt(self, update: Update, kind: str, field: str = "", selected: str = "") -> None:
         snapshot = self.c.store.snapshot()
         self.cancel()
-        self.c.store.put_runtime(
-            INPUT,
-            {
-                "kind": kind,
-                "field": field,
-                "market": selected or snapshot.settings.bybit_category,
-                "revision": snapshot.revision,
-                "at": time.time(),
-            },
-        )
-        if kind in ("add", "remove"):
+        pending = {"kind": kind, "field": field, "revision": snapshot.revision, "at": time.time()}
+        if kind == "instrument_parameter":
+            pending["instrument"] = selected
+        else:
+            pending["market"] = selected or snapshot.settings.bybit_category
+        self.c.store.put_runtime(INPUT, pending)
+        if kind == "instrument_parameter":
+            _, label = INSTRUMENT_FIELDS[field]
+            category, symbol = selected.split("/")
+            constraint = "процент больше нуля" if field == "price" else "множитель больше 1"
+            text = (
+                f"{label} · {symbol} · {market(category)}\n"
+                f"Введите {constraint} или «по умолчанию», чтобы наследовать общий профиль."
+            )
+            rows = []
+        elif kind in ("add", "remove"):
             text = ("Добавление" if kind == "add" else "Удаление") + " монет\n"
             text += f"Рынок ввода: {market(selected or snapshot.settings.bybit_category)}.\n"
             text += "Отправьте BTC,ETH или явный рынок: spot/BTC,linear/ETH."
@@ -236,6 +283,21 @@ class ControlDeck:
                     p.split("/")[1] for p in selected if p.startswith(snapshot.settings.bybit_category + "/")
                 ),
             )
+        elif value["kind"] == "instrument_parameter":
+            field, _ = INSTRUMENT_FIELDS[value["field"]]
+            instrument = value["instrument"]
+            profile = snapshot.settings.instrument_profile(instrument) or InstrumentProfile()
+            raw = text.strip().casefold()
+            entered = None if raw == "по умолчанию" else raw.replace(",", ".")
+            profile = InstrumentProfile.from_payload(
+                {
+                    "timeframes": profile.timeframes,
+                    "price_move_min": profile.price_move_min,
+                    "turnover_spike_min": profile.turnover_spike_min,
+                    field: entered,
+                }
+            )
+            settings = snapshot.settings.with_instrument_profile(instrument, profile)
         else:
             field = value["field"]
             if field == "outcome_horizons":
@@ -745,6 +807,42 @@ class ControlDeck:
         elif action in ("cancel", "home"):
             self.cancel()
             await self.c.command(update, "home")
+        elif action == "instruments" and len(parts) == 1:
+            controls = []
+            for category in ("spot", "linear"):
+                row = []
+                for instrument in MAJOR_INSTRUMENTS:
+                    kind, symbol = instrument.split("/")
+                    if kind == category:
+                        row.append(
+                            (f"{symbol.removesuffix('USDT')} · {market(kind)}", f"ui:instrument:{instrument}")
+                        )
+                controls.append(row[:2])
+                controls.append(row[2:])
+            await self.c.send(update, "Выберите монету и рынок.", keyboard(controls, back="settings"))
+        elif action == "instrument" and len(parts) == 2:
+            await self.instrument(update, snapshot, parts[1])
+        elif action == "instedit" and len(parts) == 4:
+            instrument, field, revision = parts[1:]
+            if instrument not in MAJOR_INSTRUMENTS:
+                raise ConfigError("Выберите основной инструмент")
+            if revision != str(snapshot.revision):
+                raise RevisionConflict("Настройки монеты изменились. Откройте панель заново")
+            if field in INSTRUMENT_FIELDS:
+                await self.prompt(update, "instrument_parameter", field, selected=instrument)
+                return
+            profile = snapshot.settings.instrument_profile(instrument) or InstrumentProfile()
+            if field == "reset":
+                profile = InstrumentProfile()
+            elif field in TIMEFRAMES:
+                tfs = set(snapshot.settings.instrument_timeframes(instrument)) ^ {field}
+                ordered = tuple(tf for tf in TIMEFRAMES if tf in tfs)
+                profile = replace(profile, timeframes=None if ordered == TIMEFRAMES else ordered)
+            else:
+                raise ConfigError("Неизвестная настройка монеты")
+            changed = snapshot.settings.with_instrument_profile(instrument, profile)
+            after = self.c.store.update(snapshot.revision, changed)
+            await self.instrument(update, after, instrument)
         elif action == "parameters":
             await self.c.send(
                 update,
@@ -842,7 +940,7 @@ class ControlDeck:
             await self.c.send(
                 update,
                 f"Карточка и ввод\nСейчас: {market(s.bybit_category)}, {s.signal_timeframe}.\n"
-                "Это пример/карточка и рынок ввода монет без префикса. Основной радар обрабатывает оба рынка и все 4 TF.",
+                "Это пример/карточка и рынок ввода монет без префикса. Оба рынка сканируются на 5m/15m. Быстрые 1m/3m доступны для ограниченной группы.",
                 keyboard(
                     [
                         [
