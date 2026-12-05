@@ -73,7 +73,11 @@ def test_full_inventory_and_manual_workflow_have_no_delivery_schedule_or_credent
     root = Path(__file__).resolve().parents[1]
     text = (root / ".github/workflows/full-validation.yml").read_text()
     workflow = yaml.load(text, Loader=yaml.BaseLoader)
+    assert workflow["name"] == "Full regression"
     assert set(workflow["on"]) == {"workflow_dispatch"}
+    assert set(workflow["on"]["workflow_dispatch"]["inputs"]) == {"revision"}
+    assert set(workflow["jobs"]) == {"full"}
+    assert "github.ref == 'refs/heads/main'" in workflow["jobs"]["full"]["if"]
     assert workflow["permissions"] == {"contents": "read"}
     assert "secrets." not in text and "environment:" not in text
     assert "schedule:" not in text and "release.yml" not in text
@@ -85,6 +89,19 @@ def test_full_inventory_and_manual_workflow_have_no_delivery_schedule_or_credent
     )
     assert any("scripts/image_checks.py" in cmd for _, cmd in commands)
     assert any("scripts/qualify_numeric_boundary.py" in cmd for _, cmd in commands)
+
+
+def test_specialized_radar_workflow_is_manual_and_isolated_from_delivery():
+    root = Path(__file__).resolve().parents[1]
+    text = (root / ".github/workflows/tiered-radar-validation.yml").read_text()
+    workflow = yaml.load(text, Loader=yaml.BaseLoader)
+    assert set(workflow["on"]) == {"workflow_dispatch"}
+    assert set(workflow["on"]["workflow_dispatch"]["inputs"]) == {"revision"}
+    assert workflow["permissions"] == {"contents": "read"}
+    assert set(workflow["jobs"]) == {"tiered-radar"}
+    assert "secrets." not in text and "environment:" not in text
+    assert "Verify exact candidate before setup" in text
+    assert "--network none" in text and "/probe.py" in text
 
 
 @pytest.mark.parametrize("mode", ["native_failure", "missing_junit", "success_with_skip"])

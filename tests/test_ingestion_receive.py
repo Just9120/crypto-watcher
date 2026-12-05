@@ -15,11 +15,14 @@ async def test_buffered_receive_preserves_all_frames_and_yields_to_other_work(st
     ]
     seen, progress = [], []
 
+    pending = iter(messages)
+
     class Buffered:
         async def recv(self):
-            if len(seen) == len(messages):
-                raise asyncio.CancelledError
-            return json.dumps(messages[len(seen)])
+            frame = next(pending, None)
+            if frame is None:
+                raise EOFError("socket closed")
+            return json.dumps(frame)
 
     def accept(market, value, streams, *, received_ms):
         assert market == "spot" and streams == allowed and type(received_ms) is int
@@ -34,7 +37,7 @@ async def test_buffered_receive_preserves_all_frames_and_yields_to_other_work(st
 
     sibling = asyncio.create_task(other_work())
     try:
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(EOFError, match="socket closed"):
             await radar._receive_messages(Buffered(), "spot:0", "spot", allowed)
         await sibling
         assert seen == messages

@@ -1,8 +1,8 @@
 # CryptoWatcher
 
-Deterministic radar Bybit для владельца в Telegram. Согласованный результат — Spot USDT и USDT Perpetual, четыре одновременных TF, пять detectors, episodes/history/outcomes и advisory context для отдельного trading agent. Radar не исполняет ордера и не вызывает LLM. Цель этого проекта — alerts для ручной торговли и готовый handoff; credentials/binding/receiver activation выполняются в принимающем проекте и не требуются для manual radar.
+CryptoWatcher — радар Bybit Spot USDT и USDT Perpetual для ручного анализа рынка по сигналам в Telegram. Пять детерминированных detectors формируют наблюдения, историю эпизодов и результаты сопровождения. Подключение отдельного trading agent относится к историческому контракту совместимости.
 
-Radar обрабатывает широкий metadata/liquidity universe обоих рынков и native `1m/3m/5m/15m` одновременно через public WebSocket. Пять versioned detectors создают persistent events и episodes; Telegram delivery имеет независимые attempts/retry. Custom thresholds сохранены. Telegram управляет typed watchlist, profiles/manual settings без restart, detectors, market-specific mutes, alerts/digest toggles, историей и outcomes. Статусы поставки и следующих подсистем — в [плане](docs/open_issues.md).
+В штатном профиле радар обрабатывает закрытые свечи `5m/15m` по всему допустимому рынку и `1m/3m` по ограниченной группе инструментов. Watchlist даёт приоритет и участвует в формировании быстрой группы. Целевой срок до ACK Telegram для watchlist и значимых обновлений сопровождаемых эпизодов — 60 секунд после закрытия свечи. Пять versioned detectors создают persistent events и episodes; Telegram delivery имеет независимые attempts/retry. Custom thresholds сохранены. Telegram управляет typed watchlist, profiles/manual settings без restart, detectors, market-specific mutes, alerts/digest toggles, историей и outcomes. Статусы поставки и следующих подсистем — в [плане](docs/open_issues.md).
 
 ## Документация
 
@@ -10,14 +10,14 @@ Radar обрабатывает широкий metadata/liquidity universe обо
 - [Current Goal, Validation Plan, findings и checkpoint](docs/open_issues.md)
 - [State ownership, JSON compatibility и SQLite migration](docs/state_contract.md)
 - [Runtime boundaries](docs/architecture.md)
-- [Handoff в trading agent: contract, example, границы и checklist подключения](docs/runbooks/agent-delivery.md#handoff-принимающему-проекту)
+- [Исторический контракт совместимости с trading agent](docs/runbooks/agent-delivery.md#handoff-принимающему-проекту)
 - [CI/CD, VPS target, первая поставка и recovery](docs/runbooks/delivery.md)
 - [Хранение, routine disk backup и разовый reset](docs/runbooks/bounded-storage-reset.md)
 - [Исторический tooling: конвертация qualified history backup](docs/runbooks/delivery.md#изолированная-конвертация-legacy-history-backup)
 - [Исторический tooling: compact snapshot](docs/runbooks/delivery.md#read-only-измерение-compact-current-dataset)
 - [Repository procedures](AGENTS.md) и [CI/CD configuration contract](ci-cd-rules.md)
 
-Хранение обновляется по [D22/E13](docs/product_scope.md#e13--компактное-хранение-сроки-и-новый-период-истории): подробности30d, свечи35d, quality summaries12mo; желаемый объём25GB, допустимый предел30GB вместе с indexes/free pages/WAL/SHM/journal. Прежний разовый сброс тестовой market history завершён; текущая Goal сохраняет накопленные данные и не разрешает повторный reset. Статус реализации — в плане.
+Требования к [хранению](docs/product_scope.md#e13--компактное-хранение-сроки-и-новый-период-истории) задают 72 часа для общих свечей, 30 суток для подробностей episodes и 12 месяцев для описательных агрегатов. Потолок рабочей БД — 35 ГБ с индексами, свободными страницами и журналами. Резерв диска и место для резервного копирования учитываются отдельно. Статус реализации — в плане.
 
 ## Stack и установка
 
@@ -133,9 +133,11 @@ python -m ruff format .
 
 Canonical entrypoint: `python scripts/checks.py full`; inventory без выполнения:
 `python scripts/checks.py full --plan`. Полный запуск — отдельное поручение владельца,
-не побочный эффект аудита/обычного CI. Новый manual workflow `full-validation.yml`
-доступен только отmain, не вызываетrelease/CD и не получает production credentials.
-Его настройка не означает запуск или успешную полную регрессию.
+поэтому обычный CI его не запускает. Workflow `Full regression` (`full-validation.yml`)
+выполняется по ручному запросу с точным SHA `main`, без production credentials.
+Прицельный двухволновой сценарий запускается отдельно через `Tiered radar diagnostic`
+(`tiered-radar-validation.yml`) на указанном SHA кандидата. Он использует тестовый
+Telegram, изолированный контейнер и сохраняет отчёт при провале порогов.
 
 На отдельном Linux/Python3.11 checkout после fresh fetch и безопасногоfast-forward
 на точныйmainSHA, с установленными hash-locked bootstrap/dev dependencies, gcc/bash
@@ -175,7 +177,14 @@ Telegram/agent и30min/24h observation: для них нужны свои усл
 полный manual профиль их не запускает и не выдаёт себя за поставку.
 
 
-`quality` проверяет canonical doc links/fences, Ruff lint/format и mypy. `test` запускает meaningful regression suite; `all` объединяет оба этапа. PR CI исполняет оба с конечной numeric qualification между ними; trusted release проверяет `all`. Во время разработки допустим точечный pytest по затронутому риску. Coverage target не задан. Основной merge gate — GitHub `ci-required` на актуальной PR test merge revision; local PASS его не заменяет.
+`quality` проверяет ссылки и блоки документации, Ruff lint/format и mypy.
+`test` запускает регрессионные тесты. `all` объединяет оба этапа.
+Workflow `CI` (`ci.yml`) на PR использует `scripts/impact.py` для выбора docs
+или полного PR-профиля с совместной numeric/storage qualification, проверкой
+образа и пакета. Влияющие на runtime изменения в `main` проходят `Deploy`
+(`release.yml`) на точном SHA через штатную проверку `all` и production gates.
+Документационные изменения проходят selector без сборки и поставки.
+Merge gate — `ci-required` на актуальной PR test merge revision.
 
 После native build и quality Linux PR CI выполняет `python scripts/qualify_numeric_boundary.py`:
 конечная временная SQLite с129572frames/8292608owners/313564240metrics,

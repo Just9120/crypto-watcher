@@ -178,9 +178,23 @@ def test_workflow_trust_boundaries_and_pinned_actions():
                 if "uses" in step:
                     assert re.fullmatch(r"actions/[a-z-]+@[0-9a-f]{40}", step["uses"])
     ci = (root / ".github/workflows/ci.yml").read_text()
+    ci_profile = yaml.load(ci, Loader=yaml.BaseLoader)
+    assert ci_profile["name"] == "CI"
+    assert ci_profile["on"] == {"pull_request": {"branches": ["main"]}}
+    assert set(ci_profile["jobs"]["ci-required"]["needs"]) == {
+        "select",
+        "documentation",
+        "validation",
+        "storage-boundary",
+    }
     assert "pull_request_target" not in ci and "secrets." not in ci
     assert "if: always()" in ci and 'test "$VALIDATION" = success' in ci
     release = (root / ".github/workflows/release.yml").read_text()
+    deploy_profile = yaml.load(release, Loader=yaml.BaseLoader)
+    assert deploy_profile["name"] == "Deploy"
+    assert deploy_profile["on"] == {"push": {"branches": ["main"]}, "workflow_dispatch": ""}
+    assert deploy_profile["jobs"]["production"]["needs"] == "build"
+    assert "github.ref == 'refs/heads/main'" in deploy_profile["jobs"]["select"]["if"]
     assert "cancel-in-progress: false" in release
     assert (
         'python scripts/deliver_release.py "$REVISION" "$RUN_ID" --ssh-directory "$RUNNER_TEMP/cw-ssh"'

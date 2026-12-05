@@ -231,11 +231,13 @@ class OutcomeWorker:
         request_gap: Callable[[str, int, int], str | None] | None = None,
         *,
         on_outcome: Callable[[dict[str, Any]], None] | None = None,
+        replay_admission: bool = True,
     ) -> None:
         self.store = store
         self.history = History(store)
         self.request_gap = request_gap
         self.on_outcome = on_outcome
+        self.replay_admission = replay_admission
         with store.db:
             previous = self.history.get("outcome-method:" + METHOD)
             if previous is not None and previous != DEFINITION:
@@ -298,6 +300,8 @@ class OutcomeWorker:
             self.history.put(hold, {"start": event["reference_time_ms"], "end": due})
 
     def bootstrap(self, batch: int = 20) -> None:
+        if not self.replay_admission:
+            return
         admission = self.history.get("outcome-admission", {"cursor": "", "complete": False})
         if admission["complete"]:
             return
@@ -410,9 +414,10 @@ class OutcomeWorker:
         read_seconds = time.monotonic() - started
         applied = 0
         completed_lags = []
+        slowest: dict[str, Any] | None = None
 
         def apply_prepared(item: Any) -> None:
-            nonlocal applied
+            nonlocal applied, slowest
             job, event, binding, result = item
             # Owner operations or a restarted worker cannot be overwritten by an old read.
             if self.history.get("outcome-job:" + job["outcome_id"]) == job:
@@ -420,13 +425,19 @@ class OutcomeWorker:
                     self.apply(job, event, binding, result, clock())
                 applied += 1
                 if result["state"] == "COMPLETE":
-                    completed_lags.append(
-                        max(
-                            0,
-                            clock()
-                            - job.get("due_ms", event["reference_time_ms"] + job["horizon_min"] * MINUTE),
-                        )
-                    )
+                    due_ms = job.get("due_ms", event["reference_time_ms"] + job["horizon_min"] * MINUTE)
+                    finished_ms = clock()
+                    lag_ms = max(0, finished_ms - due_ms)
+                    completed_lags.append(lag_ms)
+                    if slowest is None or lag_ms > slowest["lag_ms"]:
+                        slowest = {
+                            "lag_ms": lag_ms,
+                            "due_ms": due_ms,
+                            "batch_started_ms": now_ms,
+                            "completed_ms": finished_ms,
+                            "state_before_batch": job["state"],
+                            "eligible_for_retry_ms": job["next_attempt_ms"],
+                        }
 
         await publish(prepared, apply_prepared)
         from .queue_health import completed_batch
@@ -439,6 +450,7 @@ class OutcomeWorker:
             time.monotonic() - started,
             read_seconds=read_seconds,
             timing=timing,
+            slowest=slowest,
         )
         return applied
 

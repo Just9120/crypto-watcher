@@ -99,12 +99,9 @@ async def discover(adapter: BybitREST, market: str) -> tuple[dict[str, Instrumen
 def active_instruments(
     instruments: dict[str, Instrument], tickers: dict[str, dict[str, Any]], settings: OwnerSettings
 ) -> tuple[list[Instrument], dict[str, str]]:
-    selected = set(settings.instruments())
     active: list[Instrument] = []
     excluded: dict[str, str] = {}
     for key, instrument in instruments.items():
-        if settings.alert_universe_mode == "custom" and key not in selected:
-            continue
         try:
             liquidity = finite(tickers[key]["turnover24h"])
             finite(tickers[key]["lastPrice"], positive=True)
@@ -115,7 +112,6 @@ def active_instruments(
             excluded[key] = "below_liquidity_floor"
         else:
             active.append(instrument)
-    if settings.alert_universe_mode == "custom":
-        for key in selected - instruments.keys():
-            excluded[key] = "instrument_ineligible_or_unknown"
+    for key in set(settings.instruments()) - instruments.keys():
+        excluded[key] = "instrument_ineligible_or_unknown"
     return active, excluded

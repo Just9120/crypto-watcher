@@ -21,6 +21,9 @@ from typing import Any
 APP = Path("/opt/crypto_watcher")
 DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
 SUFFIXES = ("-wal", "-shm", "-journal", "")
+PRIVATE_MEMORY_MIB = 512
+ARCHIVE_MEMORY_MIB = 4096
+HOST_MEMORY_RESERVE_MIB = 1536
 
 
 def require(value: Any, message: str) -> None:
@@ -179,8 +182,14 @@ def remove_staged_test_history(files: list[dict[str, Any]], source: Path, direct
 
 
 def offline_command(
-    image: str, database: str, args: list[str], *, reset_helper: Path | None = None
+    image: str,
+    database: str,
+    args: list[str],
+    *,
+    reset_helper: Path | None = None,
+    private_state_only: bool = False,
 ) -> list[str]:
+    memory = f"{PRIVATE_MEMORY_MIB}m" if private_state_only else f"{ARCHIVE_MEMORY_MIB // 1024}g"
     return [
         *DOCKER,
         "run",
@@ -192,8 +201,8 @@ def offline_command(
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
         "--user=10001:10001",
-        "--memory=4g",
-        "--memory-swap=4g",
+        f"--memory={memory}",
+        f"--memory-swap={memory}",
         "--cpus=1",
         "--pids-limit=64",
         "--env-file",
@@ -235,6 +244,18 @@ def failure_details(exc: Exception) -> dict[str, Any]:
             }:
                 details["failure_code"] = code
     return details
+
+
+def require_memory_reserve(container_memory_mib: int) -> None:
+    available = next(
+        int(line.split()[1]) * 1024
+        for line in Path("/proc/meminfo").read_text().splitlines()
+        if line.startswith("MemAvailable:")
+    )
+    require(
+        available >= (container_memory_mib + HOST_MEMORY_RESERVE_MIB) * 1024**2,
+        "Insufficient validation memory reserve",
+    )
 
 
 def execute(
@@ -283,6 +304,7 @@ def execute(
     require(source.is_file() and source.resolve() == source, "Working database missing")
     started = time.monotonic()
     deadline = started + 840
+    validation_memory_mib = PRIVATE_MEMORY_MIB if discard_test_history else ARCHIVE_MEMORY_MIB
 
     def run(args: list[str], *, timeout: float = 20, recovery: bool = False) -> str:
         remaining = min(timeout, deadline + (30 if recovery else 0) - time.monotonic())
@@ -336,6 +358,8 @@ def execute(
             "Unsafe runtime config",
         )
         env_hash = fingerprint(env)
+        if discard_test_history:
+            require_memory_reserve(validation_memory_mib)
         name = (
             "fresh-measurement-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:8]
         )
@@ -355,6 +379,8 @@ def execute(
             "delivery_record": records[0],
             "env_sha256": env_hash,
             "scheduled_tasks": False,
+            "validation_memory_mib": validation_memory_mib,
+            "host_memory_reserve_mib": HOST_MEMORY_RESERVE_MIB,
             "archive_method": "OWNER_APPROVED_TEST_HISTORY_DISCARD"
             if discard_test_history
             else "RETAIN_ORIGINAL"
@@ -377,7 +403,10 @@ def execute(
             sync_directory(folder)
 
         def offline(database: str, args: list[str], timeout: float) -> str:
-            return run(offline_command(c["Image"], database, args), timeout=timeout)
+            return run(
+                offline_command(c["Image"], database, args, private_state_only=discard_test_history),
+                timeout=timeout,
+            )
 
         relative = "/data/sqlite/" + name
         private_code = "import json,os;from pathlib import Path;from cryptowatcher.storage import Store;from cryptowatcher.reset_history import private_state,signature;s=Store(Path(os.environ['DATABASE_FILE']),233382575,readonly=True);print(json.dumps({'private_sha256':signature(private_state(s)),'generation':s.get_runtime('history_generation')}));s.close()"
@@ -396,14 +425,7 @@ def execute(
                 "Writer did not stop",
             )
             require(identity(source)[:2] == source_identity, "Working database identity changed")
-            memory = {
-                line.split(":", 1)[0]: int(line.split()[1]) * 1024
-                for line in Path("/proc/meminfo").read_text().splitlines()
-            }
-            require(
-                memory.get("MemAvailable", 0) >= 4 * 1024**3 + 1536 * 1024**2,
-                "Insufficient validation memory reserve",
-            )
+            require_memory_reserve(validation_memory_mib)
             phase(
                 "DISCARD_AUTHORIZED"
                 if discard_test_history
@@ -487,6 +509,7 @@ def execute(
                             *(["--clear-light-test-history"] if clear_light_test_history else []),
                         ],
                         reset_helper=reset_helper,
+                        private_state_only=True,
                     ),
                     timeout=135,
                 )

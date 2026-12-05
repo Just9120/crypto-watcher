@@ -381,7 +381,8 @@ async def test_strength_boundary_new_family_and_send_time_settings_race(state):
     assert episode["last_notified"]["settings_revision"] != state.snapshot().revision
 
 
-async def test_confirmation_during_send_gets_followup_with_frozen_revisions(state):
+@pytest.mark.parametrize("timeframes", [("3m",), ("3m", "5m")])
+async def test_confirmation_during_send_gets_followup_with_frozen_revisions(state, timeframes):
     engine = EventEngine(state, selected("composite"))
     observe(engine)
     first = candidate(engine.history)
@@ -407,8 +408,9 @@ async def test_confirmation_during_send_gets_followup_with_frozen_revisions(stat
 
     async def interleaved(*args, **kwargs):
         assert not state.db.in_transaction
-        clock[0] = NOW + 3000
-        engine.observe("spot/BTCUSDT/3m", window(tf="3m"), 1e6, 0.01, clock[0], live=True)
+        for index, tf in enumerate(timeframes):
+            clock[0] = NOW + 3000 + index
+            engine.observe("spot/BTCUSDT/" + tf, window(tf=tf), 1e6, 0.01, clock[0], live=True)
         clock[0] = NOW + 4000
         return SimpleNamespace(message_id=1)
 
@@ -419,14 +421,24 @@ async def test_confirmation_during_send_gets_followup_with_frozen_revisions(stat
     )  # Later event revision never enters frozen live context.
     followup = candidate(engine.history)
     assert followup["reason"] == "new_timeframe" and followup["delivery_id"] != first["delivery_id"]
-    assert followup["event_revisions"] == {followup["event_ids"][0]: 1}
+    assert followup["event_revisions"] == dict.fromkeys(followup["event_ids"], 1)
+    linked = {
+        engine.history.get(f"event:{event_id}:0000000001")["timeframe"]: event_id
+        for event_id in followup["event_ids"]
+    }
+    assert set(linked) == set(timeframes)
     clock[0] = NOW + 6000
     bot.send_message.side_effect = None
     bot.send_message.return_value = SimpleNamespace(message_id=2)
     await transport.send_due(bot, clock[0], clock=lambda: clock[0])
     assert not engine.history.items("pending:") and bot.send_message.await_count == 2
-    records = engine.history.items("decision:telegram:" + followup["event_ids"][0] + ":")
-    assert [v["reason"] for _, v in records] == ["delivery_pending", "new_timeframe"]
+    for tf, event_id in linked.items():
+        records = engine.history.items("decision:telegram:" + event_id + ":")
+        assert [v["reason"] for _, v in records] == [
+            "delivery_pending",
+            "new_timeframe" if tf == timeframes[-1] else "coalesced",
+        ]
+        assert records[-1][1]["delivery_id"] == followup["delivery_id"]
 
 
 async def test_bounded_retry_batch_does_not_starve_later_ready_delivery(state):

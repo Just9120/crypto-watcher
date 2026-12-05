@@ -32,6 +32,11 @@ from .universe import CLASSIFICATION_VERSION, Instrument, active_instruments, di
 SUBSCRIPTION_BUFFER_MESSAGES = 128
 SUBSCRIPTION_BUFFER_BYTES = 2 * 1024 * 1024
 SUBSCRIPTION_SHARD_TOPICS = 100
+LIVE_READ_AHEAD_SECONDS = 0.010
+BASE_TIMEFRAMES = ("5m", "15m")
+MAJOR_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT")
+PINNED_FAST_LIMIT = 16
+AUTO_FAST_LIMIT = 64
 SESSION_SHUTDOWN_SECONDS = 15
 MANAGER_INTERVAL_SECONDS = 5
 ObservationCallback = Callable[[str, list[Candle], float, float, int, bool], None]
@@ -135,6 +140,9 @@ class BybitRadar(BybitREST):
         self._recovered_buckets: set[tuple[str, str]] = set()
         self._started = False
         self._scope_revision: int | None = None
+        self.followed_instruments: Callable[[], set[str]] | None = None
+        self._scope_followed: frozenset[str] = frozenset()
+        self._fast_watchlist_overflow = 0
         self._scope_lock = asyncio.Lock()
         self._manager_failures: dict[str, Any] = {"count": 0}
         self._work_timing = {
@@ -204,8 +212,6 @@ class BybitRadar(BybitREST):
         instrument = stream.rsplit("/", 1)[0]
         settings = self.store.snapshot().settings
         if instrument not in self.instruments:
-            return
-        if settings.alert_universe_mode == "custom" and instrument not in settings.instruments():
             return
         liquidity = finite(self.tickers[instrument]["turnover24h"])
         if liquidity < settings.liquidity_floor_24h:
@@ -372,19 +378,50 @@ class BybitRadar(BybitREST):
         async with self._scope_lock:
             await self._reconcile(settings)
 
+    def _requested_streams(
+        self, active: list[Instrument], settings: OwnerSettings, followed: frozenset[str]
+    ) -> set[str]:
+        base, automatic = self._scope_layers(active, settings, followed)
+        return base | automatic
+
+    @staticmethod
+    def _scope_layers(
+        active: list[Instrument], settings: OwnerSettings, followed: frozenset[str]
+    ) -> tuple[set[str], set[str]]:
+        eligible = {instrument.key for instrument in active}
+        majors = (f"{market}/{symbol}" for market in ("spot", "linear") for symbol in MAJOR_SYMBOLS)
+        pinned = [key for key in dict.fromkeys((*majors, *settings.instruments())) if key in eligible]
+        fixed = set(pinned[:PINNED_FAST_LIMIT])
+        base = {f"{key}/{tf}" for key in eligible for tf in (TIMEFRAMES if key in fixed else BASE_TIMEFRAMES)}
+        automatic = {
+            f"{key}/{tf}"
+            for key in sorted((followed & eligible) - fixed)[:AUTO_FAST_LIMIT]
+            for tf in ("1m", "3m")
+        }
+        return base, automatic
+
     async def _reconcile(self, settings: OwnerSettings) -> None:
         active, _ = active_instruments(self.instruments, self.tickers, settings)
-        new_streams = {f"{instrument.key}/{tf}" for instrument in active for tf in TIMEFRAMES}
+        followed = frozenset(self.followed_instruments()) if self.followed_instruments else frozenset()
+        base, automatic = self._scope_layers(active, settings, followed)
+        new_streams = base | automatic
+        self._fast_watchlist_overflow = sum(
+            f"{key}/5m" in base and f"{key}/1m" not in new_streams for key in settings.instruments()
+        )
         current = self.store.snapshot()
         self._scope_revision = current.revision if settings == current.settings else None
         new_groups: dict[str, tuple[str, ...]] = {}
         for market in ("spot", "linear"):
-            new_groups.update(
-                _subscription_groups(
-                    market, {s for s in new_streams if s.startswith(market + "/")}, self._groups
+            # Auto rotation owns separate sockets and leaves the base sessions intact.
+            for label, layer in ((market, base), (f"{market}:auto", automatic)):
+                previous = {
+                    key: group for key, group in self._groups.items() if key.rsplit(":", 1)[0] == label
+                }
+                new_groups.update(
+                    _subscription_groups(label, {s for s in layer if s.startswith(market + "/")}, previous)
                 )
-            )
         if new_streams == self.streams and new_groups == self._groups and self.scope_synced():
+            self._scope_followed = followed
             return
         removed = self.streams - new_streams
         added = new_streams - self.streams
@@ -446,6 +483,7 @@ class BybitRadar(BybitREST):
                     name="ingestion:ws:" + name,
                 )
         self._groups = new_groups
+        self._scope_followed = followed
 
     async def _manager(self) -> None:
         while True:
@@ -480,7 +518,12 @@ class BybitRadar(BybitREST):
         # Metadata/ticker refresh remains owned by the manager, with the same policy.
         while True:
             snapshot = self.store.snapshot()
-            if snapshot.revision != self._scope_revision or not self.scope_synced():
+            followed = frozenset(self.followed_instruments()) if self.followed_instruments else frozenset()
+            if (
+                snapshot.revision != self._scope_revision
+                or followed != self._scope_followed
+                or not self.scope_synced()
+            ):
                 try:
                     await self.reconcile(snapshot.settings)
                     self.market_errors.pop("configuration", None)
@@ -838,19 +881,53 @@ class BybitRadar(BybitREST):
     async def _receive_messages(self, websocket: Any, name: str, market: str, allowed: set[str]) -> None:
         started, processed = time.monotonic(), 0
         while True:
-            # Python3.11 wait_for creates a separate task even for a buffered
-            # frame. Under writer contention its extra turns delay confirmed
-            # candles behind already received partial updates. Keep the same
-            # cancellation/deadline, and bound draining to preserve fairness.
             async with asyncio.timeout(65):
                 raw = await websocket.recv()
             received_ms = int(time.time() * 1000)
-            self.accept_message(market, json.loads(raw), allowed, received_ms=received_ms)
-            self.connections[name]["last_received_ms"] = int(time.time() * 1000)
-            processed += 1
-            if processed >= 16 or time.monotonic() - started >= 0.005:
-                await asyncio.sleep(0)
-                started, processed = time.monotonic(), 0
+            batch = [(json.loads(raw), received_ms)]
+            buffered_bytes = len(raw.encode("utf-8")) if isinstance(raw, str) else len(raw)
+            receive_error: Exception | None = None
+            # Collect frames already arriving at the same boundary before running
+            # synchronous source writes and detection. recv cancellation is safe.
+            try:
+                async with asyncio.timeout(LIVE_READ_AHEAD_SECONDS):
+                    while (
+                        len(batch) < SUBSCRIPTION_SHARD_TOPICS and buffered_bytes < SUBSCRIPTION_BUFFER_BYTES
+                    ):
+                        raw = await websocket.recv()
+                        received_ms = int(time.time() * 1000)
+                        batch.append((json.loads(raw), received_ms))
+                        buffered_bytes += len(raw.encode("utf-8")) if isinstance(raw, str) else len(raw)
+            except TimeoutError:
+                pass
+            except Exception as exc:
+                # Preserve the valid frames received before the connection failed.
+                receive_error = exc
+
+            if len(batch) > 1:
+                priority = set(self.store.snapshot().settings.instruments())
+                if self.followed_instruments is not None:
+                    priority.update(self.followed_instruments())
+
+                def ordinary(item: tuple[dict[str, Any], int]) -> bool:
+                    message = item[0]
+                    parts = str(message.get("topic", "")).split(".") if isinstance(message, dict) else ()
+                    return len(parts) != 3 or f"{market}/{parts[2]}" not in priority
+
+                # The stable sort preserves order for each stream, including
+                # multiple frames for the same priority instrument.
+                batch.sort(key=ordinary)
+            last_accepted_ms = 0
+            for frame, at_ms in batch:
+                self.accept_message(market, frame, allowed, received_ms=at_ms)
+                last_accepted_ms = max(last_accepted_ms, at_ms)
+                self.connections[name]["last_received_ms"] = last_accepted_ms
+                processed += 1
+                if processed >= 16 or time.monotonic() - started >= 0.005:
+                    await asyncio.sleep(0)
+                    started, processed = time.monotonic(), 0
+            if receive_error is not None:
+                raise receive_error
 
     async def _session(self, name: str, market: str, streams: list[str]) -> None:
         allowed = set(streams)
@@ -994,6 +1071,7 @@ class BybitRadar(BybitREST):
 
     def _snapshot(self, settings: OwnerSettings) -> RadarResult:
         active, excluded = active_instruments(self.instruments, self.tickers, settings)
+        requested = self._requested_streams(active, settings, self._scope_followed)
         quotes: dict[str, dict[str, Any]] = {}
         errors: dict[str, str] = {}
         now_ms = self.server_now()
@@ -1003,6 +1081,8 @@ class BybitRadar(BybitREST):
             market, symbol = instrument.market, instrument.symbol
             for tf in TIMEFRAMES:
                 stream = f"{instrument.key}/{tf}"
+                if stream not in requested:
+                    continue
                 try:
                     if market in self.market_errors:
                         raise MarketError(self.market_errors[market])
@@ -1017,6 +1097,7 @@ class BybitRadar(BybitREST):
                     if effective is None:
                         parameters = effective_parameters(settings, instrument.key)
                         effective = settings.changed(
+                            alert_universe_mode="top",
                             bybit_category=market,
                             signal_timeframe=tf,
                             price_move_min=parameters[f"price_{tf}"],
@@ -1068,7 +1149,7 @@ class BybitRadar(BybitREST):
             errors["manager"] = self.market_errors["manager"]
         if "configuration" in self.market_errors:
             errors["configuration"] = self.market_errors["configuration"]
-        return RadarResult(quotes, errors, len(active) * len(TIMEFRAMES))
+        return RadarResult(quotes, errors, len(requested))
 
     def delivery_ready(self, result: RadarResult) -> bool:
         if not self.components_healthy() or {"manager", "configuration"} & self.market_errors.keys():
@@ -1213,6 +1294,10 @@ class BybitRadar(BybitREST):
                     for name, value in self.connections.items()
                 },
                 "active_streams": len(self.streams),
+                "timeframe_profile": {
+                    "fast_instruments": sum(stream.endswith("/1m") for stream in self.streams),
+                    "watchlist_without_fast": self._fast_watchlist_overflow,
+                },
                 "confirmed_sources": self.confirmed_source_diagnostic(self.server_now()),
                 "startup_recovered_buckets": sorted("/".join(bucket) for bucket in self._recovered_buckets),
                 "bootstrap_pending_streams": len(self.streams - self.sources.windows.keys()),

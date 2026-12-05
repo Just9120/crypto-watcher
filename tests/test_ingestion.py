@@ -22,6 +22,77 @@ from .test_universe import metadata
 NOW = 1_800_000_000_000
 
 
+async def test_tiered_scope_promotes_and_retires_only_fast_timeframes(store, monkeypatch):
+    radar = BybitRadar(store)
+    for market, symbol in (("spot", "BTCUSDT"), ("spot", "LINKUSDT"), ("linear", "LINKUSDT")):
+        row = metadata(symbol=symbol, market=market)
+        instrument, _ = classify(market, row)
+        assert instrument is not None
+        radar.instruments[instrument.key] = instrument
+        radar.tickers[instrument.key] = {"turnover24h": "2000000", "lastPrice": "100"}
+
+    async def held_session(*args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(radar, "_session", held_session)
+    followed = set()
+    radar.followed_instruments = lambda: followed
+    settings = store.snapshot().settings.changed(watchlist=("spot/LINKUSDT",))
+    try:
+        await radar.reconcile(settings)
+        candidate = "linear/LINKUSDT"
+        assert {s for s in radar.streams if s.startswith(candidate + "/")} == {
+            f"{candidate}/{tf}" for tf in ("5m", "15m")
+        }
+        assert {"spot/BTCUSDT/1m", "spot/LINKUSDT/3m"} <= radar.streams
+        base_sessions = dict(radar._sessions)
+        followed.add(candidate)
+        await radar.reconcile(settings)
+        assert {f"{candidate}/1m", f"{candidate}/3m"} <= radar.streams
+        assert f"{candidate}/1m" in radar._pending
+        assert radar._groups["linear:auto:0"] == (f"{candidate}/1m", f"{candidate}/3m")
+        assert all(radar._sessions[name] is task for name, task in base_sessions.items())
+        followed.clear()
+        await radar.reconcile(settings)
+        assert f"{candidate}/1m" not in radar._pending
+        assert f"{candidate}/5m" in radar.streams
+        assert radar._sessions == base_sessions
+    finally:
+        await radar.close()
+
+
+async def test_fast_watchlist_overflow_preserves_global_streams_and_owner_list(store, monkeypatch):
+    radar = BybitRadar(store)
+    keys = []
+    for i in range(18):
+        symbol = f"COIN{i:02d}USDT"
+        instrument, _ = classify("spot", metadata(symbol=symbol))
+        assert instrument is not None
+        keys.append(instrument.key)
+        radar.instruments[instrument.key] = instrument
+        radar.tickers[instrument.key] = {"turnover24h": "2000000", "lastPrice": "100"}
+
+    async def held_session(*args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(radar, "_session", held_session)
+    before = store.snapshot()
+    store.update(before.revision, before.settings.changed(watchlist=tuple(keys)))
+    owner = store.snapshot()
+    try:
+        await radar.reconcile(owner.settings)
+        radar.persist_diagnostics()
+        assert len(radar.streams) == 18 * 2 + 16 * 2
+        assert {f"{keys[-1]}/{tf}" for tf in ("5m", "15m")} <= radar.streams
+        assert store.get_runtime("ingestion")["timeframe_profile"] == {
+            "fast_instruments": 16,
+            "watchlist_without_fast": 2,
+        }
+        assert store.snapshot() == owner
+    finally:
+        await radar.close()
+
+
 def test_sync_work_timing_keeps_results_failures_and_excludes_unrelated_work(store, monkeypatch):
     radar = BybitRadar(store)
     wall, cpu = [0.0], [0.0]
@@ -364,9 +435,10 @@ async def test_retiring_session_cannot_freeze_discovery_and_partial_scope_is_ret
         for name, group in radar._groups.items()
     }
     before = radar.store.snapshot()
+    radar.tickers["spot/BTCUSDT"]["turnover24h"] = "2000000"
     current = radar.store.update(
         before.revision,
-        before.settings.changed(alert_universe_mode="custom", watchlist=("spot/BTCUSDT",)),
+        before.settings.changed(liquidity_floor_24h=1500000),
     )
     monkeypatch.setattr(ingestion, "SESSION_SHUTDOWN_SECONDS", 0.01, raising=False)
     try:
@@ -476,7 +548,7 @@ async def test_owner_scope_applies_while_rest_manager_is_waiting(radar, monkeypa
     manager = asyncio.create_task(radar._manager())
     await asyncio.wait_for(entered.wait(), 1)
     before = radar.store.snapshot()
-    changed = radar.store.update(before.revision, before.settings.changed(alert_universe_mode="custom"))
+    changed = radar.store.update(before.revision, before.settings.changed(liquidity_floor_24h=2000000))
     configuration = asyncio.create_task(radar._configuration_loop())
     try:
         await wait_condition(lambda: not radar.streams)
@@ -502,7 +574,8 @@ def test_closed_observation_honors_current_scope_before_subscription_reconcile(r
     before = radar.store.snapshot()
     radar.store.update(before.revision, before.settings.changed(alert_universe_mode="custom"))
     radar.publish_observation(stream, live=True)
-    radar.on_observation.assert_not_called()
+    radar.on_observation.assert_called_once()
+    radar.on_observation.reset_mock()
     assert stream in radar.streams and radar.sources.windows[stream]
     current = radar.store.snapshot()
     radar.store.update(
@@ -526,7 +599,7 @@ async def test_rest_refresh_cannot_restore_scope_from_before_owner_change(radar,
     before = radar.store.snapshot()
     refresh = asyncio.create_task(radar.refresh(before.settings))
     await asyncio.wait_for(entered.wait(), 1)
-    changed = radar.store.update(before.revision, before.settings.changed(alert_universe_mode="custom"))
+    changed = radar.store.update(before.revision, before.settings.changed(liquidity_floor_24h=2000000))
     release.set()
     await asyncio.wait_for(refresh, 2)
     assert not radar.streams and radar._scope_revision == changed.revision
@@ -718,7 +791,7 @@ def test_subscription_churn_keeps_exact_coverage_market_isolation_and_original_b
 
 
 async def test_universe_prepend_retires_only_partial_socket_and_preserves_other_markets(radar):
-    for i in range(50):
+    for i in range(100):
         item, _ = classify("spot", metadata(f"C{i:03d}USDT"))
         assert item is not None
         radar.instruments[item.key] = item
@@ -744,9 +817,12 @@ async def test_universe_prepend_retires_only_partial_socket_and_preserves_other_
             for name in before
             if name != "spot:2"
         )
-        assert {f"spot/AAUSDT/{tf}" for tf in TIMEFRAMES} <= radar.streams
+        assert {s for s in radar.streams if s.startswith("spot/AAUSDT/")} == {
+            "spot/AAUSDT/5m",
+            "spot/AAUSDT/15m",
+        }
         assert len(radar._pending) <= len(radar.streams)
-        await radar.reconcile(OwnerSettings(alert_universe_mode="custom"))
+        await radar.reconcile(OwnerSettings(liquidity_floor_24h=2000000))
         assert not radar._sessions and not radar.streams and not radar._pending
     finally:
         await radar.close()
@@ -784,6 +860,125 @@ async def wait_condition(predicate):
     async with asyncio.timeout(2):
         while not predicate():
             await asyncio.sleep(0.01)
+
+
+async def test_global_signal_promotes_fast_subscription_and_delivers_without_agent(store, infrastructure):
+    radar = BybitRadar(store)
+    clock = NOW
+    radar.server_now = lambda: clock
+    sockets = []
+
+    def connector(url, **options):
+        socket = Socket()
+        sockets.append((url.rsplit("/", 1)[-1], socket))
+        return socket
+
+    async def rest(path, params):
+        assert path == "/v5/market/kline"
+        tf = params["interval"] + "m"
+        step = int(params["interval"]) * 60_000
+        end = clock // step * step
+        rows = history(tf, count=params["limit"])
+        for row in rows:
+            row[0] += end - NOW
+        return {"time": clock, "result": {"list": rows}}
+
+    def socket_for(market, topic_name):
+        return next(
+            socket
+            for name, socket in sockets
+            if name == market and any(topic_name in request.get("args", []) for request in socket.sent)
+        )
+
+    radar.connector = connector
+    radar._get = rest
+    for market in ("spot", "linear"):
+        instrument, _ = classify(market, metadata("LINKUSDT", market))
+        assert instrument is not None
+        radar.instruments[instrument.key] = instrument
+        radar.tickers[instrument.key] = {"turnover24h": "2000000", "lastPrice": "106"}
+    controller = Controller(infrastructure, store, radar)
+    assert controller.episode_pool is not None
+    assert not controller.agent.enabled()
+    bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=8)))
+    context = SimpleNamespace(bot=bot)
+    recovery = asyncio.create_task(radar._worker())
+    try:
+        settings = store.snapshot().settings
+        await radar.reconcile(settings)
+        assert len(radar.streams) == 4
+        await wait_condition(lambda: radar.scope_synced() and not radar._pending and not radar._working)
+        assert not controller.history.items("pending:telegram:")
+        base_socket = socket_for("spot", "kline.5.LINKUSDT")
+        clock += 300_000
+        broad = message("5m", symbol="LINKUSDT", close="115", high="116")
+        await base_socket.messages.put(json.dumps(broad))
+        await wait_condition(lambda: bool(controller.history.items("pending:telegram:")))
+        clock += 2_001
+        await controller.deliver(context)
+        bot.send_message.assert_awaited_once()
+        assert "LINKUSDT" in bot.send_message.call_args.args[1]
+        assert not controller.history.items("pending:telegram:")
+
+        controller.episode_pool.advance(clock)
+        assert "spot/LINKUSDT" in controller.episode_pool.instruments(), [
+            (event["live"], event["reference_time_ms"], event["market_observation_ms"])
+            for event in controller.history.events()
+        ]
+        obligations = [job for _, job in controller.history.items("outcome-job:")]
+        horizons_by_origin = {}
+        for job in obligations:
+            origin = controller.history.get(f"event:{job['event_id']}:{job['event_revision']:010d}")
+            assert not origin["live"] and origin["reference_time_ms"] == NOW
+            assert job["due_ms"] == NOW + job["horizon_min"] * 60_000
+            horizons_by_origin.setdefault(origin["event_id"], []).append(job["horizon_min"])
+        assert horizons_by_origin and all(
+            sorted(values) == [5, 15, 30, 60] for values in horizons_by_origin.values()
+        )
+        await radar.reconcile(settings)
+        await wait_condition(lambda: radar.scope_synced() and not radar._pending and not radar._working)
+        assert not base_socket.closed
+        assert not controller.history.items("pending:telegram:")
+        fast_socket = socket_for("spot", "kline.1.LINKUSDT")
+        assert fast_socket is not base_socket
+        clock = NOW + 360_000
+        fast = message("1m", symbol="LINKUSDT", start=NOW + 300_000, close="125", high="126")
+        await fast_socket.messages.put(json.dumps(fast))
+        await wait_condition(lambda: bool(controller.history.items("pending:telegram:")))
+        clock += 2_001
+        await controller.deliver(context)
+        assert bot.send_message.await_count == 2
+        assert not controller.history.items("pending:telegram:")
+        assert not controller.history.items("agent:intent:")
+    finally:
+        recovery.cancel()
+        await asyncio.gather(recovery, return_exceptions=True)
+        await radar.close()
+
+
+async def test_live_read_ahead_prioritizes_watchlist_and_followed_frames_in_market_order(radar, monkeypatch):
+    before = radar.store.snapshot()
+    radar.store.update(before.revision, before.settings.changed(watchlist=("spot/LINKUSDT",)))
+    radar.followed_instruments = lambda: {"spot/ETHUSDT", "linear/SOLUSDT"}
+    radar.connections["spot:0"] = {}
+    frames = [
+        message("5m", symbol="SOLUSDT"),
+        message("5m", symbol="LINKUSDT"),
+        message("5m", symbol="ETHUSDT"),
+        message("5m", symbol="LINKUSDT", start=NOW + 300_000),
+        message("5m", symbol="BTCUSDT"),
+    ]
+    socket = SimpleNamespace(
+        recv=AsyncMock(side_effect=[*(json.dumps(frame) for frame in frames), OSError("closed")])
+    )
+    accepted = []
+    monkeypatch.setattr(
+        radar, "accept_message", lambda market, frame, allowed, *, received_ms: accepted.append(frame)
+    )
+    with pytest.raises(OSError, match="closed"):
+        await radar._receive_messages(socket, "spot:0", "spot", set())
+    assert accepted == [frames[i] for i in (1, 2, 3, 0, 4)]
+    assert radar.connections["spot:0"]["last_received_ms"] > 0
 
 
 async def test_acknowledged_resubscribe_after_rejection_and_bounded_batches(radar):
@@ -1048,9 +1243,10 @@ async def test_pending_queue_bounded_under_repeated_promotions_and_empty_univers
             radar.request_recovery(stream, 0)
     assert len(radar._pending) == len(radar.streams)
     radar._sessions = {}
-    await radar.reconcile(OwnerSettings(alert_universe_mode="custom"))
+    settings = OwnerSettings(liquidity_floor_24h=2000000)
+    await radar.reconcile(settings)
     assert not radar.streams and not radar._pending and not radar.sources.windows
-    result = await radar.snapshot(OwnerSettings(alert_universe_mode="custom"))
+    result = await radar.snapshot(settings)
     assert result.requested == 0 and radar.delivery_ready(result)
 
 
@@ -1145,13 +1341,14 @@ async def test_snapshot_settings_stay_exact_for_each_market_tf_and_watchlist_coh
     try:
         result = await radar.snapshot(settings)
         assert not result.errors
-        assert len(result.quotes) == result.requested == (8 if mode == "custom" else 24)
+        assert len(result.quotes) == result.requested == 20
         for stream, quote in result.quotes.items():
             market, symbol, tf = stream.split("/")
             multiplier = (
                 settings.watchlist_multiplier if f"{market}/{symbol}" in settings.instruments() else 1
             )
             actual = quote["effective_settings"]
+            assert actual["alert_universe_mode"] == "top"
             assert (
                 float(actual["price_move_min"]).hex()
                 == float(dict(parameters)[f"price_{tf}"] * multiplier).hex()
@@ -1186,10 +1383,10 @@ async def test_snapshot_rederives_after_owner_revision_and_keeps_per_stream_fail
         )
         updated = radar.store.snapshot()
         assert updated.revision == before.revision + 1
-        radar.sources.blocked["spot/ADAUSDT/3m"] = "original_source_error"
+        radar.sources.blocked["spot/ADAUSDT/15m"] = "original_source_error"
         radar.sources.remove_window("linear/ADAUSDT/5m")
         second = await radar.snapshot(updated.settings)
-        assert second.errors["spot/ADAUSDT/3m"] == "original_source_error"
+        assert second.errors["spot/ADAUSDT/15m"] == "original_source_error"
         assert second.errors["linear/ADAUSDT/5m"] == "bootstrap_pending"
         assert second.quotes["spot/ETHUSDT/1m"]["effective_settings"]["price_move_min"] == 2.6
         assert second.quotes["spot/BTCUSDT/1m"]["effective_settings"]["price_move_min"] == 3.25
@@ -1512,7 +1709,8 @@ def test_live_source_and_all_consumers_commit_once_and_are_invisible_until_commi
             original(event)
             if agent_enabled:
                 assert History(radar.store).items("agent:intent:")
-            assert History(radar.store).count("outcome-pending:") > 0
+            assert radar.store.db.execute("SELECT COUNT(*) FROM episode_pool").fetchone()[0] > 0
+            assert observer.db.execute("SELECT COUNT(*) FROM episode_pool").fetchone()[0] == 0
             callbacks.append(event["event_id"])
 
         controller.engine.on_event = inside
@@ -1523,6 +1721,9 @@ def test_live_source_and_all_consumers_commit_once_and_are_invisible_until_commi
         assert atomic_source_value(observer, stream, NOW)["start"] == NOW
         assert radar.sources.windows[stream][NOW].start == NOW
         assert not radar.store.db.in_transaction
+        assert observer.db.execute("SELECT COUNT(*) FROM episode_pool").fetchone()[0] > 0
+        controller.episode_pool.advance(radar.server_now())
+        assert History(observer).count("outcome-pending:") > 0
         before = radar.store.db.total_changes
         radar.accept_message("spot", message("1m"), radar.streams)
         assert radar.store.db.total_changes == before
@@ -1549,7 +1750,7 @@ def test_live_consumer_failure_rolls_back_source_event_and_jobs_before_ram_publi
         original(event)
         if agent_enabled:
             assert History(radar.store).items("agent:intent:")
-        assert History(radar.store).count("outcome-pending:") > 0
+        assert radar.store.db.execute("SELECT COUNT(*) FROM episode_pool").fetchone()[0] > 0
         raise RuntimeError("consumer after intent admission")
 
     controller.engine.on_event = fail
@@ -1562,6 +1763,7 @@ def test_live_consumer_failure_rolls_back_source_event_and_jobs_before_ram_publi
     assert not h.events() and not h.items("outcome-pending:") and not h.items("comparison-pending:")
     assert not h.items("condition:") and not h.items("episode-head:")
     assert not h.items("agent:intent:") and not h.items("agent:intent-due:")
+    assert radar.store.db.execute("SELECT COUNT(*) FROM episode_pool").fetchone()[0] == 0
     assert not radar.store.db.in_transaction and radar._timing_stack == []
 
 
