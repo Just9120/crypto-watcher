@@ -869,6 +869,7 @@ class EventEngine:
                         event["live"]
                         and freshness(event, now_ms) == "FRESH"
                         and family in snapshot.settings.alert_detectors
+                        and tf in snapshot.settings.instrument_timeframes(instrument)
                     ):
                         self._notify(episode, event, now_ms)
                     else:
@@ -880,6 +881,8 @@ class EventEngine:
                                 if not event["live"]
                                 else "detector_silent"
                                 if family not in snapshot.settings.alert_detectors
+                                else "timeframe_silent"
+                                if tf not in snapshot.settings.instrument_timeframes(instrument)
                                 else "not_fresh",
                                 "delivery_id": None,
                                 "at_ms": now_ms,
@@ -896,10 +899,13 @@ class EventEngine:
         previous = episode["last_notified"]
         if previous and previous.get("settings_revision") != event["settings_revision"]:
             previous = None
+        settings = self.store.snapshot().settings
+        timeframes_for_alerts = settings.instrument_timeframes(episode["instrument"])
         confirmations = [
             c
             for c in episode["confirmations"].values()
             if c["settings_revision"] == event["settings_revision"]
+            and c["timeframe"] in timeframes_for_alerts
         ]
         families = sorted({c["detector"] for c in confirmations})
         timeframes = sorted({c["timeframe"] for c in confirmations})
@@ -938,7 +944,7 @@ class EventEngine:
         if not self.store.enabled():
             reason = "alerts_disabled"
         elif self.store.muted(episode["instrument"], now_ms / 1000) or (
-            event["market_type"] == self.store.snapshot().settings.bybit_category
+            event["market_type"] == settings.bybit_category
             and self.store.muted(event["symbol"], now_ms / 1000)
         ):
             reason = "muted"
@@ -1000,6 +1006,7 @@ class EventEngine:
             and e["live"]
             and e["settings_revision"] == settings.revision
             and e["detector_id"] in settings.settings.alert_detectors
+            and e["timeframe"] in settings.settings.instrument_timeframes(episode["instrument"])
             and freshness(e, now_ms) == "FRESH"
         ]
         if eligible:

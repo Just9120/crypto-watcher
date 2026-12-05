@@ -8,7 +8,7 @@ import pytest
 
 from cryptowatcher import ingestion
 from cryptowatcher.bot import Controller
-from cryptowatcher.config import TIMEFRAMES, OwnerSettings
+from cryptowatcher.config import TIMEFRAMES, InstrumentProfile, OwnerSettings
 from cryptowatcher.events import History
 from cryptowatcher.ingestion import BybitRadar, shards, topic
 from cryptowatcher.market import MarketError
@@ -59,6 +59,24 @@ async def test_tiered_scope_promotes_and_retires_only_fast_timeframes(store, mon
         assert radar._sessions == base_sessions
     finally:
         await radar.close()
+
+
+def test_instrument_profile_limits_fast_subscriptions_but_keeps_both_base_timeframes():
+    settings = OwnerSettings().with_instrument_profile("spot/BTCUSDT", InstrumentProfile(("3m",)))
+    settings = settings.with_instrument_profile("linear/BTCUSDT", InstrumentProfile(("15m",)))
+    instruments = [
+        classify(market, metadata(symbol="BTCUSDT", market=market))[0] for market in ("spot", "linear")
+    ]
+    assert all(instrument is not None for instrument in instruments)
+    base, automatic = BybitRadar._scope_layers(instruments, settings, frozenset({"linear/BTCUSDT"}))
+    assert base == {
+        "spot/BTCUSDT/3m",
+        "spot/BTCUSDT/5m",
+        "spot/BTCUSDT/15m",
+        "linear/BTCUSDT/5m",
+        "linear/BTCUSDT/15m",
+    }
+    assert not automatic
 
 
 async def test_fast_watchlist_overflow_preserves_global_streams_and_owner_list(store, monkeypatch):

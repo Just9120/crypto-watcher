@@ -11,7 +11,11 @@ from typing import Any, Mapping
 
 from .detector_config import FAMILIES, effective_parameters, preset, validate_parameters
 
-TIMEFRAMES = ("1m", "3m", "5m", "15m")
+FAST_TIMEFRAMES = ("1m", "3m")
+BASE_TIMEFRAMES = ("5m", "15m")
+TIMEFRAMES = FAST_TIMEFRAMES + BASE_TIMEFRAMES
+MAJOR_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT")
+MAJOR_INSTRUMENTS = tuple(f"{market}/{symbol}" for market in ("spot", "linear") for symbol in MAJOR_SYMBOLS)
 METADATA_REFRESH_SECONDS = 600
 TICKER_REFRESH_SECONDS = 300
 SOURCE_REFRESH_GRACE_SECONDS = 60
@@ -58,6 +62,37 @@ def instrument_key(raw: str, default_market: str = "spot") -> str:
 
 
 @dataclass(frozen=True)
+class InstrumentProfile:
+    timeframes: tuple[str, ...] | None = None
+    price_move_min: float | None = None
+    turnover_spike_min: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.timeframes is not None and (
+            not isinstance(self.timeframes, tuple)
+            or any(tf not in TIMEFRAMES for tf in self.timeframes)
+            or len(set(self.timeframes)) != len(self.timeframes)
+        ):
+            raise ConfigError("Invalid instrument timeframes")
+        for field, minimum in (("price_move_min", 0), ("turnover_spike_min", 1)):
+            value = getattr(self, field)
+            if value is not None:
+                object.__setattr__(self, field, number(value, field, minimum=minimum))
+
+    @classmethod
+    def from_payload(cls, value: Any) -> InstrumentProfile:
+        if not isinstance(value, dict) or set(value) - set(cls.__dataclass_fields__):
+            raise ConfigError("Invalid instrument profile")
+        parsed = dict(value)
+        timeframes = parsed.get("timeframes")
+        if timeframes is not None:
+            if not isinstance(timeframes, (list, tuple)):
+                raise ConfigError("Invalid instrument timeframes")
+            parsed["timeframes"] = tuple(timeframes)
+        return cls(**parsed)
+
+
+@dataclass(frozen=True)
 class OwnerSettings:
     bybit_category: str = "spot"
     alert_universe_mode: str = "top"
@@ -73,6 +108,7 @@ class OwnerSettings:
     sma_periods: int = 12
     profile: str = "custom"
     detector_parameters: tuple[tuple[str, float], ...] = ()
+    instrument_profiles: tuple[tuple[str, InstrumentProfile], ...] = ()
     active_detectors: tuple[str, ...] = FAMILIES
     alert_detectors: tuple[str, ...] = ("composite",)
     outcome_horizons: tuple[int, ...] = (5, 15, 30, 60)
@@ -82,6 +118,16 @@ class OwnerSettings:
     candle_retention_days: int = 3
 
     def __post_init__(self) -> None:
+        if not isinstance(self.instrument_profiles, tuple) or any(
+            not isinstance(entry, tuple)
+            or len(entry) != 2
+            or entry[0] not in MAJOR_INSTRUMENTS
+            or not isinstance(entry[1], InstrumentProfile)
+            for entry in self.instrument_profiles
+        ):
+            raise ConfigError("Invalid major instrument profile")
+        if len(dict(self.instrument_profiles)) != len(self.instrument_profiles):
+            raise ConfigError("Duplicate instrument profile")
         if (
             not isinstance(self.outcome_horizons, tuple)
             or not self.outcome_horizons
@@ -157,8 +203,36 @@ class OwnerSettings:
     def instruments(self) -> tuple[str, ...]:
         return self.watchlist or tuple(instrument_key(x, self.bybit_category) for x in self.custom_pairs)
 
+    def instrument_profile(self, instrument: str) -> InstrumentProfile | None:
+        for key, profile in self.instrument_profiles:
+            if instrument == key:
+                return profile
+        return None
+
+    def instrument_timeframes(self, instrument: str) -> tuple[str, ...]:
+        profile = self.instrument_profile(instrument)
+        return profile.timeframes if profile is not None and profile.timeframes is not None else TIMEFRAMES
+
+    def fast_timeframes(self, instrument: str) -> tuple[str, ...]:
+        return tuple(tf for tf in self.instrument_timeframes(instrument) if tf in FAST_TIMEFRAMES)
+
+    def with_instrument_profile(self, instrument: str, profile: InstrumentProfile) -> OwnerSettings:
+        if instrument not in MAJOR_INSTRUMENTS:
+            raise ConfigError("Instrument profile is available for major instruments")
+        configured = dict(self.instrument_profiles)
+        if profile == InstrumentProfile():
+            configured.pop(instrument, None)
+        else:
+            configured[instrument] = profile
+        return self.changed(
+            instrument_profiles=tuple((key, asdict(value)) for key, value in sorted(configured.items()))
+        )
+
     def payload(self) -> dict[str, Any]:
-        return asdict(self)
+        values = asdict(self)
+        if not self.instrument_profiles:
+            values.pop("instrument_profiles")
+        return values
 
     @classmethod
     def from_payload(cls, values: Mapping[str, Any]) -> OwnerSettings:
@@ -173,6 +247,15 @@ class OwnerSettings:
                 if not isinstance(parsed[key], (list, tuple)):
                     raise ConfigError(f"Invalid {key}")
                 parsed[key] = tuple(parsed[key])
+        if "instrument_profiles" in parsed:
+            profiles = parsed["instrument_profiles"]
+            if not isinstance(profiles, (list, tuple)) or any(
+                not isinstance(entry, (list, tuple)) or len(entry) != 2 for entry in profiles
+            ):
+                raise ConfigError("Invalid instrument profiles")
+            parsed["instrument_profiles"] = tuple(
+                (key, InstrumentProfile.from_payload(profile)) for key, profile in profiles
+            )
         if "detector_parameters" in parsed:
             try:
                 parsed["detector_parameters"] = validate_parameters(parsed["detector_parameters"])

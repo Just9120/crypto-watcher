@@ -57,6 +57,13 @@ def effective_parameters(settings: Any, identity: str = "") -> dict[str, float]:
         for key in result:
             if not key.endswith("_lookback"):
                 result[key] *= settings.watchlist_multiplier
+    profile = settings.instrument_profile(identity) if identity else None
+    if profile is not None:
+        if profile.price_move_min is not None:
+            for tf in ("1m", "3m", "5m", "15m"):
+                result[f"price_{tf}"] = profile.price_move_min
+        if profile.turnover_spike_min is not None:
+            result["turnover_ratio"] = profile.turnover_spike_min
     return result
 
 
@@ -78,7 +85,8 @@ def validate_effective_configuration(settings: Any) -> None:
         raise ValueError("Срок подробностей — 30 дней")
     if max(settings.outcome_horizons) > 72 * 60:
         raise ValueError("Срок оценки результата не может превышать 72 часа (4320 минут)")
-    for instrument in ("", *settings.instruments()):
+    profile_keys = (key for key, _ in settings.instrument_profiles)
+    for instrument in dict.fromkeys(("", *settings.instruments(), *profile_keys)):
         values = effective_parameters(settings, instrument)
         for key in ("turnover_ratio", "volatility_ratio"):
             if values[key] <= 1:

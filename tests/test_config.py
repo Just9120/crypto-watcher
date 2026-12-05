@@ -1,8 +1,10 @@
+import json
 from dataclasses import replace
 
 import pytest
 
-from cryptowatcher.config import ConfigError, Infrastructure, OwnerSettings, authorized
+from cryptowatcher.config import ConfigError, Infrastructure, InstrumentProfile, OwnerSettings, authorized
+from cryptowatcher.detector_config import effective_parameters
 
 from .conftest import update
 
@@ -29,6 +31,47 @@ def test_invalid_identity_fails_closed(value):
 def test_owner_values_validated(changes):
     with pytest.raises(ConfigError):
         OwnerSettings().changed(**changes)
+
+
+def test_instrument_profiles_round_trip_without_changing_legacy_defaults(store):
+    before = store.snapshot()
+    legacy = before.settings.changed(watchlist=("spot/BTCUSDT",))
+    assert "instrument_profiles" not in legacy.payload()
+    settings = legacy.with_instrument_profile("spot/BTCUSDT", InstrumentProfile(("3m", "5m"), 3.25, 4))
+    settings = settings.with_instrument_profile("linear/BTCUSDT", InstrumentProfile(("1m", "15m")))
+    store.update(before.revision, settings)
+    persisted = type(store)(store.path, store.owner_id, readonly=True)
+    try:
+        reopened = persisted.snapshot().settings
+    finally:
+        persisted.close()
+    assert reopened == OwnerSettings.from_payload(json.loads(json.dumps(settings.payload())))
+    assert reopened.instrument_timeframes("spot/BTCUSDT") == ("3m", "5m")
+    assert reopened.instrument_timeframes("linear/BTCUSDT") == ("1m", "15m")
+    assert effective_parameters(reopened, "spot/BTCUSDT")["price_5m"] == 3.25
+    assert effective_parameters(reopened, "spot/BTCUSDT")["turnover_ratio"] == 4
+    assert effective_parameters(reopened, "linear/BTCUSDT")["turnover_ratio"] == legacy.turnover_spike_min
+    assert (
+        reopened.with_instrument_profile("spot/BTCUSDT", InstrumentProfile()).instrument_profile(
+            "spot/BTCUSDT"
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        [["spot/LINKUSDT", {"timeframes": ["1m"]}]],
+        [["spot/BTCUSDT", {"timeframes": ["30s"]}]],
+        [["spot/BTCUSDT", {"timeframes": ["3m", "3m"]}]],
+        [["spot/BTCUSDT", {"turnover_spike_min": 1}]],
+        [["spot/BTCUSDT", {}], ["spot/BTCUSDT", {}]],
+    ],
+)
+def test_invalid_instrument_profiles_are_rejected(entries):
+    with pytest.raises(ConfigError):
+        OwnerSettings.from_payload({"instrument_profiles": entries})
 
 
 def test_auth_checks_user_and_private_chat(infrastructure):
