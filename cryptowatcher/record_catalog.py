@@ -36,9 +36,7 @@ def install(db: sqlite3.Connection, cache: Any = None, binary_cache: Any = None)
         if len(found) != 3:
             raise ValueError("Unknown domain catalogue; database preserved")
         if marker[0] == "3":
-            record_masks.tallies(db, "record_parents")
-            record_masks.tallies(db, "record_owners")
-            record_masks.tallies(db, "record_aliases")
+            record_masks.all_tallies(db)
         install_ownership(db, cache, binary_cache)
         install_counters(db)
         if marker[0] == "3":
