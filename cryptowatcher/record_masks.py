@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import uuid
 from collections import defaultdict
+from functools import lru_cache
 from typing import Any
 
 from . import domain_packets, owner_slots, record_blocks
@@ -49,15 +50,20 @@ def tallies(db: sqlite3.Connection, category: str) -> dict[str, int]:
 
 def all_tallies(db: sqlite3.Connection) -> dict[str, int]:
     """Check all three current counters together, without caching mutable state."""
+    return _selected_tallies(db, ("record_parents", "record_owners", "record_aliases"))
+
+
+def _selected_tallies(db: sqlite3.Connection, categories: tuple[str, ...]) -> dict[str, int]:
     values = _tally_values(db)
+    placeholders = ",".join("?" for _ in categories)
     rows = {
         category: (count, size)
         for category, count, size in db.execute(
-            "SELECT category,records,logical_bytes FROM market_counts "
-            "WHERE category IN('record_parents','record_owners','record_aliases')"
+            f"SELECT category,records,logical_bytes FROM market_counts WHERE category IN({placeholders})",
+            categories,
         )
     }
-    for category in ("record_parents", "record_owners", "record_aliases"):
+    for category in categories:
         _check_tally(values, category, rows.get(category))
     return values
 
@@ -71,6 +77,13 @@ def packet_masks(db: sqlite3.Connection, packet: int) -> list[tuple[int, bytes]]
     ).fetchall()
     if len(rows) > 64:
         raise ValueError("Too many packet owners")
+    return list(_checked_masks(packet, tuple((parent, slots, checksum) for parent, slots, checksum in rows)))
+
+
+@lru_cache(maxsize=32)
+def _checked_masks(packet: int, rows: tuple[tuple[int, bytes, bytes], ...]) -> tuple[tuple[int, bytes], ...]:
+    # SQL always supplies the current rows. Any change in owner, mask or
+    # checksum selects a fresh validation, including during writer triggers.
     used = 0
     result = []
     for parent, slots, checksum in rows:
@@ -81,12 +94,11 @@ def packet_masks(db: sqlite3.Connection, packet: int) -> list[tuple[int, bytes]]
             raise ValueError("Empty or overlapping record owner mask")
         used |= mask
         result.append((parent, slots))
-    return result
+    return tuple(result)
 
 
 def owner(db: sqlite3.Connection, packet: int, slot: int, expires: int | None) -> int | None:
-    tallies(db, "record_owners")
-    tallies(db, "record_parents")
+    _selected_tallies(db, ("record_owners", "record_parents"))
     owner_slots.slot_number(slot)
     selected = next(
         (parent for parent, slots in packet_masks(db, packet) if owner_slots.has(slots, slot)), None
@@ -140,17 +152,18 @@ def install_functions(db: sqlite3.Connection, cache: Any = None, binary_cache: A
     def admit(parent: int, packet: int, slots: bytes, checksum: bytes) -> int:
         try:
             tallies(db, "record_owners")
-            if owner_slots.signature(parent, packet, slots) != checksum or not owner_slots.bits(slots):
+            mask = owner_slots.bits(slots)
+            if not mask or owner_slots.signature(parent, packet, slots) != checksum:
                 return 0
             row = db.execute("SELECT public_uuid FROM market_record_parents WHERE id=?", (parent,)).fetchone()
             if row is None:
                 return 0
             identity = str(uuid.UUID(bytes=bytes(row[0])))
             for _, previous in packet_masks(db, packet):
-                if owner_slots.bits(previous) & owner_slots.bits(slots):
+                if owner_slots.bits(previous) & mask:
                     return 0
-            for slot in range(64):
-                if owner_slots.has(slots, slot) and event(db, packet, slot, cache, binary_cache) != identity:
+            for slot in range(mask.bit_length()):
+                if mask & (1 << slot) and event(db, packet, slot, cache, binary_cache) != identity:
                     return 0
             return 1
         except ValueError:
@@ -160,7 +173,6 @@ def install_functions(db: sqlite3.Connection, cache: Any = None, binary_cache: A
         try:
             from .record_ownership import block_entry
 
-            tallies(db, "record_owners")
             if type(kind) is not int or not 0 <= kind < len(record_blocks.KINDS):
                 return 0
             expected = [record_blocks.KINDS[kind], str(uuid.UUID(bytes=identity)), revision]
@@ -188,7 +200,7 @@ def install_functions(db: sqlite3.Connection, cache: Any = None, binary_cache: A
             ):
                 return 0
             removed = owner_slots.bits(before) ^ owner_slots.bits(after)
-            for slot in range(64):
+            for slot in range(removed.bit_length()):
                 if removed & (1 << slot):
                     entry = block_entry(db, packet, slot, cache, binary_cache)
                     if db.execute(
