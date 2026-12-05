@@ -44,7 +44,7 @@ def settings_keyboard(snapshot: Snapshot) -> InlineKeyboardMarkup:
         [
             [("Профили", "ui:profiles"), ("Пороги детекторов", "ui:parameters")],
             [("Расчёты детекторов", "ui:detector_activity"), ("Семейства уведомлений", "ui:detectors")],
-            [("Уведомления", "ui:alerts")],
+            [("Основные монеты", "ui:instruments"), ("Уведомления", "ui:alerts")],
             [("Контекст деривативов", "ui:enrichment"), ("Доставка агенту", "ui:agent")],
             [("Карточка и ввод", "ui:card"), ("Сроки результатов", "ui:field:outcome_horizons")],
         ]

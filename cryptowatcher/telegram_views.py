@@ -197,7 +197,7 @@ def parameters_text(snapshot: Snapshot) -> str:
         + f"\n\nМой список: множитель {amount(s.watchlist_multiplier)} к порогам, окна неизменны."
         + f"\nСлужебная сводка: каждые {s.radar_poll_sec} с; это не частота WebSocket и не TF."
         + f"\nКарточка/рынок ввода без префикса: {market(s.bybit_category)}, {s.signal_timeframe}."
-        + "\nВсе четыре TF работают одновременно. Выбор карточки не отключает другие TF."
+        + "\nРынок сканируется на 5m/15m. Быстрые 1m/3m доступны для ограниченной группы инструментов."
         + f"\n\nВерсия настроек: {snapshot.revision}\nТочные ключи: "
         + ", ".join(f"{key}={value!r}" for key, value in p.items())
     )

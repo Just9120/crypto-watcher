@@ -380,6 +380,7 @@ async def test_all_visible_readonly_panels_have_working_callbacks_and_bounded_da
         "ui:alerts:off",
         "ui:agenttoggle:",
         "ui:cardset:",
+        "ui:instedit:",
         "digest:on",
         "digest:off",
         "enrichment:on",
@@ -423,6 +424,8 @@ async def test_all_visible_readonly_panels_have_working_callbacks_and_bounded_da
                     pending.append(request)
     assert {
         "ui:card",
+        "ui:instruments",
+        "ui:instrument:spot/BTCUSDT",
         "ui:parameter_group:price",
         "ui:field:breakout_lookback",
         "ui:diag:storage",
@@ -430,6 +433,44 @@ async def test_all_visible_readonly_panels_have_working_callbacks_and_bounded_da
         "ui:commands",
         "ui:groups:analytics:detector",
     } <= seen
+
+
+async def test_owner_configures_major_instrument_markets_independently(deck):
+    before = deck.store.snapshot()
+    opened = update(callback="ui:instruments")
+    await deck.handle(opened, None)
+    buttons = {
+        item.callback_data
+        for row in opened.callback_query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard
+        for item in row
+    }
+    assert {"ui:instrument:spot/BTCUSDT", "ui:instrument:linear/BTCUSDT"} <= buttons
+    assert all(len(value.encode()) <= 64 for value in buttons if value)
+
+    toggle = f"ui:instedit:spot/BTCUSDT:1m:{before.revision}"
+    request = update(callback=toggle)
+    await deck.handle(request, None)
+    toggled = deck.store.snapshot()
+    assert "Алерты · 3m, 5m, 15m" in request.callback_query.edit_message_text.call_args.args[0]
+    assert toggled.settings.instrument_timeframes("linear/BTCUSDT") == ("1m", "3m", "5m", "15m")
+    await deck.handle(update(callback=toggle), None)
+    assert deck.store.snapshot() == toggled
+
+    await deck.handle(update(callback=f"ui:instedit:spot/BTCUSDT:price:{toggled.revision}"), None)
+    await deck.handle(update("1,25"), None)
+    spot = deck.store.snapshot()
+    assert spot.settings.instrument_profile("spot/BTCUSDT").price_move_min == 1.25
+    await deck.handle(update(callback=f"ui:instedit:linear/BTCUSDT:turnover:{spot.revision}"), None)
+    await deck.handle(update("1"), None)
+    assert deck.store.snapshot() == spot and deck.store.get_runtime(INPUT)
+    await deck.handle(update("4,5"), None)
+    both = deck.store.snapshot()
+    assert both.settings.instrument_profile("linear/BTCUSDT").turnover_spike_min == 4.5
+    await deck.handle(update(callback=f"ui:instedit:spot/BTCUSDT:reset:{both.revision}"), None)
+    reset = deck.store.snapshot().settings
+    assert reset.instrument_profile("spot/BTCUSDT") is None
+    assert reset.instrument_profile("linear/BTCUSDT") == both.settings.instrument_profile("linear/BTCUSDT")
+    assert reset.instruments() == before.settings.instruments()
 
 
 async def test_watchlist_pages_keep_all_instruments_without_message_flood(deck):
