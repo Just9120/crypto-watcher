@@ -7,7 +7,9 @@ Existing SQL guards own reference release/admission; no GC runs in the gap.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 from . import domain_packets, packet_store, record_blocks, record_catalog
@@ -32,27 +34,33 @@ class Record:
 
 def capture(store: Store, coordinate: record_blocks.Coordinate) -> Record:
     with read_snapshot(store):
-        saved = record_catalog.row(store.db, coordinate)
-        if saved is None:
-            raise StateError("Missing relocation record; data preserved")
-        packet, slot, parent, expires, current = saved
-        raw = domain_packets.read(store.db, packet, store.cached_bytes)
-        value = record_blocks.read(raw, slot, coordinate, store.cached_bytes)
-        projected = record_blocks.checked_projected(raw, slot, coordinate, store.cached_bytes)
-        if parent is not None:
-            root = store.db.execute(
-                "SELECT expires FROM market_record_parents WHERE id=?", (parent,)
-            ).fetchone()
-            if root is None:
-                raise StateError("Missing relocation parent; data preserved")
-            expires = root[0]
-        if type(expires) is not int:
-            raise StateError("Missing relocation deadline; data preserved")
-        return Record(coordinate, tuple(saved), expires, value, projected)
+        return _capture(
+            store, coordinate, lambda packet: domain_packets.read(store.db, packet, store.cached_bytes)
+        )
 
 
-def _same(store: Store, expected: Record) -> None:
-    actual = capture(store, expected.coordinate)
+def _capture(
+    store: Store, coordinate: record_blocks.Coordinate, read_packet: Callable[[int], bytes]
+) -> Record:
+    saved = record_catalog.row(store.db, coordinate)
+    if saved is None:
+        raise StateError("Missing relocation record; data preserved")
+    packet, slot, parent, expires, current = saved
+    raw = read_packet(packet)
+    value = record_blocks.read(raw, slot, coordinate, store.cached_bytes)
+    projected = record_blocks.checked_projected(raw, slot, coordinate, store.cached_bytes)
+    if parent is not None:
+        root = store.db.execute("SELECT expires FROM market_record_parents WHERE id=?", (parent,)).fetchone()
+        if root is None:
+            raise StateError("Missing relocation parent; data preserved")
+        expires = root[0]
+    if type(expires) is not int:
+        raise StateError("Missing relocation deadline; data preserved")
+    return Record(coordinate, tuple(saved), expires, value, projected)
+
+
+def _same(store: Store, expected: Record, read_packet: Callable[[int], bytes]) -> None:
+    actual = _capture(store, expected.coordinate, read_packet)
     if (
         actual.binding != expected.binding
         or actual.expires != expected.expires
@@ -102,14 +110,22 @@ def relocate(store: Store, records: list[Record]) -> int:
         raise StateError("Relocation crosses retention day")
     entries = [(r.coordinate, r.value, r.projection) for r in records]
     proposed = record_blocks.pack(entries)
+
+    @lru_cache(maxsize=8)
+    def read_packet(packet: int) -> bytes:
+        return domain_packets.read(store.db, packet, store.cached_bytes)
+
     with packet_store.atomic(store.db):
+        # Each validation pass shares one writer snapshot. Every packet is
+        # freshly authenticated on entry, and every coordinate is checked.
         for record in records:
-            _same(store, record)
+            _same(store, record, read_packet)
         packets = {r.binding[0] for r in records}
         if len(packets) == 1:
             packet = next(iter(packets))
-            if domain_packets.read(store.db, packet, store.cached_bytes) == proposed:
+            if read_packet(packet) == proposed:
                 return packet
+        read_packet.cache_clear()  # Publication must read fresh bytes, including reused packet IDs.
         # Deletion releases each logical numeric/window lease and clears its
         # old owner bit through existing guards. Keep parents/membership intact.
         for record in records:
@@ -141,7 +157,7 @@ def relocate(store: Store, records: list[Record]) -> int:
             raise StateError("Incomplete relocation publication; data preserved")
         published: int | None = None
         for previous in records:
-            actual = capture(store, previous.coordinate)
+            actual = _capture(store, previous.coordinate, read_packet)
             if published is None:
                 published = actual.binding[0]
             if (
