@@ -237,8 +237,11 @@ Storage sample format13 связывает окно с settings и history gener
 samples сохраняются, но другая модель/конфигурация не задаёт частоту новой.
 Episode counter увеличивается только при первой immutable revision episode,
 meaningful event counter — при первой revision значимого observation. Годовая
-модель считает один набор frozen horizons на episode плюс membership для
-значимых events; пересекающиеся группы не умножают численные results.
+модель считает один horizon-zero descriptor для невыбранного эпизода и
+фактически допущенные frozen horizons для выбранного. Счётчик отбора обновляется
+в той же транзакции, где пул допускает эпизод. Для старых или несопоставимых
+samples сохраняется консервативный расчёт всех настроенных horizons для каждого
+эпизода. Пересекающиеся группы не умножают численные results.
 
 `storage_model.measure_episodes` использует настоящий SQLite writer и все его
 таблицы/index pages. Synthetic qualification включает полную отдельную provenance

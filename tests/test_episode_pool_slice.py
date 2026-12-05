@@ -10,7 +10,7 @@ import pytest
 
 from cryptowatcher.agent_delivery import AgentConfig, AgentDelivery
 from cryptowatcher.bot import Controller
-from cryptowatcher.episode_pool import EpisodePool, selection
+from cryptowatcher.episode_pool import SELECTION_COUNTER, EpisodePool, selection
 from cryptowatcher.expiry_index import expires, renew
 from cryptowatcher.ingestion import BybitRadar
 from cryptowatcher.outcomes import MINUTE
@@ -85,6 +85,8 @@ async def test_full_pool_keeps_global_delivery_origin_and_historical_retry(store
         assert outside["episode_id"] != selected["episode_id"]
         pool.advance(now)
         assert selection(history, outside)["state"] == "WAITING"
+        assert history.get(SELECTION_COUNTER) == 1
+        assert store.get_runtime("analytics_progress:outcome")["admitted_total"] == 4
         assert history.get("event-head:" + outside["event_id"]) == outside
 
         now += 2000

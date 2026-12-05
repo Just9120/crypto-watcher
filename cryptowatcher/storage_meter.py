@@ -148,6 +148,32 @@ def report(store: Store, now_ms: int | None = None) -> dict[str, Any]:
         if frequency_base and frequency_elapsed > 0
         else None
     )
+    from .episode_pool import SELECTION_COUNTER
+    from .events import PREFIX
+
+    selected_total = store.get_runtime(PREFIX + SELECTION_COUNTER, 0)
+    horizons_total = store.get_runtime("analytics_progress:outcome", {}).get("admitted_total", 0)
+    selection_base = next(
+        (s for s in same_scope if "selected_episode_total" in s and "admitted_horizons_total" in s),
+        None,
+    )
+    result_rate = episode_rate * len(settings.outcome_horizons) if episode_rate is not None else None
+    membership_rate = event_rate
+    archive_seconds = frequency_elapsed
+    archive_basis = "CONFIGURED_HORIZONS_FOR_EVERY_EPISODE_FALLBACK"
+    if selection_base is not None:
+        seconds = (now_ms - selection_base["at_ms"]) / 1000
+        origins = episode_total - selection_base["episode_total"]
+        selected = selected_total - selection_base["selected_episode_total"]
+        horizons = horizons_total - selection_base["admitted_horizons_total"]
+        members = event_total - selection_base["event_total"]
+        if seconds > 0 and 0 <= selected <= origins and horizons >= selected and members >= 0:
+            # Each unselected origin keeps a horizon-zero descriptor. Actual
+            # admissions already count each frozen horizon of selected origins.
+            result_rate = (origins - selected + horizons) / seconds
+            membership_rate = members / seconds
+            archive_seconds = seconds
+            archive_basis = "OBSERVED_EPISODES_MINUS_SELECTIONS_PLUS_ADMITTED_HORIZONS"
     usage = (
         {
             row[0]: {"arrived_bytes": row[1], "first_used_bytes": row[2]}
@@ -282,13 +308,8 @@ def report(store: Store, now_ms: int | None = None) -> dict[str, Any]:
         item["projected_logical_bytes"] or 0 for item in forecast if item["category"] in QUALITY_CATEGORIES
     )
     quality_projection = (
-        (
-            episode_rate * len(settings.outcome_horizons) * EPISODE_RESULT_LOGICAL
-            + (event_rate or 0) * EPISODE_MEMBER_LOGICAL
-        )
-        * 86400
-        * 366
-        if episode_rate is not None
+        (result_rate * EPISODE_RESULT_LOGICAL + (membership_rate or 0) * EPISODE_MEMBER_LOGICAL) * 86400 * 366
+        if result_rate is not None
         else None
     )
     quality = next((r for r in forecast if r["category"] == "quality"), None)
@@ -321,13 +342,10 @@ def report(store: Store, now_ms: int | None = None) -> dict[str, Any]:
         * factor
     )
     quality_physical = (
-        (
-            episode_rate * len(settings.outcome_horizons) * EPISODE_RESULT_PHYSICAL
-            + (event_rate or 0) * EPISODE_MEMBER_PHYSICAL
-        )
+        (result_rate * EPISODE_RESULT_PHYSICAL + (membership_rate or 0) * EPISODE_MEMBER_PHYSICAL)
         * 86400
         * 366
-        if episode_rate is not None
+        if result_rate is not None
         else 0
     )
     quality_physical = max(quality_physical, quality_flow * factor)
@@ -573,6 +591,8 @@ def report(store: Store, now_ms: int | None = None) -> dict[str, Any]:
         "scope_key": scope_key,
         "source_usage": usage,
         "observed_episodes_total": episode_total,
+        "observed_selected_episodes_total": selected_total,
+        "observed_admitted_horizons_total": horizons_total,
         "observed_episodes_per_day_extrapolated": episode_rate * 86400 if episode_rate is not None else None,
         "observed_events_total": event_total,
         "observed_events_per_day_extrapolated": event_rate * 86400 if event_rate is not None else None,
@@ -582,6 +602,12 @@ def report(store: Store, now_ms: int | None = None) -> dict[str, Any]:
             "physical_bytes_per_membership_with_provenance": EPISODE_MEMBER_PHYSICAL,
             "assumption": "UNSHARED_PROVENANCE; DISTINCT_MEANINGFUL_EVENTS_BOUND_MEMBERSHIPS",
             "horizons_per_episode": len(settings.outcome_horizons),
+            "result_rate_basis": archive_basis,
+            "sample_seconds": archive_seconds,
+            "result_rows_per_day_extrapolated": result_rate * 86400 if result_rate is not None else None,
+            "member_rows_per_day_extrapolated": membership_rate * 86400
+            if membership_rate is not None
+            else None,
             "not_a_bound": True,
             "actual_production_measurement": False,
             "legacy_n20_model_applied": False,
@@ -591,6 +617,7 @@ def report(store: Store, now_ms: int | None = None) -> dict[str, Any]:
         "forecast_kind": "OBSERVED_INPUT_USE_AND_EPISODE_RESULT_MEMBERSHIP_MODEL",
         "limitations": [
             "Bootstrap/bursts/short samples distort forecast",
+            "Selection and admission rates measure flows, not a matched cohort; use a sustained window",
             "Episode coefficients use isolated current SQLite writer with full unshared provenance; production allocation remains to qualify",
             "First-use ratios are byte-weighted canonical values, not physical allocation fractions; delayed leases and population churn can change them",
             "Source transfers and renewals do not add arrivals or first leases; insufficient or inconsistent usage window assumes all inputs used",
@@ -645,6 +672,8 @@ def sample(store: Store, now_ms: int) -> None:
             "categories": value["categories"],
             "event_total": value["observed_events_total"],
             "episode_total": value["observed_episodes_total"],
+            "selected_episode_total": value["observed_selected_episodes_total"],
+            "admitted_horizons_total": value["observed_admitted_horizons_total"],
             "scope_key": value["scope_key"],
             "source_usage": value["source_usage"],
         }

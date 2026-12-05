@@ -243,6 +243,30 @@ fixture до его исправления. После исправления 75
 Следующие gates: required CI на текущем PR, штатный merge/CD и live
 readback точного артефакта. Нагрузочный ACK относится к тестовому адаптеру.
 
+## Checkpoint 5 декабря · хранение и эксплуатация
+
+PR #101: GitHub CI 47510269184 PASS, 2630 тестов и build/image/release PASS.
+Squash 3445db637bbf41687877d385a2460834748e6081, дерево равно head b236341.
+Deploy 47511203550 PASS, receipt Contabo
+3445db637bbf41687877d385a2460834748e6081-aeddd218fd2c2bdb/deployment.json.
+Запущен exact 3445db6, healthy, source/image/health/persistence/market PASS.
+SQLite schema2, прежнее поколение, configuration rev 6, 888/888 потоков,
+unknown=late=0, analytics OK. Резервная копия 44 310 528 bytes с проверенным
+хэшем. Имеющийся Telegram receipt прочитан, нового ACK после switch на
+момент этого среза ещё не было. Ветка и worktree PR #101 очищены, отдельная
+локальная запись CW-SCAN-7ab2f617 перенесена.
+
+PR 3 от поставленного 3445db6, codex/crypto-watcher-storage-ops-20261205.
+F38: 5 декабря на d64fc43, config 6, рабочий набор 25,12 МБ при прогнозе
+91,34 ГБ за 1957 с. В оценке на год 75,92 ГБ занимала категория агрегатов.
+В модели учтены все горизонты для всех эпизодов, хотя writer хранит один
+horizon-zero descriptor для невыбранного эпизода. Новый расчёт использует
+durable отбор и действительно допущенные исходы с тем же scope. Старые и
+несопоставимые samples сохраняют объявленный fallback. TTL и архивные
+данные не меняются. Восемь точечных тестов и quality PASS.
+Далее F34: физический резерв рост + рабочий набор + копия, затем F42/F55:
+host/cgroup evidence, 30 минут и 24 часа после поставки на exact revision.
+
 ## Checkpoint 2 декабря · штатный профиль радара и Telegram
 
 Checkpoint 2 декабря. Base `7ab2f617f714`, Draft PR #100 на `4fbd602`.
