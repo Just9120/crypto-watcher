@@ -100,11 +100,11 @@ async def test_fast_watchlist_overflow_preserves_global_streams_and_owner_list(s
     try:
         await radar.reconcile(owner.settings)
         radar.persist_diagnostics()
-        assert len(radar.streams) == 18 * 2 + 16 * 2
+        assert len(radar.streams) == 18 * 2 + 10 * 2
         assert {f"{keys[-1]}/{tf}" for tf in ("5m", "15m")} <= radar.streams
         assert store.get_runtime("ingestion")["timeframe_profile"] == {
-            "fast_instruments": 16,
-            "watchlist_without_fast": 2,
+            "fast_instruments": 10,
+            "watchlist_without_fast": 8,
         }
         assert store.snapshot() == owner
     finally:
@@ -1801,3 +1801,42 @@ def test_replaced_observer_retains_standalone_post_commit_semantics(radar, infra
     radar.accept_message("spot", message("1m"), radar.streams)
     assert seen == [("spot/BTCUSDT/1m", True)]
     assert not History(radar.store).events()
+
+
+async def test_fast_rotation_keeps_healthy_sockets_at_candle_close(store, monkeypatch):
+    radar = BybitRadar(store)
+    settings = store.snapshot().settings
+    link, _ = classify("spot", metadata(symbol="LINKUSDT"))
+    assert link is not None
+    radar.instruments[link.key] = link
+    radar.tickers[link.key] = {"turnover24h": "2000000", "lastPrice": "100"}
+    clock = [NOW - 12_000]
+    followed = set()
+
+    async def held_session(*args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(radar, "_session", held_session)
+    monkeypatch.setattr(radar, "scope_synced", lambda: True)
+    monkeypatch.setattr(radar, "server_now", lambda: clock[0])
+    radar.followed_instruments = lambda: followed
+    try:
+        await radar.reconcile(settings)
+        followed.add(link.key)
+        await radar.reconcile(settings)
+        stream = link.key + "/1m"
+        group = radar._sessions["spot:auto:0"]
+        assert stream in radar.streams
+        followed.clear()
+        clock[0] = NOW - 1_000
+        await radar.reconcile(settings)
+        assert radar._scope_deferred
+        assert stream in radar.streams
+        assert radar._sessions["spot:auto:0"] is group
+        clock[0] = NOW + ingestion.AUTO_ROTATION_GUARD_MS + 1
+        await radar.reconcile(settings)
+        assert not radar._scope_deferred
+        assert stream not in radar.streams
+        assert "spot:auto:0" not in radar._sessions
+    finally:
+        await radar.close()

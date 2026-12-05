@@ -277,6 +277,8 @@ class ControlDeck:
                 if value["kind"] == "add"
                 else tuple(p for p in current if p not in pairs)
             )
+            if isinstance(self.c.market, BybitRadar):
+                self.c.market.watchlist.validate_change(current, selected, self.c.market.instruments)
             settings = snapshot.settings.changed(
                 watchlist=selected,
                 custom_pairs=tuple(
@@ -560,7 +562,28 @@ class ControlDeck:
                 )
                 or "Список пуст"
             )
-            text += f"\n\nПороги монет списка умножаются на {amount(s.watchlist_multiplier)}. Сохранённое наблюдение не всегда отправляется в Telegram."
+            if isinstance(self.c.market, BybitRadar):
+                radar = self.c.market
+                watchlist = radar.watchlist
+                pinned = watchlist.manual(s, radar.instruments)
+                automatic = watchlist.automatic(s, radar.instruments, radar.server_now())
+                auto_keys = tuple(row.instrument for row in automatic)
+                tokens = watchlist.grouped((*pinned, *auto_keys), radar.instruments)
+                text = source_summary(snapshot, self.c.store.get_runtime("ingestion", {}), time.time())
+                text += f"\n\nМой список · {len(tokens)}/10 токенов"
+                for token, keys in tokens.items():
+                    origin = "закреплён" if keys[0] in pinned else "авто"
+                    pairs = ", ".join(f"{market(key.split('/')[0])} {key.split('/')[1]}" for key in keys)
+                    text += f"\n• {token} · {origin} · {pairs}"
+                if not tokens:
+                    text += "\nСписок пуст. Свободные места заполняются по свежим сигналам."
+                overflow = tuple(key for key in current if key not in pinned)
+                if overflow:
+                    text += "\nСохранённые закрепления сверх лимита: " + ", ".join(
+                        overflow[offset : offset + 10]
+                    )
+                current = overflow
+            text += f"\n\nПороги ручных закреплений умножаются на {amount(s.watchlist_multiplier)}."
             if len(current) > 10:
                 text += f"\nПоказаны {offset + 1}–{min(offset + 10, len(current))} из {len(current)}."
             pages = []
@@ -573,8 +596,8 @@ class ControlDeck:
                 text,
                 keyboard(
                     [
-                        [("Добавить", "ui:addcoin"), ("Удалить", "ui:removecoin")],
-                        [("Очистить список", "ui:clear"), ("Уведомления", "ui:alerts")],
+                        [("Закрепить", "ui:addcoin"), ("Снять закрепление", "ui:removecoin")],
+                        [("Снять все закрепления", "ui:clear"), ("Уведомления", "ui:alerts")],
                         [("Заглушённые монеты", "ui:mutes")],
                         *([pages] if pages else []),
                     ]
@@ -600,7 +623,7 @@ class ControlDeck:
                 text = "Список уже пуст. Настройки не изменены."
             else:
                 self.c.change(watchlist=(), custom_pairs=())
-                text = "Список очищен. Широкий охват продолжает работать."
+                text = "Ручные закрепления сняты. Свободные места заполняются по свежим сигналам."
             self.cancel()
             await self.c.send(update, text, keyboard([[("Охват и список", "ui:radar")]]))
         elif command == "profiles":
@@ -1066,7 +1089,7 @@ class ControlDeck:
             if len(parts) == 1 and snapshot.settings.instruments():
                 await self.c.send(
                     update,
-                    f"Очистить все {len(snapshot.settings.instruments())} инструментов моего списка?",
+                    f"Снять все ручные закрепления ({len(snapshot.settings.instruments())} пар)?",
                     keyboard(
                         [
                             [("Очистить", f"ui:clear:{snapshot.revision}")],

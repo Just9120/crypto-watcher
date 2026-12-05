@@ -748,6 +748,13 @@ Persistent DB: container `/data/sqlite/cryptowatcher.sqlite3`, host `/opt/crypto
 | legacy_import | Source SHA256, полный original payload, имя exact-byte backup; другие chats архивируются, не становятся consumers |
 | runtime:radar:v1 | Versioned event/episode history, immutable source snapshots, detector registry, notification decisions и Telegram outbox/attempts; outcomes/agent добавляются G3/G4 |
 
+Автоотбор watchlist хранит только активные позиции в отдельном runtime-ключе
+`watchlist:automatic:v1`. Перезапуск загружает позиции с исходным сроком.
+Ротация не меняет ревизию owner settings, outbox или пул эпизодов.
+Кандидаты на отбор остаются ограниченными по числу и сроку. Приоритет
+алерта сохраняется в записи outbox и при повторах. Доля обычной очереди
+сохраняется при наличии работы в обеих очередях.
+
 Owner settings: category spot/linear, top/custom, custom_pairs/typed watchlist, selected card TF, price/turnover/liquidity thresholds, poll/cooldown/SMA, sensitivity profile/manual detector parameters и Telegram family selection. Finite positive validation, ratios>1, integer cadence/cooldown/lookback, legacy SMA>1; invalid field остаётся без mutation. CAS expected_revision предотвращает lost update. Результат market fetch со старой revision отменяется. Pending delivery старой revision не отправляется как решение по новой; ACK уже in-flight сообщения помечается DELIVERED_PRIOR_SETTINGS. Failed send не расходует successful episode notification state. Legacy cooldown сохранён, production episode consumer его не использует.
 
 Known owner/schema проверяются до writable open. Unknown/future DB version и чужой owner не изменяются. Diagnostics/health/state-check работают read-only. Schema change после1 требует versioned миграции и delivery classification.

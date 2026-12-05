@@ -195,6 +195,8 @@ class Controller:
                 on_event=self.admit_event,
                 retain_enrichment=self.episode_pool.selected if self.episode_pool else None,
                 wide_universe=True,
+                watchlist_priority=market.watchlist_instruments,
+                on_watch_candidate=market.watchlist.offer,
                 on_episode=self.agent.episode_closed,
             )
             if isinstance(market, BybitRadar)
@@ -412,6 +414,8 @@ class Controller:
                 if action == "add"
                 else tuple(pair for pair in current_pairs if pair not in pairs)
             )
+            if isinstance(self.market, BybitRadar):
+                self.market.watchlist.validate_change(current_pairs, next_pairs, self.market.instruments)
             values: dict[str, Any] = {
                 "watchlist": next_pairs,
                 "custom_pairs": tuple(
