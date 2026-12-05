@@ -33,6 +33,54 @@ def atomic(path: Path, value: dict[str, Any]) -> None:
     os.replace(candidate, path)
 
 
+def host_resources(proc: Path = Path("/proc")) -> dict[str, Any]:
+    try:
+        mem = next(
+            line for line in (proc / "meminfo").read_text().splitlines() if line.startswith("MemAvailable:")
+        )
+        pressure = {}
+        for name, series in (("cpu", "some"), ("memory", "full"), ("io", "full")):
+            fields = next(
+                line.split()[1:]
+                for line in (proc / "pressure" / name).read_text().splitlines()
+                if line.startswith(series + " ")
+            )
+            pressure[name] = float(dict(field.split("=", 1) for field in fields)["avg10"])
+        return {
+            "state": "MEASURED",
+            "available_memory_bytes": int(mem.split()[1]) * 1024,
+            "pressure_avg10": pressure,
+        }
+    except (OSError, ValueError, KeyError, StopIteration, IndexError):
+        return {"state": "UNMEASURED", "reason": "HOST_PRESSURE_OR_MEMORY_UNAVAILABLE"}
+
+
+def resource_extrema(previous: dict[str, Any], sample: dict[str, Any]) -> dict[str, Any]:
+    host = sample.get("host_resources", {})
+    runtime = sample.get("runtime_resources", {})
+    readings = {
+        "max_sampled_working_bytes": (max, sample.get("storage", {}).get("working_bytes")),
+        "max_sampled_cgroup_memory_bytes": (max, runtime.get("memory_current_bytes")),
+        "min_sampled_host_available_memory_bytes": (min, host.get("available_memory_bytes")),
+        "min_sampled_backup_volume_available_bytes": (
+            min,
+            sample.get("backup_space", {}).get("backup_volume_available_bytes"),
+        ),
+        **{
+            f"max_sampled_host_{k}_pressure_avg10": (max, number)
+            for k, number in host.get("pressure_avg10", {}).items()
+        },
+    }
+    return {
+        **previous,
+        **{
+            key: compare(previous.get(key, number), number)
+            for key, (compare, number) in readings.items()
+            if type(number) in (float, int) and number >= 0
+        },
+    }
+
+
 def probe(expected: str, *, deep: bool = False) -> dict[str, Any]:
     command = """import os,resource,signal,sys
 os.nice(15)
@@ -53,6 +101,10 @@ raise SystemExit(main())
     value = json.loads(result.stdout)
     if value.get("source_revision") != expected:
         raise ValueError("Runtime revision changed; observation invalidated")
+    value["host_resources"] = host_resources()
+    for field in ("host_resources", "runtime_resources", "backup_space"):
+        if value.get(field, {}).get("state") != "MEASURED":
+            value["stability_blockers"].append(field.upper() + "_UNMEASURED")
     return value
 
 
@@ -248,6 +300,7 @@ def baseline_boundary(folder: Path, state: dict[str, Any], expected: str) -> Non
             baseline_instance=baseline.get("runtime_instance"),
             baseline_generation=baseline.get("history_generation"),
             baseline_configuration=baseline.get("configuration_revision"),
+            resource_extrema=resource_extrema({}, baseline),
         )
 
 
@@ -283,6 +336,9 @@ def advance(state: dict[str, Any], value: dict[str, Any], now: float) -> dict[st
         ):
             result["state"] = "READY_FOR_BASELINE"
     elif result["state"] == "OBSERVING":
+        extrema = resource_extrema(result.get("resource_extrema", {}), value)
+        if extrema:
+            result["resource_extrema"] = extrema
         for field, source in (
             ("baseline_instance", "runtime_instance"),
             ("baseline_generation", "history_generation"),
@@ -374,6 +430,13 @@ def main() -> int:
                 atomic(folder / "final.json", after)
                 summary = comparison(before, after)
                 summary["interrupted_samples"] = state.get("interrupted_samples", 0)
+                summary["sampled_resource_extrema"] = resource_extrema(
+                    state.get("resource_extrema", {}), after
+                )
+                resource_delta = summary.get("runtime_resource_delta", {})
+                if resource_delta.get("state") != "MEASURED" or resource_delta.get("memory_oom_kills", 0):
+                    summary["state"] = "PARTIAL_OR_UNSTABLE"
+                    summary["daily_extrapolation_bytes"] = None
                 if summary["interrupted_samples"]:
                     summary["state"] = "OBSERVED_24H_WITH_INTERRUPTION"
                     summary["daily_extrapolation_bytes"] = None

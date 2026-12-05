@@ -10,6 +10,7 @@ import time
 from collections import Counter, defaultdict
 from typing import Any
 
+from . import runtime_resources
 from .backup_space import measure as measure_backup_space
 from .config import (
     CLOSED_CANDLE_GRACE_MS,
@@ -777,6 +778,12 @@ def snapshot(store: Store, *, deep: bool = False, cohorts: bool = False) -> dict
             "configuration_revision": store.snapshot().revision,
             "storage": storage,
             "backup_space": backup_space,
+            "runtime_resources": runtime_resources.measure(),
+            "telegram_delivery": {
+                key: val
+                for key, val in store.get_runtime("telegram_delivery", {"state": "PENDING"}).items()
+                if key in ("at", "state")
+            },
             "stability_blockers": blockers,
             "ingestion": store.get_runtime("ingestion"),
             "repack": store.get_runtime("storage_repack"),
@@ -875,6 +882,11 @@ def interval(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
         else None,
         "namespace_changes": {},
         "namespace_measurement_state": "UNSET_PARTIAL_OR_MISSING_BOUNDARY_LEDGER",
+        "runtime_resource_delta": runtime_resources.interval(
+            before.get("runtime_resources", {}), after.get("runtime_resources", {}), seconds
+        )
+        if same_instance and same_source
+        else {"state": "UNMEASURED", "reason": "RUNTIME_IDENTITY_CHANGED"},
         "analytics_flows": {},
         "limitations": [
             "Boundary stability alone cannot prove stability between samples; inspect observation log",

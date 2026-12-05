@@ -453,6 +453,13 @@ subscription shutdown budget15s и close timeout5s не увеличиваютс
 Время завершения bootstrap/repack фиксируется как observed, не выдуманный exact end.
 Ожидание ограничено12h; затем WAIT_LIMIT_REACHED с причинами. После baseline —24h,
 deep scans только на baseline/final. Обычные samples не обходят runtime/quality/indexes.
+Каждый sample содержит app cgroup v2 CPU/memory/I/O, доступную память и pressure
+на хосте, текущее место копии и последнее состояние Telegram. Final сравнивает
+монотонные счётчики одного runtime и сохраняет пиковые значения и минимумы в
+точках выборки. CPU и I/O включают работу probe в cgroup приложения. I/O записан
+по устройствам, без суммирования разных уровней block stack. Отсутствующие
+счётчики отмечаются явно и блокируют clean observation. Квоты в backup и
+validation containers не являются квотами рабочего Compose-сервиса.
 Probe: readonly, nice15, address space256MiB, CPU90s, wall145s; обычные runtime/
 maintenance RAM4GiB/CPU1 и backup/CD900s не изменяются. Host unit имеет отдельный
 малый memory/CPU limit и конечный RuntimeMaxSec; GitHub Actions не ожидает observation.
