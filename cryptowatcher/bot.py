@@ -816,6 +816,7 @@ class Controller:
                 started = time.monotonic()
                 if self.episode_pool is not None:
                     self.episode_pool.advance(now)
+                self.recovery.outcomes_woken = False
                 processed_outcomes = await self.outcomes.async_work(self.market.server_now)
                 # Legacy comparison records stay readable until their normal
                 # retention/explicit test-history transition. No N20 worker runs.
@@ -1042,28 +1043,36 @@ class Controller:
             or not self.recovery.history.items("analytics-gap-pending:", 1)
         ):
             return
-        async with self.recovery_lock:
-            try:
+        phase = "RECOVERY"
+        try:
+            async with self.recovery_lock:
                 if ready:
                     await self.recovery.work(now)
                 else:
                     # Closed candles already present in SQLite can wake due jobs
                     # while bootstrap still holds the REST budget.
                     await self.recovery.retire_satisfied(now)
-                self.store.put_runtime(
-                    "analytics_recovery_worker",
-                    {
-                        "state": "OK",
-                        "at_ms": self.market.server_now(),
-                        "mode": "FULL" if ready else "LOCAL_ONLY",
-                    },
-                )
-            except Exception as exc:
-                self.store.put_runtime(
-                    "analytics_recovery_worker",
-                    {"state": "FAILED", "error_class": type(exc).__name__, "at_ms": now},
-                )
-                logger.error("Backfill worker failure: %s", type(exc).__name__)
+            # Run one bounded batch on the existing worker when its periodic
+            # tick is idle. Recovery has already committed the durable requeue.
+            if self.recovery.outcomes_woken and not self.analytics_lock.locked():
+                async with self.analytics_lock:
+                    phase = "OUTCOMES"
+                    self.recovery.outcomes_woken = False
+                    await self.outcomes.async_work(self.market.server_now)
+            self.store.put_runtime(
+                "analytics_recovery_worker",
+                {
+                    "state": "OK",
+                    "at_ms": self.market.server_now(),
+                    "mode": "FULL" if ready else "LOCAL_ONLY",
+                },
+            )
+        except Exception as exc:
+            self.store.put_runtime(
+                "analytics_recovery_worker",
+                {"state": "FAILED", "error_class": type(exc).__name__, "at_ms": now, "phase": phase},
+            )
+            logger.error("Backfill worker failure: %s", type(exc).__name__)
 
     def maintenance_ready(self) -> bool:
         """Give startup/current recovery the disk as well as the REST priority."""

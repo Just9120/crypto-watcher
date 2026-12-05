@@ -110,13 +110,13 @@ async def test_live_bootstrap_blocks_only_rest_and_still_wakes_arrived_outcomes(
 
         Sources(store).put(job["stream"], future())
         await controller.backfill_job(None)
-        record = worker.history.get("outcome-job:" + job["outcome_id"])
-        assert record["next_attempt_ms"] == now and record["due_ms"] == NOW + 5 * MINUTE
+        assert worker.history.get("outcome-job:" + job["outcome_id"]) is None
         assert not recovery.history.count("analytics-gap-pending:")
         assert store.get_runtime("analytics_recovery_worker")["mode"] == "LOCAL_ONLY"
         radar._get.assert_not_awaited()
-        worker.work(now + 1000)
-        assert worker.history.get("outcome-head:" + job["outcome_id"])["state"] == "COMPLETE"
+        outcome = worker.history.get("outcome-head:" + job["outcome_id"])
+        assert outcome["state"] == "COMPLETE" and outcome["available_at_ms"] == now
+        assert outcome["window_end_ms"] == NOW + 5 * MINUTE
     finally:
         await radar.close()
 

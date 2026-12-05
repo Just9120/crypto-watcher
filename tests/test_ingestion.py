@@ -985,6 +985,9 @@ async def test_live_read_ahead_prioritizes_watchlist_and_followed_frames_in_mark
         message("5m", symbol="ETHUSDT"),
         message("5m", symbol="LINKUSDT", start=NOW + 300_000),
         message("5m", symbol="BTCUSDT"),
+        message("1m", symbol="ETHUSDT"),
+        message("1m", symbol="LINKUSDT"),
+        message("1m", symbol="ETHUSDT", start=NOW + 60_000),
     ]
     socket = SimpleNamespace(
         recv=AsyncMock(side_effect=[*(json.dumps(frame) for frame in frames), OSError("closed")])
@@ -995,7 +998,7 @@ async def test_live_read_ahead_prioritizes_watchlist_and_followed_frames_in_mark
     )
     with pytest.raises(OSError, match="closed"):
         await radar._receive_messages(socket, "spot:0", "spot", set())
-    assert accepted == [frames[i] for i in (1, 2, 3, 0, 4)]
+    assert accepted == [frames[i] for i in (5, 7, 1, 2, 3, 6, 0, 4)]
     assert radar.connections["spot:0"]["last_received_ms"] > 0
 
 

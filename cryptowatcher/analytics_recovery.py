@@ -19,6 +19,7 @@ from .storage import Store, encode, json_payload
 class AnalyticsRecovery:
     def __init__(self, store: Store, market: BybitRadar) -> None:
         self.store, self.market, self.history = store, market, History(store)
+        self.outcomes_woken = False
 
     def request(self, stream: str, start: int, end: int) -> str | None:
         if start >= end:
@@ -382,6 +383,7 @@ class AnalyticsRecovery:
             job["pending_key"] = pending_key(now, outcome_id)
             self.history.put(job["pending_key"], binding)
             self.history.put(job_key, job)
+            self.outcomes_woken = True
         return len(rows) <= 64
 
     def record_completion(self, job: dict[str, Any], now: int) -> None:

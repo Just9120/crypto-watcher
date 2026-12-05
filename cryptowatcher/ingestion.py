@@ -909,18 +909,21 @@ class BybitRadar(BybitREST):
                 receive_error = exc
 
             if len(batch) > 1:
-                priority = set(self.store.snapshot().settings.instruments())
-                if self.followed_instruments is not None:
-                    priority.update(self.followed_instruments())
+                followed = self.followed_instruments() if self.followed_instruments is not None else set()
+                priority = followed.union(self.store.snapshot().settings.instruments())
 
-                def ordinary(item: tuple[dict[str, Any], int]) -> bool:
+                def rank(item: tuple[dict[str, Any], int]) -> int:
                     message = item[0]
                     parts = str(message.get("topic", "")).split(".") if isinstance(message, dict) else ()
-                    return len(parts) != 3 or f"{market}/{parts[2]}" not in priority
+                    if len(parts) != 3:
+                        return 2
+                    instrument = f"{market}/{parts[2]}"
+                    if parts[1] == "1" and instrument in followed:
+                        return 0  # Closed minute inputs unblock followed episode outcomes.
+                    return 1 if instrument in priority else 2
 
-                # The stable sort preserves order for each stream, including
-                # multiple frames for the same priority instrument.
-                batch.sort(key=ordinary)
+                # The stable sort preserves order within each stream.
+                batch.sort(key=rank)
             last_accepted_ms = 0
             for frame, at_ms in batch:
                 self.accept_message(market, frame, allowed, received_ms=at_ms)
