@@ -1035,13 +1035,28 @@ class Controller:
         now = self.market.server_now()
         if now <= 0:
             return
-        if not self.maintenance_ready():
+        ready = self.maintenance_ready()
+        if not ready and (
+            not self.first_ready_poll
+            or not self.store.bounded
+            or not self.recovery.history.items("analytics-gap-pending:", 1)
+        ):
             return
         async with self.recovery_lock:
             try:
-                await self.recovery.work(now)
+                if ready:
+                    await self.recovery.work(now)
+                else:
+                    # Closed candles already present in SQLite can wake due jobs
+                    # while bootstrap still holds the REST budget.
+                    await self.recovery.retire_satisfied(now)
                 self.store.put_runtime(
-                    "analytics_recovery_worker", {"state": "OK", "at_ms": self.market.server_now()}
+                    "analytics_recovery_worker",
+                    {
+                        "state": "OK",
+                        "at_ms": self.market.server_now(),
+                        "mode": "FULL" if ready else "LOCAL_ONLY",
+                    },
                 )
             except Exception as exc:
                 self.store.put_runtime(
@@ -1055,7 +1070,7 @@ class Controller:
         ingestion = self.store.get_runtime("ingestion", {})
         poll = self.store.get_runtime("last_poll_status", {})
         usable = poll.get("state") in ("OK", "DEGRADED") and (
-            poll.get("state") == "OK" or poll.get("available", 0) > 0
+            poll.get("available", 0) > 0 or poll.get("requested") == 0
         )
         if usable and poll.get("at", 0) >= self.maintenance_started_at:
             self.first_ready_poll = True
