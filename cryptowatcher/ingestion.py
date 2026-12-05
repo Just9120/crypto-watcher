@@ -466,7 +466,7 @@ class BybitRadar(BybitREST):
         self._scope_deferred = bool(
             now > 0
             and near_close
-            and changed_groups
+            and self._groups.keys() & changed_groups
             and all(":auto:" in name for name in changed_groups)
             and scope_revision is not None
             and scope_revision == self._scope_revision
