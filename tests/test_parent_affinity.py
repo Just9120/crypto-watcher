@@ -257,6 +257,43 @@ def test_episode_revisions_beyond_neighbors_regroup_with_exact_days_and_rollback
     assert not store.db.execute("PRAGMA foreign_key_check").fetchall()
 
 
+def test_live_episode_regrouping_keeps_full_checked_packet_undisturbed(store):
+    prepare(store)
+    identity = str(uuid.UUID(int=10000))
+    settled = [record_blocks.Coordinate("episode", identity, revision) for revision in (1, 2)]
+    settled.extend(
+        record_blocks.Coordinate("episode", str(uuid.UUID(int=10001 + offset)), 1)
+        for offset in range(record_blocks.MAX_RECORDS - len(settled))
+    )
+    packed = [(coord, {"episode_id": coord.identity, "revision": coord.revision}, None) for coord in settled]
+    with store.db:
+        store.db.execute("BEGIN IMMEDIATE")
+        record_catalog.append(
+            store.db,
+            packed,
+            bucket=130,
+            owners=dict.fromkeys(settled),
+            deadlines=dict.fromkeys(settled, 130 * DAY),
+        )
+        full = record_catalog.row(store.db, settled[0])[0]
+        packet_bundles.checked(store.db, full)
+        third = episode(store, identity, 3)
+        fourth = episode(store, identity, 4)
+    expected = all_values(store)
+    settled_bytes = packet_store.read(store.db, full)
+    seed = record_catalog.row(store.db, third)[0]
+    with store.db:
+        store.db.execute("BEGIN IMMEDIATE")
+        assert catalogue_compaction.compact(store, seed) == (2, 0)
+    assert all_values(store) == expected
+    assert {record_catalog.row(store.db, coord)[0] for coord in settled} == {full}
+    assert record_catalog.row(store.db, third)[0] == record_catalog.row(store.db, fourth)[0]
+    assert record_catalog.row(store.db, third)[0] != full
+    assert packet_store.read(store.db, full) == settled_bytes
+    assert packet_bundles.verify(store.db)["count"] == 0
+    assert not store.db.execute("PRAGMA foreign_key_check").fetchall()
+
+
 def test_episode_with_more_than64_revisions_uses_bounded_visible_fallback(store):
     prepare(store)
     identity = str(uuid.uuid4())
@@ -295,9 +332,9 @@ def test_episode_that_cannot_fit_remaining_packet_is_examined_only_once(store, m
     calls = []
     original = catalogue_compaction._episode
 
-    def examine(*args):
+    def examine(*args, **kwargs):
         calls.append(args[1].coordinate.identity)
-        return original(*args)
+        return original(*args, **kwargs)
 
     monkeypatch.setattr(catalogue_compaction, "_episode", examine)
     seed = record_catalog.row(store.db, entries[0][0])[0]
