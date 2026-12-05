@@ -198,6 +198,11 @@ REST-бюджете. Cold start и приоритет live REST сохраняю
 Подпись панели уточнена: она показывает запрошенные WebSocket-потоки
 и эффективные пороги. После этой правки quality и 49 Telegram UI тестов PASS.
 
+Portable suite обнаружил три расхождения контрольных хэшей старой схемы.
+Расчёт baseline и ключ runtime-среза используют канонический payload.
+Пустой профиль не меняет ранее сохранённые хэши. 100 тестов storage model,
+config и capacity PASS. Полная Windows регрессия на исправлении идёт.
+
 ## Checkpoint 2 декабря · штатный профиль радара и Telegram
 
 Checkpoint 2 декабря. Base `7ab2f617f714`, Draft PR #100 на `4fbd602`.
