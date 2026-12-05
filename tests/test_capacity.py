@@ -87,6 +87,49 @@ def test_owner_desired_target_is_advisory_and_complete_thirty_five_gb_limit_is_i
     assert store.db.total_changes == changes
 
 
+def test_backup_space_accounts_for_working_growth_and_archive_reserves(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from cryptowatcher import backup_space
+    from cryptowatcher.native_disk_backup import archive_overhead, capacity
+
+    database = tmp_path / "state.sqlite3"
+    database.touch()
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    gib = 1024**3
+    raw = 4 * gib
+    free = 9 * gib + gib // 2
+    monkeypatch.setattr(backup_space, "disk_usage", lambda path: SimpleNamespace(free=free))
+    storage = {
+        "allocated_database_bytes": gib,
+        "working_bytes": gib + 1024,
+        "projected_working_bytes": raw,
+        "budget_bytes": 35_000_000_000,
+    }
+
+    result = backup_space.measure(database, storage)
+    assert result["working_and_backup_share_volume"] is True
+    current = result["current_snapshot"]
+    assert current["mode"] == "DISK_STREAMING" and current["state"] == "FITS_WITHOUT_COMPRESSION"
+    assert current["minimum_headroom_bytes"] == gib + 1536 * 1024**2
+    projected = result["projected_working_set"]
+    assert projected["available_after_working_growth_bytes"] == free - (raw - storage["working_bytes"])
+    assert projected["minimum_headroom_bytes"] == raw + 7 * gib + archive_overhead(raw) + 1
+    assert projected["uncompressed_headroom_bytes"] == 2 * raw + 7 * gib + archive_overhead(raw)
+    assert projected["state"] == "INSUFFICIENT_SPACE"
+    assert result["working_budget"]["state"] == "INSUFFICIENT_SPACE"
+
+    storage.update(allocated_database_bytes=raw, working_bytes=raw, projected_working_bytes=None)
+    free = raw + 7 * gib + archive_overhead(raw) + gib
+    result = backup_space.measure(database, storage)
+    assert result["projected_working_set"] is None
+    assert result["current_snapshot"]["state"] == "FITS_IF_ARCHIVE_COMPRESSES"
+    assert capacity(raw, free) == archive_overhead(raw) + gib
+    free = raw * 2 + 7 * gib + archive_overhead(raw)
+    assert backup_space.measure(database, storage)["current_snapshot"]["state"] == "FITS_WITHOUT_COMPRESSION"
+
+
 async def test_repack_sync_measurement_wraps_each_slice_and_preserves_result_and_failure(store):
     bounded(store)
     measured = []
@@ -492,6 +535,66 @@ def test_retention_telemetry_is_transactional_and_completed_receipts_expire(stor
         retention.work(NOW + 31 * DAY)
     assert store.get_runtime("market_retention_totals") == totals
     assert h.get("analytics-gap:pending") is not None
+
+
+def test_resource_observation_distinguishes_no_quota_from_missing_evidence(tmp_path):
+    from cryptowatcher import runtime_resources
+    from scripts.observe_capacity import host_resources, resource_extrema
+
+    group = tmp_path / "cgroup"
+    group.mkdir()
+    files = {
+        "cpu.stat": "usage_usec 2000000\nthrottled_usec 0\n",
+        "cpu.max": "max 100000\n",
+        "memory.max": "max\n",
+        "memory.current": "2000\n",
+        "memory.events": "oom_kill 0\n",
+        "io.stat": "8:0 rbytes=50 wbytes=80 rios=1 wios=2\n",
+    }
+    for name, contents in files.items():
+        (group / name).write_text(contents, encoding="ascii")
+    baseline = runtime_resources.measure(group)
+    assert baseline["state"] == "MEASURED"
+    assert baseline["memory_limit_bytes"] is None and baseline["cpu_limit_cores"] is None
+    after = {
+        **baseline,
+        "cpu_usage_usec": 5_000_000,
+        "memory_current_bytes": 1000,
+        "io_by_device": {"8:0": {"rbytes": 150, "wbytes": 300, "rios": 3, "wios": 7}},
+    }
+    delta = runtime_resources.interval(baseline, after, 10)
+    assert delta["cpu_average_cores"] == pytest.approx(0.3)
+    assert delta["io_delta_by_device"]["8:0"] == {"rbytes": 100, "wbytes": 220, "rios": 2, "wios": 5}
+    assert runtime_resources.interval(after, baseline, 10)["state"] == "UNMEASURED"
+    assert runtime_resources.measure(tmp_path)["state"] == "UNMEASURED"
+
+    pressure = tmp_path / "pressure"
+    pressure.mkdir()
+    (tmp_path / "meminfo").write_text("MemAvailable: 3210 kB\n", encoding="ascii")
+    (pressure / "cpu").write_text("some avg10=1.20 avg60=0.04 total=100\n", encoding="ascii")
+    for name in ("memory", "io"):
+        (pressure / name).write_text("full avg10=0.25 avg60=0.02 total=500\n", encoding="ascii")
+    host = host_resources(tmp_path)
+    assert host["pressure_avg10"] == {"cpu": 1.2, "memory": 0.25, "io": 0.25}
+    first = {
+        "storage": {"working_bytes": 400},
+        "runtime_resources": baseline,
+        "host_resources": host,
+        "backup_space": {"backup_volume_available_bytes": 15_000},
+    }
+    second = {
+        **first,
+        "storage": {"working_bytes": 600},
+        "runtime_resources": after,
+        "host_resources": {**host, "available_memory_bytes": 3000},
+        "backup_space": {"backup_volume_available_bytes": 12_000},
+    }
+    extrema = resource_extrema(resource_extrema({}, first), second)
+    assert extrema["max_sampled_working_bytes"] == 600
+    assert extrema["max_sampled_cgroup_memory_bytes"] == 2000
+    assert extrema["min_sampled_host_available_memory_bytes"] == 3000
+    assert extrema["min_sampled_backup_volume_available_bytes"] == 12_000
+    assert extrema["max_sampled_host_cpu_pressure_avg10"] == 1.2
 
 
 def test_observer_metadata_write_is_atomic_and_private(tmp_path):

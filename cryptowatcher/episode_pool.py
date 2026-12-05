@@ -11,6 +11,8 @@ from .outcomes import METHOD, OutcomeWorker
 from .storage import encode
 from .storage_lifecycle import DAY
 
+SELECTION_COUNTER = "episode-selected-counter"
+
 
 class EpisodePool:
     def __init__(self, worker: OutcomeWorker, *, capacity: int = 64) -> None:
@@ -176,6 +178,8 @@ class EpisodePool:
                 queued += len(jobs)
                 available -= 1
                 admitted += 1
+            if admitted:
+                self.history.put(SELECTION_COUNTER, self.history.get(SELECTION_COUNTER, 0) + admitted)
 
 
 def selection(history: History, event: dict[str, Any]) -> dict[str, Any] | None:

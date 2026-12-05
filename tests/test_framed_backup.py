@@ -44,6 +44,9 @@ def test_schema2_full_source_and_independent_persisted_backup_equal_every_table(
     assert proof["sqlite_cache_kib"] == 128 * 1024
     assert proof["mmap_limit_bytes"] == 3 * 1024**3
     assert proof["temporary_raw_bytes"] == proof["bytes"] and proof["raw_snapshot_removed"] is True
+    assert proof["peak_snapshot_and_archive_bytes"] == proof["bytes"] + proof["archive_bytes"]
+    assert proof["filesystem_free_before_capture_bytes"] > 0
+    assert proof["filesystem_free_with_both_copies_bytes"] >= proof["disk_reserve_bytes"]
     assert not (framed_backup.capture_directory(destination) / "snapshot.sqlite3").exists()
     from cryptowatcher.compressed_validation import validate_closed
 

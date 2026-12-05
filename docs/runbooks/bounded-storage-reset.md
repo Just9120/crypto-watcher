@@ -359,7 +359,16 @@ Prospective cohorts новой methodology2 считают уникальные 
 membership отдельно; group N непригодны для сложения между overlapping groups.
 Это metadata-only bounded explicit probe, не доказательство годовой population mix.
 Legacy methodology1/CQ5/comparator fixtures сохранены как compatibility evidence,
-не задают forecast новой модели. Общие источники72h; только реально использованные
+не задают forecast новой модели. В capacity поле backup_space показывает текущий
+размер pinned snapshot, свободные байты на томе копии и два сценария роста:
+точечный прогноз и допустимый предел рабочего набора. На общем томе прирост
+работает против свободного места. Для framed copy показаны отдельные пределы
+входа и размещения без компрессии. Объём будущего raw snapshot принят равным
+всему рабочему набору сценария, включая журналы, как консервативное допущение.
+Проекция относится к месту, длительность и восстановление проверяются
+отдельно. Фактический framed backup фиксирует размер raw+archive до удаления
+raw и свободные байты до capture и при наличии обеих копий.
+Общие источники72h; только реально использованные
 inputs имеют30d detail leases. При недостаточном usage window forecast консервативно
 предполагает все inputs использованными; никто не сокращает данные ради оценки.
 
@@ -444,6 +453,13 @@ subscription shutdown budget15s и close timeout5s не увеличиваютс
 Время завершения bootstrap/repack фиксируется как observed, не выдуманный exact end.
 Ожидание ограничено12h; затем WAIT_LIMIT_REACHED с причинами. После baseline —24h,
 deep scans только на baseline/final. Обычные samples не обходят runtime/quality/indexes.
+Каждый sample содержит app cgroup v2 CPU/memory/I/O, доступную память и pressure
+на хосте, текущее место копии и последнее состояние Telegram. Final сравнивает
+монотонные счётчики одного runtime и сохраняет пиковые значения и минимумы в
+точках выборки. CPU и I/O включают работу probe в cgroup приложения. I/O записан
+по устройствам, без суммирования разных уровней block stack. Отсутствующие
+счётчики отмечаются явно и блокируют clean observation. Квоты в backup и
+validation containers не являются квотами рабочего Compose-сервиса.
 Probe: readonly, nice15, address space256MiB, CPU90s, wall145s; обычные runtime/
 maintenance RAM4GiB/CPU1 и backup/CD900s не изменяются. Host unit имеет отдельный
 малый memory/CPU limit и конечный RuntimeMaxSec; GitHub Actions не ожидает observation.
@@ -455,7 +471,7 @@ Status/каждый sample/baseline/final/result сохраняются atomical
 интервалу не присваивается устойчивый суточный темп. Interval report содержит physical
 DB/index/WAL deltas, logical namespace deltas и cumulative cleanup counters; отсутствие
 полного boundary ledger явно UNSET. Даже успешные24h и controlled-clock tests сами
-по себе не подтверждают population mix следующего года или соблюдение текущего предела30GB.
+по себе не подтверждают population mix следующего года или соблюдение текущего предела 35 ГБ.
 
 `sample-attempt-NNNN.json.probes` сохраняет каждый из максимум4quick calls до
 baseline и единственный call после него: номер, время начала, PENDING, затем

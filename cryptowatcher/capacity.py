@@ -10,6 +10,8 @@ import time
 from collections import Counter, defaultdict
 from typing import Any
 
+from . import runtime_resources
+from .backup_space import measure as measure_backup_space
 from .config import (
     CLOSED_CANDLE_GRACE_MS,
     METADATA_REFRESH_SECONDS,
@@ -706,7 +708,7 @@ def explain_forecast(value: dict[str, Any], ledger: dict[str, Any]) -> dict[str,
         "kind": "EXPLANATION_OF_EXISTING_FLOW_MODEL_NOT_A_NEW_MEASUREMENT",
         "runtime_namespace_allocation": allocated,
         "allocation_formula": "details projected_logical_bytes * namespace current payload / current details payload",
-        "physical_formula": "MAX(actual working files, SUM(non-summary projected logical)*occupied-page/logical factor + MAX(episode/member all-index physical model, observed annual archive flow*factor) + free pages + journal reserve)",
+        "physical_formula": "MAX(actual working files, SUM(non-summary projected logical)*occupied-page/logical factor + MAX(projected archived results/members with all indexes, observed annual archive flow*factor) + free pages + journal reserve)",
         "factor": factor,
         "categories": value.get("forecast"),
         "quality_model": value.get("quality_forecast_model"),
@@ -738,6 +740,12 @@ def snapshot(store: Store, *, deep: bool = False, cohorts: bool = False) -> dict
     store.db.execute("BEGIN")
     try:
         storage = report(store)
+        backup_space = measure_backup_space(store.path, storage)
+        blockers = stable_reason(store)
+        if storage["state"] == "BUDGET_EXCEEDED":
+            blockers.append("WORKING_SET_BUDGET_EXCEEDED")
+        if backup_space.get("current_snapshot", {}).get("state") == "INSUFFICIENT_SPACE":
+            blockers.append("BACKUP_SPACE_INSUFFICIENT")
         quality: dict[str, Any] = {
             "blocks": storage.get("categories", {}).get("quality", {}).get("records", 0),
             "facts": None,
@@ -769,7 +777,14 @@ def snapshot(store: Store, *, deep: bool = False, cohorts: bool = False) -> dict
             "history_generation": store.get_runtime("history_generation"),
             "configuration_revision": store.snapshot().revision,
             "storage": storage,
-            "stability_blockers": stable_reason(store),
+            "backup_space": backup_space,
+            "runtime_resources": runtime_resources.measure(),
+            "telegram_delivery": {
+                key: val
+                for key, val in store.get_runtime("telegram_delivery", {"state": "PENDING"}).items()
+                if key in ("at", "state")
+            },
+            "stability_blockers": blockers,
             "ingestion": store.get_runtime("ingestion"),
             "repack": store.get_runtime("storage_repack"),
             "analytics": store.get_runtime("analytics"),
@@ -867,6 +882,11 @@ def interval(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
         else None,
         "namespace_changes": {},
         "namespace_measurement_state": "UNSET_PARTIAL_OR_MISSING_BOUNDARY_LEDGER",
+        "runtime_resource_delta": runtime_resources.interval(
+            before.get("runtime_resources", {}), after.get("runtime_resources", {}), seconds
+        )
+        if same_instance and same_source
+        else {"state": "UNMEASURED", "reason": "RUNTIME_IDENTITY_CHANGED"},
         "analytics_flows": {},
         "limitations": [
             "Boundary stability alone cannot prove stability between samples; inspect observation log",

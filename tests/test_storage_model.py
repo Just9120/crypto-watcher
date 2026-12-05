@@ -133,18 +133,43 @@ def test_episode_model_uses_real_writer_and_all_physical_pages_with_exact_facts(
     assert value["model_version"] == storage_model.EPISODE_MODEL_VERSION
 
 
-def test_episode_forecast_counts_origins_and_members_once_without_runtime_calibration(store, monkeypatch):
+@pytest.mark.parametrize(
+    "selected,horizons,expected",
+    [(0, 0, 2), (1, 4, 5), (2, 2, 2), (3, 4, 8), (None, None, 8)],
+)
+def test_episode_forecast_counts_origins_and_members_once_without_runtime_calibration(
+    store, monkeypatch, selected, horizons, expected
+):
+    from cryptowatcher.episode_pool import SELECTION_COUNTER
+    from cryptowatcher.events import PREFIX
+
     bounded(store)
     sample(store, NOW - DAY)
     with store.db:
+        if selected is None:
+            old = store.get_runtime("storage_samples")
+            old[0].pop("selected_episode_total")
+            old[0].pop("admitted_horizons_total")
+            store.put_runtime("storage_samples", old)
+        else:
+            store.put_runtime(PREFIX + SELECTION_COUNTER, selected)
+            store.put_runtime("analytics_progress:outcome", {"admitted_total": horizons})
         store.put_runtime("radar:v1:event-counter", 40)
         store.put_runtime("radar:v1:episode-counter", 2)
     monkeypatch.setattr(storage_model, "measure_episodes", lambda **kw: pytest.fail("runtime synthetic work"))
     value = report(store, NOW)
     assert value["observed_episodes_per_day_extrapolated"] == 2
     assert value["observed_events_per_day_extrapolated"] == 40
-    assert value["quality_physical_allocation_bytes"] == (2 * 4 * 2048 + 40 * 2048) * 366
-    assert value["quality_forecast_model"]["legacy_n20_model_applied"] is False
+    assert value["quality_physical_allocation_bytes"] == (expected + 40) * 2048 * 366
+    model = value["quality_forecast_model"]
+    assert model["result_rows_per_day_extrapolated"] == pytest.approx(expected)
+    basis = (
+        "CONFIGURED_HORIZONS_FOR_EVERY_EPISODE_FALLBACK"
+        if expected == 8
+        else "OBSERVED_EPISODES_MINUS_SELECTIONS_PLUS_ADMITTED_HORIZONS"
+    )
+    assert model["result_rate_basis"] == basis
+    assert model["legacy_n20_model_applied"] is False
     assert not value["forecast_scenarios"]
     before = list(store.db.iterdump())
     report(store, NOW)
