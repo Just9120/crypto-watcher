@@ -956,6 +956,31 @@ async def test_global_signal_promotes_fast_subscription_and_delivers_without_age
         await radar.close()
 
 
+async def test_live_read_ahead_prioritizes_watchlist_and_followed_frames_in_market_order(radar, monkeypatch):
+    before = radar.store.snapshot()
+    radar.store.update(before.revision, before.settings.changed(watchlist=("spot/LINKUSDT",)))
+    radar.followed_instruments = lambda: {"spot/ETHUSDT", "linear/SOLUSDT"}
+    radar.connections["spot:0"] = {}
+    frames = [
+        message("5m", symbol="SOLUSDT"),
+        message("5m", symbol="LINKUSDT"),
+        message("5m", symbol="ETHUSDT"),
+        message("5m", symbol="LINKUSDT", start=NOW + 300_000),
+        message("5m", symbol="BTCUSDT"),
+    ]
+    socket = SimpleNamespace(
+        recv=AsyncMock(side_effect=[*(json.dumps(frame) for frame in frames), OSError("closed")])
+    )
+    accepted = []
+    monkeypatch.setattr(
+        radar, "accept_message", lambda market, frame, allowed, *, received_ms: accepted.append(frame)
+    )
+    with pytest.raises(OSError, match="closed"):
+        await radar._receive_messages(socket, "spot:0", "spot", set())
+    assert accepted == [frames[i] for i in (1, 2, 3, 0, 4)]
+    assert radar.connections["spot:0"]["last_received_ms"] > 0
+
+
 async def test_acknowledged_resubscribe_after_rejection_and_bounded_batches(radar):
     sockets = []
 

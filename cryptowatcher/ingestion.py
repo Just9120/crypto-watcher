@@ -32,6 +32,7 @@ from .universe import CLASSIFICATION_VERSION, Instrument, active_instruments, di
 SUBSCRIPTION_BUFFER_MESSAGES = 128
 SUBSCRIPTION_BUFFER_BYTES = 2 * 1024 * 1024
 SUBSCRIPTION_SHARD_TOPICS = 100
+LIVE_READ_AHEAD_SECONDS = 0.010
 BASE_TIMEFRAMES = ("5m", "15m")
 MAJOR_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT")
 PINNED_FAST_LIMIT = 16
@@ -880,19 +881,51 @@ class BybitRadar(BybitREST):
     async def _receive_messages(self, websocket: Any, name: str, market: str, allowed: set[str]) -> None:
         started, processed = time.monotonic(), 0
         while True:
-            # Python3.11 wait_for creates a separate task even for a buffered
-            # frame. Under writer contention its extra turns delay confirmed
-            # candles behind already received partial updates. Keep the same
-            # cancellation/deadline, and bound draining to preserve fairness.
             async with asyncio.timeout(65):
                 raw = await websocket.recv()
             received_ms = int(time.time() * 1000)
-            self.accept_message(market, json.loads(raw), allowed, received_ms=received_ms)
-            self.connections[name]["last_received_ms"] = int(time.time() * 1000)
-            processed += 1
-            if processed >= 16 or time.monotonic() - started >= 0.005:
-                await asyncio.sleep(0)
-                started, processed = time.monotonic(), 0
+            batch = [(json.loads(raw), received_ms)]
+            buffered_bytes = len(raw.encode("utf-8")) if isinstance(raw, str) else len(raw)
+            receive_error: Exception | None = None
+            # Collect frames already arriving at the same boundary before running
+            # synchronous source writes and detection. recv cancellation is safe.
+            try:
+                async with asyncio.timeout(LIVE_READ_AHEAD_SECONDS):
+                    while (
+                        len(batch) < SUBSCRIPTION_SHARD_TOPICS and buffered_bytes < SUBSCRIPTION_BUFFER_BYTES
+                    ):
+                        raw = await websocket.recv()
+                        received_ms = int(time.time() * 1000)
+                        batch.append((json.loads(raw), received_ms))
+                        buffered_bytes += len(raw.encode("utf-8")) if isinstance(raw, str) else len(raw)
+            except TimeoutError:
+                pass
+            except Exception as exc:
+                # Preserve the valid frames received before the connection failed.
+                receive_error = exc
+
+            self.connections[name]["last_received_ms"] = received_ms
+            if len(batch) > 1:
+                priority = set(self.store.snapshot().settings.instruments())
+                if self.followed_instruments is not None:
+                    priority.update(self.followed_instruments())
+
+                def ordinary(item: tuple[dict[str, Any], int]) -> bool:
+                    message = item[0]
+                    parts = str(message.get("topic", "")).split(".") if isinstance(message, dict) else ()
+                    return len(parts) != 3 or f"{market}/{parts[2]}" not in priority
+
+                # The stable sort preserves order for each stream, including
+                # multiple frames for the same priority instrument.
+                batch.sort(key=ordinary)
+            for frame, at_ms in batch:
+                self.accept_message(market, frame, allowed, received_ms=at_ms)
+                processed += 1
+                if processed >= 16 or time.monotonic() - started >= 0.005:
+                    await asyncio.sleep(0)
+                    started, processed = time.monotonic(), 0
+            if receive_error is not None:
+                raise receive_error
 
     async def _session(self, name: str, market: str, streams: list[str]) -> None:
         allowed = set(streams)
