@@ -194,6 +194,7 @@ class Controller:
                 source_revision=infrastructure.source_revision,
                 on_event=self.admit_event,
                 retain_enrichment=self.episode_pool.selected if self.episode_pool else None,
+                wide_universe=True,
                 on_episode=self.agent.episode_closed,
             )
             if isinstance(market, BybitRadar)
@@ -421,7 +422,7 @@ class Controller:
                     )
                 ),
             }
-            if action == "set":
+            if action == "set" and not isinstance(self.market, BybitRadar):
                 values["alert_universe_mode"] = "custom"
             self.store.update(snapshot.revision, snapshot.settings.changed(**values))
             self.store.put_runtime("last_poll_ts", 0)

@@ -81,11 +81,13 @@ def test_liquidity_boundary_typed_watchlist_and_saved_sensitivity(store):
     assert len(active_instruments(instruments, tickers, s)[0]) == 2
     assert not active_instruments(instruments, tickers, s.changed(liquidity_floor_24h=1000001))[0]
     s = s.changed(watchlist=("linear/BTCUSDT",), alert_universe_mode="custom", watchlist_multiplier=0.6)
-    assert [i.key for i in active_instruments(instruments, tickers, s)[0]] == ["linear/BTCUSDT"]
+    assert {i.key for i in active_instruments(instruments, tickers, s)[0]} == set(instruments)
     saved = store.update(store.snapshot().revision, s)
     assert store.snapshot().settings == saved.settings
     assert OwnerSettings.from_payload(s.payload()).watchlist_multiplier == 0.6
-    assert active_instruments(instruments, tickers, s.changed(watchlist=(), custom_pairs=())) == ([], {})
+    assert {
+        i.key for i in active_instruments(instruments, tickers, s.changed(watchlist=(), custom_pairs=()))[0]
+    } == set(instruments)
     with pytest.raises(ConfigError):
         s.changed(watchlist=("unknown/BTCUSDT",))
     with pytest.raises(ConfigError):

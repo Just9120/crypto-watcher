@@ -29,7 +29,10 @@ async def test_full_pool_keeps_global_delivery_origin_and_historical_retry(store
     bounded(store)
     settings = store.snapshot()
     store.update(
-        settings.revision, settings.settings.changed(active_detectors=("price",), alert_detectors=("price",))
+        settings.revision,
+        settings.settings.changed(
+            active_detectors=("price",), alert_detectors=("price",), alert_universe_mode="custom"
+        ),
     )
     origin = NOW + 2 * MINUTE
     now = origin
@@ -74,6 +77,8 @@ async def test_full_pool_keeps_global_delivery_origin_and_historical_retry(store
             return next(event for event in history.events() if event["market_type"] == market_type)
 
         selected = observe("spot", "1m", 106)
+        assert selected["settings_snapshot"]["alert_universe_mode"] == "top"
+        assert store.snapshot().settings.alert_universe_mode == "custom"
         pool.advance(now)
         assert pool.selected(selected["episode_id"])
         outside = observe("linear", "1m", 106)

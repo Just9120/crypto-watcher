@@ -435,9 +435,10 @@ async def test_retiring_session_cannot_freeze_discovery_and_partial_scope_is_ret
         for name, group in radar._groups.items()
     }
     before = radar.store.snapshot()
+    radar.tickers["spot/BTCUSDT"]["turnover24h"] = "2000000"
     current = radar.store.update(
         before.revision,
-        before.settings.changed(alert_universe_mode="custom", watchlist=("spot/BTCUSDT",)),
+        before.settings.changed(liquidity_floor_24h=1500000),
     )
     monkeypatch.setattr(ingestion, "SESSION_SHUTDOWN_SECONDS", 0.01, raising=False)
     try:
@@ -547,7 +548,7 @@ async def test_owner_scope_applies_while_rest_manager_is_waiting(radar, monkeypa
     manager = asyncio.create_task(radar._manager())
     await asyncio.wait_for(entered.wait(), 1)
     before = radar.store.snapshot()
-    changed = radar.store.update(before.revision, before.settings.changed(alert_universe_mode="custom"))
+    changed = radar.store.update(before.revision, before.settings.changed(liquidity_floor_24h=2000000))
     configuration = asyncio.create_task(radar._configuration_loop())
     try:
         await wait_condition(lambda: not radar.streams)
@@ -573,7 +574,8 @@ def test_closed_observation_honors_current_scope_before_subscription_reconcile(r
     before = radar.store.snapshot()
     radar.store.update(before.revision, before.settings.changed(alert_universe_mode="custom"))
     radar.publish_observation(stream, live=True)
-    radar.on_observation.assert_not_called()
+    radar.on_observation.assert_called_once()
+    radar.on_observation.reset_mock()
     assert stream in radar.streams and radar.sources.windows[stream]
     current = radar.store.snapshot()
     radar.store.update(
@@ -597,7 +599,7 @@ async def test_rest_refresh_cannot_restore_scope_from_before_owner_change(radar,
     before = radar.store.snapshot()
     refresh = asyncio.create_task(radar.refresh(before.settings))
     await asyncio.wait_for(entered.wait(), 1)
-    changed = radar.store.update(before.revision, before.settings.changed(alert_universe_mode="custom"))
+    changed = radar.store.update(before.revision, before.settings.changed(liquidity_floor_24h=2000000))
     release.set()
     await asyncio.wait_for(refresh, 2)
     assert not radar.streams and radar._scope_revision == changed.revision
@@ -820,7 +822,7 @@ async def test_universe_prepend_retires_only_partial_socket_and_preserves_other_
             "spot/AAUSDT/15m",
         }
         assert len(radar._pending) <= len(radar.streams)
-        await radar.reconcile(OwnerSettings(alert_universe_mode="custom"))
+        await radar.reconcile(OwnerSettings(liquidity_floor_24h=2000000))
         assert not radar._sessions and not radar.streams and not radar._pending
     finally:
         await radar.close()
@@ -1216,9 +1218,10 @@ async def test_pending_queue_bounded_under_repeated_promotions_and_empty_univers
             radar.request_recovery(stream, 0)
     assert len(radar._pending) == len(radar.streams)
     radar._sessions = {}
-    await radar.reconcile(OwnerSettings(alert_universe_mode="custom"))
+    settings = OwnerSettings(liquidity_floor_24h=2000000)
+    await radar.reconcile(settings)
     assert not radar.streams and not radar._pending and not radar.sources.windows
-    result = await radar.snapshot(OwnerSettings(alert_universe_mode="custom"))
+    result = await radar.snapshot(settings)
     assert result.requested == 0 and radar.delivery_ready(result)
 
 
@@ -1313,13 +1316,14 @@ async def test_snapshot_settings_stay_exact_for_each_market_tf_and_watchlist_coh
     try:
         result = await radar.snapshot(settings)
         assert not result.errors
-        assert len(result.quotes) == result.requested == (8 if mode == "custom" else 20)
+        assert len(result.quotes) == result.requested == 20
         for stream, quote in result.quotes.items():
             market, symbol, tf = stream.split("/")
             multiplier = (
                 settings.watchlist_multiplier if f"{market}/{symbol}" in settings.instruments() else 1
             )
             actual = quote["effective_settings"]
+            assert actual["alert_universe_mode"] == "top"
             assert (
                 float(actual["price_move_min"]).hex()
                 == float(dict(parameters)[f"price_{tf}"] * multiplier).hex()

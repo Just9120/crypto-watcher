@@ -442,6 +442,7 @@ class EventEngine:
         on_event: Callable[[dict[str, Any]], None] | None = None,
         on_episode: Callable[[dict[str, Any]], None] | None = None,
         retain_enrichment: Callable[[str], bool] | None = None,
+        wide_universe: bool = False,
     ) -> None:
         if not re.fullmatch(r"[0-9a-f]{40}|UNSET", source_revision):
             raise ValueError("Invalid detector source revision")
@@ -452,6 +453,7 @@ class EventEngine:
         self.on_event = on_event
         self.on_episode = on_episode
         self.retain_enrichment = retain_enrichment
+        self.wide_universe = wide_universe
         with store.db:
             for family in FAMILIES:
                 key = f"detector-metadata:{family}:{VERSIONS[family]}"
@@ -790,6 +792,9 @@ class EventEngine:
                             ) :
                         ]
                     )
+                    settings_payload = snapshot.settings.payload()
+                    if self.wide_universe:
+                        settings_payload["alert_universe_mode"] = "top"
                     event = {
                         "schema": "cryptowatcher.event.v1",
                         "event_id": event_id,
@@ -805,7 +810,7 @@ class EventEngine:
                         "detector_id": family,
                         "detector_version": VERSIONS[family],
                         "settings_revision": snapshot.revision,
-                        "settings_snapshot": snapshot.settings.payload(),
+                        "settings_snapshot": settings_payload,
                         "effective_parameters": effective_parameters(snapshot.settings, instrument),
                         "profile": snapshot.settings.profile,
                         "direction": direction,

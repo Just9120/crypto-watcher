@@ -511,10 +511,6 @@ class ControlDeck:
                 text,
                 keyboard(
                     [
-                        [
-                            ("Использовать весь рынок", "ui:radar_top"),
-                            ("Использовать мой список", "ui:radar_custom"),
-                        ],
                         [("Добавить", "ui:addcoin"), ("Удалить", "ui:removecoin")],
                         [("Очистить список", "ui:clear"), ("Уведомления", "ui:alerts")],
                         [("Заглушённые монеты", "ui:mutes")],
@@ -523,18 +519,9 @@ class ControlDeck:
                 ),
             )
         elif command in ("radar_top", "radar_custom"):
-            mode = "top" if command == "radar_top" else "custom"
-            self.c.change(alert_universe_mode=mode)
-            changed = self.c.store.snapshot().revision != snapshot.revision
             await self.c.send(
                 update,
-                ("Режим изменён: " if changed else "Уже выбран режим: ")
-                + ("весь подходящий рынок." if mode == "top" else "мой список.")
-                + (
-                    " Список пуст; выбранных инструментов нет."
-                    if mode == "custom" and not s.instruments()
-                    else ""
-                ),
+                "Радар охватывает весь подходящий рынок. Инструменты из списка получают приоритет.",
                 keyboard([[("Охват и список", "ui:radar")]]),
             )
         elif command in ("addcoin", "removecoin"):
@@ -551,11 +538,7 @@ class ControlDeck:
                 text = "Список уже пуст. Настройки не изменены."
             else:
                 self.c.change(watchlist=(), custom_pairs=())
-                text = "Список очищен." + (
-                    " Режим «Мой список» теперь не выбирает инструменты."
-                    if s.alert_universe_mode == "custom"
-                    else " Широкий охват продолжает работать."
-                )
+                text = "Список очищен. Широкий охват продолжает работать."
             self.cancel()
             await self.c.send(update, text, keyboard([[("Охват и список", "ui:radar")]]))
         elif command == "profiles":

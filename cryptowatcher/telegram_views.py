@@ -182,7 +182,7 @@ def settings_summary(snapshot: Snapshot) -> str:
         f"Цена: {prices}\n"
         f"Оборот: ×{amount(p['turnover_ratio'])}; среднее за {int(p['turnover_lookback'])} свечей\n"
         f"Минимальный оборот 24ч: {amount(s.liquidity_floor_24h, compact=True)} USDT\n"
-        f"\nРежим: {'Весь подходящий рынок' if s.alert_universe_mode == 'top' else 'Мой список: ' + str(len(s.instruments()))}\n"
+        f"\nОхват: весь подходящий рынок. В списке наблюдения {len(s.instruments())} инструментов.\n"
         "Возможности: Spot USDT + USDT Perpetual · 1m / 3m / 5m / 15m · 5 детекторов\n"
         "Параметры каждого детектора и технические значения доступны ниже."
     )
@@ -262,14 +262,9 @@ def source_summary(snapshot: Snapshot, ingestion: dict[str, Any], now: float) ->
     s = snapshot.settings
     age = now - ingestion.get("at", 0)
     fresh = 0 <= age <= 30
-    scope = (
-        "весь подходящий рынок"
-        if s.alert_universe_mode == "top"
-        else f"мой список, {len(s.instruments())} инструментов"
-    )
-    result = [f"Выбранный охват: {scope}"]
-    if s.alert_universe_mode == "custom" and not s.instruments():
-        result.append("Список пуст: выбранных инструментов нет. Добавьте монету или выберите весь рынок.")
+    result = ["Базовый охват: весь подходящий рынок на 5m/15m."]
+    if not s.instruments():
+        result.append("Список пуст. Можно добавить инструменты для приоритетного наблюдения.")
     if not ingestion or "active_streams" not in ingestion:
         result.append("Состояние источников пока неизвестно.")
     else:

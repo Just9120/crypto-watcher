@@ -212,8 +212,6 @@ class BybitRadar(BybitREST):
         settings = self.store.snapshot().settings
         if instrument not in self.instruments:
             return
-        if settings.alert_universe_mode == "custom" and instrument not in settings.instruments():
-            return
         liquidity = finite(self.tickers[instrument]["turnover24h"])
         if liquidity < settings.liquidity_floor_24h:
             return
@@ -1064,6 +1062,7 @@ class BybitRadar(BybitREST):
                     if effective is None:
                         parameters = effective_parameters(settings, instrument.key)
                         effective = settings.changed(
+                            alert_universe_mode="top",
                             bybit_category=market,
                             signal_timeframe=tf,
                             price_move_min=parameters[f"price_{tf}"],
