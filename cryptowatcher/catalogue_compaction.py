@@ -130,17 +130,30 @@ def _native(records: list[record_relocation.Record]) -> tuple[Any, ...] | None:
     return parent_affinity.native(min(events, key=lambda record: record.coordinate.revision).value)
 
 
-def _episode(store: Store, seed: _Seed, limit: int) -> list[record_relocation.Record] | None:
+def _episode(
+    store: Store, seed: _Seed, limit: int, *, keep_full_packets: bool
+) -> list[record_relocation.Record] | None:
     """Use the existing coordinate PK; never scan an unbounded episode history."""
     rows = store.db.execute(
-        "SELECT revision FROM market_records WHERE kind=2 AND public_uuid=? ORDER BY revision LIMIT 65",
+        "SELECT r.revision,r.packet,p.bundle_checked,p.refs FROM market_records r "
+        "LEFT JOIN market_packets p ON p.id=r.packet WHERE r.kind=2 AND r.public_uuid=? "
+        "ORDER BY r.revision LIMIT 65",
         (record_catalog.binary(seed.coordinate.identity),),
     ).fetchall()
-    if len(rows) > 64:
+    if len(rows) > record_blocks.MAX_RECORDS:
         return None
     selected = []
     charge = 0
-    for (revision,) in rows:
+    for revision, packet, checked, refs in rows:
+        # A verified full packet has no empty slots to reclaim. Pulling one
+        # old revision into a live bundle would make that packet pending again.
+        if (
+            keep_full_packets
+            and packet != seed.binding[0]
+            and checked == 1
+            and refs == record_blocks.MAX_RECORDS
+        ):
+            continue
         captured = record_relocation.capture(
             store, record_blocks.Coordinate("episode", seed.coordinate.identity, revision)
         )
@@ -218,7 +231,12 @@ def compact(
                         continue
                     episodes.add(record.coordinate.identity)
                 group = (
-                    _episode(store, record, record_blocks.MAX_RECORDS - len(expanded))
+                    _episode(
+                        store,
+                        record,
+                        record_blocks.MAX_RECORDS - len(expanded),
+                        keep_full_packets=not reclaim_shared and upper == 2**63 - 1,
+                    )
                     if record.coordinate.kind == "episode"
                     else [record_relocation.capture(store, record.coordinate)]
                 )

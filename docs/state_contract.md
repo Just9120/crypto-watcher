@@ -414,10 +414,14 @@ Oldest seed сохраняет приоритет. Lookup объединяет �
 полный native fingerprint и его SQL guard остаются прежними. Collision или
 unsupported shape не меняет исходные факты. Standalone episode revisions
 читаются через прежний coordinate PK с LIMIT65 и группируются только внутри
-expiry day. Каждая episode identity рассматривается один раз за операцию,
-включая случай недостаточного остатка пакета; oversized истории остаются
-читаемыми с явным fallback. Допустимая event-owned extension revision остаётся
-в своём прежнем parent bundle. Сроки и source/numeric ownership прежние.
+expiry day. В непрерывной компакции проверенные полные пакеты за пределами
+текущего seed сохраняют свои standalone revisions. Это устраняет повторное
+открытие полных пакетов при поступлении новых ревизий. Начальный конечный
+проход и sparse shared reclaim сохраняют прежнюю группировку. Каждая episode
+identity рассматривается один раз за операцию, включая случай недостаточного
+остатка пакета. Oversized истории остаются читаемыми с явным fallback.
+Допустимая event-owned extension revision остаётся в своём прежнем parent
+bundle. Сроки и source/numeric ownership прежние.
 Hint guards и native counters атомарны с publication/deletion; Store open только
 проверяет известный layout и регистрирует trigger UDF, без скрытого installation.
 Finite parent/packet ceilings сохраняются после restart; checked detail packets
