@@ -904,7 +904,6 @@ class BybitRadar(BybitREST):
                 # Preserve the valid frames received before the connection failed.
                 receive_error = exc
 
-            self.connections[name]["last_received_ms"] = received_ms
             if len(batch) > 1:
                 priority = set(self.store.snapshot().settings.instruments())
                 if self.followed_instruments is not None:
@@ -918,8 +917,11 @@ class BybitRadar(BybitREST):
                 # The stable sort preserves order for each stream, including
                 # multiple frames for the same priority instrument.
                 batch.sort(key=ordinary)
+            last_accepted_ms = 0
             for frame, at_ms in batch:
                 self.accept_message(market, frame, allowed, received_ms=at_ms)
+                last_accepted_ms = max(last_accepted_ms, at_ms)
+                self.connections[name]["last_received_ms"] = last_accepted_ms
                 processed += 1
                 if processed >= 16 or time.monotonic() - started >= 0.005:
                     await asyncio.sleep(0)

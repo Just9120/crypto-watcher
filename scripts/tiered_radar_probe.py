@@ -15,6 +15,8 @@ import httpx
 
 from cryptowatcher.bot import Controller
 from cryptowatcher.config import TIMEFRAMES, Infrastructure, OwnerSettings
+from cryptowatcher.detectors import VERSIONS
+from cryptowatcher.events import event_identity
 from cryptowatcher.ingestion import MAJOR_SYMBOLS, MANAGER_INTERVAL_SECONDS, BybitRadar, topic
 from cryptowatcher.market_storage import enable
 from cryptowatcher.sources import Candle
@@ -292,7 +294,8 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
                 watchlist=tuple(f"{m}/SIM{i:03d}USDT" for m in ("spot", "linear") for i in range(4, 8))
             ),
         )
-        settings = store.snapshot().settings
+        configuration = store.snapshot()
+        settings = configuration.settings
         if warm_start:
             # The burst experiment starts from a saved baseline, like a warm
             # restart. 856 cold requests at the real 200ms limiter cannot fit
@@ -490,6 +493,7 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
         telegram_outside = []
         telegram_bursts = {BASE: 0, SECOND_BURST: 0}
         priority_samples = []
+        priority_confirmations = {}
         burst_metrics = {}
         for observed_at in telegram_bursts:
             keys = [key for key, due_at in offered.items() if due_at == observed_at]
@@ -517,6 +521,18 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
                 receipt = message_id, acknowledged_at
                 telegram_lags.append(acknowledged_at - event["market_observation_ms"])
                 assert acknowledged_at <= event["fresh_until_ms"], "Expired Telegram alert"
+                instrument = f"{event['market_type']}/{event['symbol']}"
+                if instrument in watchlist:
+                    sent_at = record["attempts"][-1]["at_ms"]
+                    for value in record["episode_snapshot"]["confirmations"].values():
+                        if (
+                            value["timeframe"] == "5m"
+                            and value["settings_revision"] == event["settings_revision"]
+                            and sent_at <= value["fresh_until_ms"]
+                        ):
+                            priority_confirmations.setdefault(value["event_id"], []).append(
+                                acknowledged_at - value["market_observation_ms"]
+                            )
                 if not c.episode_pool.selected(event["episode_id"]):
                     telegram_outside.append(event["event_id"])
             elif state == "EXPIRED_LIVE":
@@ -545,6 +561,32 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
         priority = summarize_priority(
             priority_samples, watchlist, seeded, (BASE,) if first_burst_only else (BASE, SECOND_BURST)
         )
+        missing_watchlist_decisions = {}
+        for close, instruments in priority["missing_watchlist_5m"].items():
+            for instrument in instruments:
+                event_id = event_identity(
+                    instrument + "/5m",
+                    "composite",
+                    VERSIONS["composite"],
+                    configuration.revision,
+                    close - 5 * MIN,
+                )
+                event = c.history.metadata("event-head:" + event_id)
+                decision = c.history.metadata("decision:telegram:" + event_id)
+                pending = (
+                    c.history.metadata("outbox:telegram:" + decision["delivery_id"])
+                    if (decision and decision["delivery_id"])
+                    else None
+                )
+                missing_watchlist_decisions[f"{close}:{instrument}"] = {
+                    "event_present": event is not None,
+                    "live": event["live"] if event else None,
+                    "ready_ms": event["available_at_ms"] - close if event else None,
+                    "decision": decision["reason"] if decision else None,
+                    "candidate_state": pending["state"] if pending else None,
+                    "candidate_contains_event": event_id in pending["event_ids"] if pending else None,
+                    "confirmation_ack_ms": priority_confirmations.get(event_id, []),
+                }
         origins_preserved = True
         for _, outcome in c.history.items("outcome-head:"):
             origin = c.history.metadata(f"event:{outcome['event_id']}:{outcome['event_revision']:010d}")
@@ -560,6 +602,7 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
             telegram_expiry_by_tf_cause=telegram_expiry,
             telegram_outside_pool=len(telegram_outside),
             priority_telegram=priority,
+            missing_watchlist_decisions=missing_watchlist_decisions,
             telegram_p95_e2e_ms=sorted(telegram_lags)[int(len(telegram_lags) * 0.95) - 1]
             if telegram_lags
             else None,
