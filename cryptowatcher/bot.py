@@ -187,6 +187,7 @@ class Controller:
         self.recovery_lock = asyncio.Lock()
         self.maintenance_started_at = time.time()
         self.first_ready_poll = False
+        self.backfill_ready_once = False
         self.enrichment = Enrichment(store, market) if isinstance(market, BybitRadar) else None
         self.engine = (
             EventEngine(
@@ -1048,14 +1049,18 @@ class Controller:
         ):
             return
         phase = "RECOVERY"
+        mode = "FULL" if ready else "LOCAL_ONLY"
         try:
             async with self.recovery_lock:
                 if ready:
                     await self.recovery.work(now)
+                    self.backfill_ready_once = True
                 else:
                     # Closed candles already present in SQLite can wake due jobs
                     # while bootstrap still holds the REST budget.
                     await self.recovery.retire_satisfied(now)
+                    if self.backfill_ready_once and await self.recovery.work_overdue(now):
+                        mode = "OVERDUE"
             # Run one bounded batch on the existing worker when its periodic
             # tick is idle. Recovery has already committed the durable requeue.
             if self.recovery.outcomes_woken and not self.analytics_lock.locked():
@@ -1068,7 +1073,7 @@ class Controller:
                 {
                     "state": "OK",
                     "at_ms": self.market.server_now(),
-                    "mode": "FULL" if ready else "LOCAL_ONLY",
+                    "mode": mode,
                 },
             )
         except Exception as exc:

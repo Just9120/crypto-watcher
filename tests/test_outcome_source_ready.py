@@ -137,6 +137,8 @@ async def test_live_bootstrap_blocks_only_rest_and_still_wakes_arrived_outcomes(
         worker.apply(job, event, {"outcome_id": job["outcome_id"]}, worker.calculate(store, job, event), now)
         assert recovery.history.count("analytics-gap-pending:") == 1
         radar._get = AsyncMock()
+        later = now + 30_000
+        radar.server_now = lambda: later
         assert not controller.maintenance_ready()
         await controller.backfill_job(None)
         assert recovery.history.count("analytics-gap-pending:") == 1
@@ -148,8 +150,65 @@ async def test_live_bootstrap_blocks_only_rest_and_still_wakes_arrived_outcomes(
         assert store.get_runtime("analytics_recovery_worker")["mode"] == "LOCAL_ONLY"
         radar._get.assert_not_awaited()
         outcome = worker.history.get("outcome-head:" + job["outcome_id"])
-        assert outcome["state"] == "COMPLETE" and outcome["available_at_ms"] == now
+        assert outcome["state"] == "COMPLETE" and outcome["available_at_ms"] == later
         assert outcome["window_end_ms"] == NOW + 5 * MINUTE
+    finally:
+        await radar.close()
+
+
+async def test_overdue_outcome_gets_one_shared_recovery_after_initial_readiness(store, infrastructure):
+    now, radar, recovery, worker, job, event = prepare(store)
+    clock = [now]
+    radar.server_now = lambda: clock[0]
+    try:
+        controller = Controller(infrastructure, store, radar)
+        feed = {
+            "at": time.time(),
+            "bootstrap_pending_streams": 0,
+            "blocked_streams": 0,
+            "recovery_pending": 0,
+            "recovery_working": 0,
+        }
+        store.put_runtime("ingestion", feed)
+        store.put_runtime(
+            "last_poll_status", {"state": "OK", "at": time.time(), "available": 1, "requested": 1}
+        )
+        await controller.backfill_job(None)
+        assert store.get_runtime("analytics_recovery_worker")["mode"] == "FULL"
+
+        worker.apply(job, event, {"outcome_id": job["outcome_id"]}, worker.calculate(store, job, event), now)
+        other = "linear/OTHERUSDT/1m"
+        with store.db:
+            worker.history.put("hold:" + other + ":owner", {"start": NOW, "end": job["due_ms"]})
+        clock[0] += 1_000
+        recovery.request(other, NOW, job["due_ms"])
+        assert recovery.history.count("analytics-gap-pending:") == 2
+
+        store.put_runtime("ingestion", {**feed, "recovery_working": 1})
+        radar._working.add("spot/BUSYUSDT/5m")
+        radar._get = AsyncMock(
+            return_value={"time": now + 21_000, "result": {"list": [c.row() for c in reversed(future())]}}
+        )
+        clock[0] = now + 19_999
+        await controller.backfill_job(None)
+        radar._get.assert_not_awaited()
+
+        clock[0] = now + 21_000
+        urgent = "spot/URGENTUSDT/1m"
+        radar._pending[urgent] = (-1, 1)
+        await controller.backfill_job(None)
+        radar._get.assert_not_awaited()
+        radar._pending.pop(urgent)
+
+        await controller.backfill_job(None)
+        radar._get.assert_awaited_once()
+        assert radar._get.call_args.args[1]["symbol"] == event["symbol"]
+        assert store.get_runtime("analytics_recovery_worker")["mode"] == "OVERDUE"
+        assert recovery.history.count("analytics-gap-pending:") == 1
+        outcome = worker.history.get("outcome-head:" + job["outcome_id"])
+        assert outcome["state"] == "COMPLETE"
+        assert outcome["window_end_ms"] == job["due_ms"]
+        assert outcome["available_at_ms"] - job["due_ms"] == 21_200
     finally:
         await radar.close()
 

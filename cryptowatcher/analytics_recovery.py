@@ -12,6 +12,7 @@ from .events import PREFIX, History, identity
 from .ingestion import BybitRadar
 from .market import MarketError
 from .outcomes import MINUTE, pending_key
+from .queue_health import SLO_MS
 from .sources import Candle, Sources
 from .storage import Store, encode, json_payload
 
@@ -179,11 +180,12 @@ class AnalyticsRecovery:
         *,
         selected: tuple[str, dict[str, Any]] | None = None,
         admission_deadline: float | None = None,
+        overdue: bool = False,
     ) -> None:
         # Live gaps and bootstrap keep priority over historical analytics in the same REST budget.
         if admission_deadline is not None and time.monotonic() >= admission_deadline:
             return
-        if any(v[0] < 20 for v in self.market._pending.values()) or self.market._working:
+        if not overdue and (any(v[0] < 20 for v in self.market._pending.values()) or self.market._working):
             return
         for pending, binding in (
             [selected] if selected is not None else self.history.items("analytics-gap-pending:", 1)
@@ -316,6 +318,36 @@ class AnalyticsRecovery:
                     )
                     self.history.put(job["pending_key"], binding)
                     self.history.put("analytics-gap:" + job["id"], job)
+
+    async def work_overdue(self, now: int) -> bool:
+        """Give a waiting outcome one shared REST slot after initial readiness."""
+        if self.market._next_request > time.monotonic() + 1 or any(
+            priority < 0 for priority, _ in self.market._pending.values()
+        ):
+            return False
+        for item in self.history.items("analytics-gap-pending:", 16):
+            _, binding = item
+            job = self.history.get("analytics-gap:" + binding["id"])
+            if job is None or job.get("state") not in ("PENDING", "RETRY"):
+                continue
+            requested = job.get("requested_ms")
+            if (
+                type(requested) is not int
+                or now - max(requested, job["end"]) < SLO_MS // 3
+                or job["next_attempt_ms"] > now
+                or job["stream"] in self.market._working
+                or job["stream"] in self.market._pending
+            ):
+                continue
+            # Leave the durable job in place if the shared limiter or HTTP
+            # request takes too long. There is at most one such admission.
+            try:
+                async with asyncio.timeout(15):
+                    await self.one(now, selected=item, overdue=True)
+            except TimeoutError:
+                pass
+            return True
+        return False
 
     def finish_local(self, job: dict[str, Any], pending: str, now: int) -> None:
         with self.store.db:
