@@ -41,7 +41,8 @@ PINNED_FAST_LIMIT = 16
 AUTO_FAST_LIMIT = 64
 SESSION_SHUTDOWN_SECONDS = 15
 MANAGER_INTERVAL_SECONDS = 5
-AUTO_ROTATION_GUARD_MS = 8_000
+ROTATION_CLOSE_GRACE_MS = 8_000
+ROTATION_CUTOFF_MS = 25_000
 ObservationCallback = Callable[[str, list[Candle], float, float, int, bool], None]
 
 
@@ -462,18 +463,26 @@ class BybitRadar(BybitREST):
             if self._groups.get(name) != new_groups.get(name)
         }
         minute_ms = now % 60_000
-        near_close = minute_ms < AUTO_ROTATION_GUARD_MS or minute_ms >= 60_000 - AUTO_ROTATION_GUARD_MS
+        retiring = self._groups.keys() & changed_groups
         self._scope_deferred = bool(
             now > 0
-            and near_close
-            and self._groups.keys() & changed_groups
-            and all(":auto:" in name for name in changed_groups)
+            and retiring
             and scope_revision is not None
             and scope_revision == self._scope_revision
             and self.scope_synced()
+            and (
+                not ROTATION_CLOSE_GRACE_MS <= minute_ms < ROTATION_CUTOFF_MS
+                or any(
+                    self._waiting_for_current_close(stream, now)
+                    for name in retiring
+                    for stream in self._groups[name]
+                    if stream in new_streams
+                )
+            )
         )
-        # A scheduled rotation can retire an old socket just as a closed minute
-        # arrives. Keep healthy sockets through that boundary and retry between closes.
+        # A same-revision universe or ranking refresh can retire a base socket
+        # with many unchanged topics. Wait for close deliveries and leave time
+        # for shutdown, new subscription ACKs and recovery before the next close.
         if self._scope_deferred:
             return
         self._scope_revision = scope_revision
@@ -541,6 +550,14 @@ class BybitRadar(BybitREST):
                 )
         self._groups = new_groups
         self._scope_followed = followed
+
+    def _waiting_for_current_close(self, stream: str, now_ms: int) -> bool:
+        """Keep a retained topic connected while its next confirmation is arriving."""
+        window = self.sources.windows.get(stream)
+        if not window or stream in self.sources.blocked:
+            return False  # Existing recovery owns streams already known to be unavailable.
+        latest = window[max(window)]
+        return latest.end + latest.step == now_ms // latest.step * latest.step
 
     async def _manager(self) -> None:
         while True:

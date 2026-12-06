@@ -45,6 +45,7 @@ class AnalyticsRecovery:
             return job.get("reason", "REFERENCED_RECOVERY_PENDING")
         if job is None or job["state"] in terminal:
             now = self.market.server_now()
+            requested_ms = min([now, *(previous.get("requested_ms", previous["end"]) for previous in merged)])
             pending = pending_key(now, key).replace("outcome-pending:", "analytics-gap-pending:", 1)
             with self.store.db:
                 for previous in merged:
@@ -62,6 +63,7 @@ class AnalyticsRecovery:
                         "end": end,
                         "cursor_end": end,
                         "state": "PENDING",
+                        "requested_ms": requested_ms,
                         "next_attempt_ms": now,
                         "pending_key": pending,
                         "attempts": 0,
@@ -391,7 +393,17 @@ class AnalyticsRecovery:
     def record_completion(self, job: dict[str, Any], now: int) -> None:
         from .queue_health import completed_batch
 
-        completed_batch(self.store, "analytics-gap", now, [max(0, now - job["end"])], 0)
+        # A historical candle can be requested for the first time by a late
+        # selection. Preserve that candle's age beside the actual recovery wait.
+        service_start = max(job["end"], job.get("requested_ms", job["end"]))
+        completed_batch(
+            self.store,
+            "analytics-gap",
+            now,
+            [max(0, now - job["end"])],
+            0,
+            service_lags=[max(0, now - service_start)],
+        )
 
     def finish_unowned(self, job: dict[str, Any], pending: str, now: int) -> None:
         # No retained consumer requires this work. Do not decode old candle

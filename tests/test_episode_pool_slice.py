@@ -267,3 +267,64 @@ def test_additive_cutover_and_rotation_preserve_old_jobs_and_frozen_origin(store
             job["due_ms"] == second["reference_time_ms"] + job["horizon_min"] * MINUTE for job in second_jobs
         )
         assert history.get("event-head:" + old_event["event_id"]) == old_event
+
+
+@pytest.mark.parametrize(
+    ("selection_minute", "lag", "legacy_pending"),
+    [(4, 60_001, False), (7, 60_000, False), (7, 60_000, True), (7, 60_001, False)],
+)
+async def test_outcome_completion_budget_starts_at_horizon_or_persisted_selection(
+    store, selection_minute, lag, legacy_pending
+):
+    from cryptowatcher.events import EventEngine
+    from cryptowatcher.outcomes import OutcomeWorker, pending_key
+    from cryptowatcher.sources import Sources
+    from scripts.observe_capacity import advance
+
+    bounded(store)
+    owner = store.snapshot()
+    store.update(owner.revision, owner.settings.changed(active_detectors=("price",), outcome_horizons=(5,)))
+    now = NOW
+    store.clock_ms = lambda: now
+    worker = OutcomeWorker(store, replay_admission=False)
+    pool = EpisodePool(worker, capacity=1)
+    engine = EventEngine(store, on_event=pool.offer)
+    engine.observe("spot/BTCUSDT/15m", window(tf="15m", close=106), 2e6, 0.01, NOW, live=True)
+    (event,) = worker.history.events()
+    selected = NOW + selection_minute * MINUTE
+    due = NOW + 5 * MINUTE
+    pool.advance(selected)
+    [(key, job)] = worker.history.items("outcome-job:")
+    assert job["due_ms"] == due and job["selected_ms"] == selected
+    assert job["next_attempt_ms"] == max(due, selected)
+    assert selection(worker.history, event)["selected_ms"] == selected
+    if legacy_pending:
+        with store.db:
+            worker.history.delete(job["pending_key"])
+            job.pop("selected_ms")
+            job.update(next_attempt_ms=due, pending_key=pending_key(due, job["outcome_id"]))
+            worker.history.put(key, job)
+            worker.history.put(job["pending_key"], {"outcome_id": job["outcome_id"]})
+
+    now = max(due, selected) + lag
+    with closing(Store(store.path, store.owner_id)) as reopened:
+        reopened.clock_ms = lambda: now
+        worker = OutcomeWorker(reopened, replay_admission=False)
+        Sources(reopened).put(
+            job["stream"],
+            [
+                Candle.parse([t, 106, 108, 105, 107, 1, 400], "1m", "rest", now, now)
+                for t in range(NOW, due, MINUTE)
+            ],
+            recovery=True,
+        )
+        assert await worker.async_work(lambda: now) == 1
+        outcome = worker.history.get("outcome-head:" + job["outcome_id"])
+        assert outcome["state"] == "COMPLETE" and outcome["window_end_ms"] == due
+        progress = reopened.get_runtime("analytics_progress:outcome")
+        assert progress["max_completed_due_lag_ms"] == now - due
+        assert progress["max_completed_service_lag_ms"] == lag
+        assert progress["last_slo_violation_ms"] == (now if lag > 60_000 else 0)
+        value = {"at_ms": now, "stability_blockers": [], "analytics_progress": {"outcome": progress}}
+        observed = advance({"state": "OBSERVING", "baseline_ms": NOW}, value, now / 1000)
+        assert observed.get("interrupted_samples", 0) == int(lag > 60_000)

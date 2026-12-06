@@ -112,15 +112,17 @@ async def test_arrived_candles_retire_existing_recovery_during_live_priority_and
 async def test_overlapping_recovery_ranges_share_one_durable_request(store, monkeypatch):
     enable(store.db)
     store.bounded = True
-    store.clock_ms = lambda: NOW
+    now = NOW
+    store.clock_ms = lambda: now
     radar = BybitRadar(store)
-    monkeypatch.setattr(radar, "server_now", lambda: NOW)
+    monkeypatch.setattr(radar, "server_now", lambda: now)
     stream = "linear/BTCUSDT/1m"
     h = History(store)
     with store.db:
         h.put("hold:" + stream + ":owner", {"start": NOW - 10 * MINUTE, "end": NOW})
     recovery = AnalyticsRecovery(store, radar)
     recovery.request(stream, NOW - 10 * MINUTE, NOW - 5 * MINUTE)
+    now += 30_000
     recovery.request(stream, NOW - 7 * MINUTE, NOW - 2 * MINUTE)
     assert h.count("analytics-gap-pending:") == 1
     pending = [v for _, v in h.items("analytics-gap:") if v["state"] == "PENDING"]
@@ -128,9 +130,24 @@ async def test_overlapping_recovery_ranges_share_one_durable_request(store, monk
         len(pending) == 1
         and pending[0]["start"] == NOW - 10 * MINUTE
         and pending[0]["end"] == NOW - 2 * MINUTE
+        and pending[0]["requested_ms"] == NOW
     )
     AnalyticsRecovery(store, radar).request(stream, NOW - 8 * MINUTE, NOW - 3 * MINUTE)
     assert h.count("analytics-gap-pending:") == 1
+    now = NOW + 60_001
+    Sources(store).put(
+        stream,
+        [
+            Candle.parse([t, 100, 101, 99, 100, 1, 10], "1m", "rest", now, now)
+            for t in range(NOW - 10 * MINUTE, NOW - 2 * MINUTE, MINUTE)
+        ],
+        recovery=True,
+    )
+    await AnalyticsRecovery(store, radar).retire_satisfied(now)
+    progress = store.get_runtime("analytics_progress:analytics-gap")
+    assert h.count("analytics-gap-pending:") == 0
+    assert progress["max_completed_due_lag_ms"] == 2 * MINUTE + 60_001
+    assert progress["max_completed_service_lag_ms"] == 60_001 and progress["last_slo_violation_ms"] == now
     assert h.count("event:") == 0
     await radar.close()
 

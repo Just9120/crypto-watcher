@@ -413,6 +413,41 @@ def test_completed_repack_still_reclaims_free_pages_without_reopening_initial_sc
     assert settled["catalogue_maintenance"]["free_pages"] <= 256
 
 
+def test_aging_catalogue_inbox_and_existing_repack_phases_get_alternating_first_turns(store, monkeypatch):
+    from cryptowatcher import catalogue_compaction, storage_repack
+
+    bounded(store)
+    state = complete(store)
+    assert state["initial_reclaim_complete"]
+    store.clock_ms = lambda: NOW + 10 * MINUTE
+    observe(store, OutcomeWorker(store), NOW + 10 * MINUTE)
+    assert catalogue_queue.header(store.db)["count"]
+    store.put_runtime("storage_repack", {**state, "next_phase": 14})
+
+    clock = [0.0]
+    calls = []
+
+    def exhaust_slice(name):
+        def run(*args):
+            calls.append(name)
+            clock[0] += 1.0
+
+        return run
+
+    monkeypatch.setattr(storage_repack.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(catalogue_repack, "maintenance", exhaust_slice("inbox"))
+    monkeypatch.setattr(catalogue_compaction, "advance", exhaust_slice("bundles"))
+
+    now = NOW + 11 * MINUTE
+    first = work(store, now)
+    assert first["next_phase"] == 14
+    with closing(Store(store.path, store.owner_id)) as reopened:
+        second = work(reopened, now + 1)
+        assert second["next_phase"] == 15
+        assert work(reopened, now + 2)["next_phase"] == 15
+    assert calls == ["inbox", "bundles", "inbox"]
+
+
 def test_idle_return_refreshes_a_pre_checkpoint_reclaim_gauge_without_writing_another_checkpoint(store):
     from cryptowatcher.catalogue_repack import busy, status
 

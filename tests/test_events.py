@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from telegram import MessageEntity
-from telegram.error import Forbidden, NetworkError, RetryAfter
+from telegram.error import Forbidden, NetworkError, RetryAfter, TimedOut
 
 from cryptowatcher.config import InstrumentProfile, OwnerSettings
 from cryptowatcher.detectors import FORMULAS, Detection, evaluate
@@ -475,6 +475,35 @@ async def test_bounded_retry_batch_does_not_starve_later_ready_delivery(state):
     await transport.send_due(bot, NOW + 3000)
     assert bot.send_message.await_count == 25
     assert len(engine.history.items("pending:")) == 20
+
+
+async def test_priority_arrival_during_ordinary_timeout_gets_the_next_send(state):
+    engine = EventEngine(state, selected("composite"), watchlist_priority=lambda now: ("spot/PRIORITYUSDT",))
+    for offset, symbol in enumerate(("FIRSTUSDT", "SECONDUSDT")):
+        engine.observe(f"spot/{symbol}/1m", window(), 1e6, 0.01, NOW + offset, live=True)
+    clock = [NOW + 5000]
+    sends = []
+
+    async def send(owner, symbol, **options):
+        assert not state.db.in_transaction
+        sends.append(symbol)
+        if symbol == "FIRSTUSDT":
+            engine.observe("spot/PRIORITYUSDT/1m", window(), 1e6, 0.01, NOW + 6000, live=True)
+            clock[0] = NOW + 14_208
+            raise TimedOut()
+        clock[0] += 100 if symbol == "PRIORITYUSDT" else 46_000
+        return SimpleNamespace(message_id=len(sends))
+
+    transport = TelegramDelivery(
+        state, state.owner_id, lambda event, item, now: event["symbol"], lambda e: None
+    )
+    await transport.send_due(SimpleNamespace(send_message=send), clock[0], clock=lambda: clock[0])
+    assert sends == ["FIRSTUSDT", "PRIORITYUSDT", "SECONDUSDT"]
+    (sent,) = (item for _, item in engine.history.items("outbox:telegram:") if item["priority"])
+    assert sent["state"] == "DELIVERED" and sent["completed_ms"] - NOW == 14_308
+    assert sent["attempts"][-1]["result"] == "ACKNOWLEDGED"
+    retry = candidate(engine.history)
+    assert retry["state"] == "RETRY" and retry["attempts"][0]["acknowledgement"] == "UNKNOWN"
 
 
 def test_setting_change_cannot_coalesce_old_payload_or_strength_into_new_decision(state):

@@ -44,6 +44,9 @@ async def test_inactive_referenced_window_over90days_priority_and_restart(store,
         (Sources.prefix(stream), Sources.prefix(stream) + "~"),
     ).fetchall()
     assert len(rows) == 5 and radar.sources.windows == {}
+    progress = store.get_runtime("analytics_progress:analytics-gap")
+    assert progress["max_completed_due_lag_ms"] == 95 * DAY - 5 * MINUTE
+    assert progress["max_completed_service_lag_ms"] == progress["last_slo_violation_ms"] == 0
     await radar.close()
 
 

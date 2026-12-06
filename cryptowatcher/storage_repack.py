@@ -669,6 +669,14 @@ def work(
     state.setdefault("saved_categories", {})
     deadline = time.monotonic() + seconds
     first = state.get("next_phase", 9)
+    oldest = maintenance["oldest_age_ms"]
+    reserve_inbox_turn = (
+        oldest is not None
+        and oldest >= catalogue_repack.BACKLOG_AGE_MS // 2
+        and state.get("initial_reclaim_complete") is True
+        and not defer_compaction
+        and not state.pop("reserved_inbox_turn", False)
+    )
     with store.db:
         if not store.db.in_transaction:
             store.db.execute("BEGIN")
@@ -682,6 +690,12 @@ def work(
             "INSERT INTO market_meta VALUES('numeric_price_runtime','1') ON CONFLICT(key) DO NOTHING"
         )
         catalogue_repack.activate(store)
+        # When the live inbox is aging, give it first use of every other
+        # existing slice. The durable phase cursor still advances on the
+        # alternating slices even if a pending write consumes its full turn.
+        if reserve_inbox_turn:
+            catalogue_repack.maintenance(store, state, now_ms, batch, deadline)
+            state["reserved_inbox_turn"] = True
         # One shared deadline, with a durable rotating first phase. A slow SQL
         # read/commit may overrun a slice, but cannot always starve the same tail.
         for offset in range(20):
@@ -762,7 +776,7 @@ def work(
                         )
             elif phase == 11:
                 catalogue_repack.initial(store, state, batch, deadline)
-            elif phase == 12:
+            elif phase == 12 and not reserve_inbox_turn:
                 catalogue_repack.maintenance(store, state, now_ms, batch, deadline)
             elif phase == 13 and state.get("numeric_transfer_complete"):
                 search_categories = ("numeric_details", "quality_numeric")

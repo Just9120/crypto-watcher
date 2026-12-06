@@ -211,6 +211,7 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
     excluded_fast_frames = 0
     pool_checkpoints = []
     due_lags = []
+    service_lags = []
     offered_count = 0
 
     def receive(req):
@@ -275,6 +276,7 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
             work(job, event, binding, result, at)
             if result["state"] == "COMPLETE":
                 due_lags.append(max(0, at - job["due_ms"]))
+                service_lags.append(max(0, at - max(job["due_ms"], job.get("selected_ms", job["due_ms"]))))
 
         c.outcomes.apply = apply
         observed = {}
@@ -656,6 +658,7 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
             late_source_streams=market.confirmed_source_diagnostic(now_ms)["late_streams"],
             complete_due=len(due_lags),
             max_due_lag_ms=max(due_lags + [now_ms - j["due_ms"] for j in due], default=None),
+            max_outcome_service_lag_ms=max(service_lags, default=None),
             due_remaining=len(due),
             future_outcomes=len(pending) - len(due),
             events=c.history.count("event-head:"),
@@ -695,7 +698,13 @@ async def case(*, bootstrap_only=False, warm_start=True, first_burst_only=False)
             ),
             auto_promoted=bool(scope_checkpoints) and max(x["fast"] for x in scope_checkpoints) > 16,
             base_scope_retained=all(x["streams"] - 2 * x["fast"] == 824 for x in scope_checkpoints),
-            due_60s=bool(due_lags) and not due and result["max_due_lag_ms"] <= 60000,
+            due_60s=bool(service_lags)
+            and not due
+            and max(
+                result["max_outcome_service_lag_ms"],
+                result["analytics_progress"]["max_completed_service_lag_ms"],
+            )
+            <= 60000,
             agent_disabled=not c.agent.enabled() and result["agent_pending"] == 0,
             telegram_live=all(telegram_bursts.values()),
             priority_telegram_60s=priority["passed"],
