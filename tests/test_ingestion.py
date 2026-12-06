@@ -1842,7 +1842,7 @@ async def test_fast_rotation_keeps_healthy_sockets_at_candle_close(store, monkey
         await radar.close()
 
 
-@pytest.mark.parametrize("offset", [-11_000, -1_000, 5_000])
+@pytest.mark.parametrize("offset", [-11_000, -1_000, 5_000, 19_000])
 @pytest.mark.parametrize("owner_update", [False, True])
 async def test_base_scope_refresh_preserves_unchanged_topics_across_the_close(
     store, monkeypatch, offset, owner_update
@@ -1865,6 +1865,9 @@ async def test_base_scope_refresh_preserves_unchanged_topics_across_the_close(
     try:
         await radar.reconcile(settings)
         group = radar._sessions["spot:0"]
+        stream = "spot/BTCUSDT/5m"
+        previous = Candle.parse([NOW - 600_000, 100, 102, 99, 101, 1, 100], "5m", "websocket", NOW, NOW)
+        radar.sources.windows[stream] = {previous.start: previous}
         clock[0] = NOW + offset
         radar.tickers["spot/LINKUSDT"]["turnover24h"] = "1"
         if owner_update:
@@ -1879,11 +1882,17 @@ async def test_base_scope_refresh_preserves_unchanged_topics_across_the_close(
             assert radar._scope_deferred and radar._sessions["spot:0"] is group
             assert not group.done()
             assert "spot/LINKUSDT/5m" in radar.streams
-            clock[0] = NOW + ingestion.ROTATION_CLOSE_GRACE_MS
+            clock[0] = max(clock[0], NOW + ingestion.ROTATION_CLOSE_GRACE_MS)
+            await radar.reconcile(settings)
+            assert radar._scope_deferred and radar._sessions["spot:0"] is group
+            confirmed = Candle.parse(
+                [NOW - 300_000, 101, 103, 99, 102, 1, 100], "5m", "websocket", clock[0], clock[0]
+            )
+            radar.sources.windows[stream][confirmed.start] = confirmed
             await radar.reconcile(settings)
             assert not radar._scope_deferred
             assert radar._sessions["spot:0"] is not group
-        assert "spot/BTCUSDT/5m" in radar.streams
+        assert stream in radar.streams
         assert "spot/LINKUSDT/5m" not in radar.streams
     finally:
         await radar.close()

@@ -463,13 +463,22 @@ class BybitRadar(BybitREST):
             if self._groups.get(name) != new_groups.get(name)
         }
         minute_ms = now % 60_000
+        retiring = self._groups.keys() & changed_groups
         self._scope_deferred = bool(
             now > 0
-            and not ROTATION_CLOSE_GRACE_MS <= minute_ms < ROTATION_CUTOFF_MS
-            and self._groups.keys() & changed_groups
+            and retiring
             and scope_revision is not None
             and scope_revision == self._scope_revision
             and self.scope_synced()
+            and (
+                not ROTATION_CLOSE_GRACE_MS <= minute_ms < ROTATION_CUTOFF_MS
+                or any(
+                    self._waiting_for_current_close(stream, now)
+                    for name in retiring
+                    for stream in self._groups[name]
+                    if stream in new_streams
+                )
+            )
         )
         # A same-revision universe or ranking refresh can retire a base socket
         # with many unchanged topics. Wait for close deliveries and leave time
@@ -541,6 +550,14 @@ class BybitRadar(BybitREST):
                 )
         self._groups = new_groups
         self._scope_followed = followed
+
+    def _waiting_for_current_close(self, stream: str, now_ms: int) -> bool:
+        """Keep a retained topic connected while its next confirmation is arriving."""
+        window = self.sources.windows.get(stream)
+        if not window or stream in self.sources.blocked:
+            return False  # Existing recovery owns streams already known to be unavailable.
+        latest = window[max(window)]
+        return latest.end + latest.step == now_ms // latest.step * latest.step
 
     async def _manager(self) -> None:
         while True:
