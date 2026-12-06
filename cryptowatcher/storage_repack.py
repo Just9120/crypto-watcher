@@ -669,14 +669,28 @@ def work(
     state.setdefault("saved_categories", {})
     deadline = time.monotonic() + seconds
     first = state.get("next_phase", 9)
-    oldest = maintenance["oldest_age_ms"]
+    catalogue_age = maintenance["oldest_age_ms"] or 0
+    context_age = (
+        (context_maintenance["oldest_age_ms"] or 0)
+        if state.get("context_tiles", {}).get("initial_complete") is True
+        else 0
+    )
     reserve_inbox_turn = (
-        oldest is not None
-        and oldest >= catalogue_repack.BACKLOG_AGE_MS // 2
+        max(catalogue_age, context_age) >= catalogue_repack.BACKLOG_AGE_MS // 2
         and state.get("initial_reclaim_complete") is True
         and not defer_compaction
         and not state.pop("reserved_inbox_turn", False)
     )
+
+    def advance_context() -> None:
+        context_tile_maintenance.advance(
+            store.db,
+            state.setdefault("context_tiles", {}),
+            min(batch, 256),
+            deadline,
+            now_ms=now_ms,
+        )
+
     with store.db:
         if not store.db.in_transaction:
             store.db.execute("BEGIN")
@@ -690,11 +704,13 @@ def work(
             "INSERT INTO market_meta VALUES('numeric_price_runtime','1') ON CONFLICT(key) DO NOTHING"
         )
         catalogue_repack.activate(store)
-        # When the live inbox is aging, give it first use of every other
-        # existing slice. The durable phase cursor still advances on the
-        # alternating slices even if a pending write consumes its full turn.
+        # Give the older live inbox the start of every other existing slice.
+        # Interleaved slices still advance the durable cursor for other work.
         if reserve_inbox_turn:
-            catalogue_repack.maintenance(store, state, now_ms, batch, deadline)
+            if context_age > catalogue_age:
+                advance_context()
+            else:
+                catalogue_repack.maintenance(store, state, now_ms, batch, deadline)
             state["reserved_inbox_turn"] = True
         # One shared deadline, with a durable rotating first phase. A slow SQL
         # read/commit may overrun a slice, but cannot always starve the same tail.
@@ -827,13 +843,7 @@ def work(
                     now_ms=now_ms,
                 )
             elif phase == 17:
-                context_tile_maintenance.advance(
-                    store.db,
-                    state.setdefault("context_tiles", {}),
-                    min(batch, 256),
-                    deadline,
-                    now_ms=now_ms,
-                )
+                advance_context()
             elif phase == 18:
                 parent_affinity.advance(
                     store.db,

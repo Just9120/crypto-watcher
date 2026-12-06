@@ -386,6 +386,13 @@ coverage>=95%, ingestion age<=5s, poll age<=120s, analytics OK/age<=60s и от�
 200ms; readiness/live priority перепроверяются между slices. При потере условий
 дополнительные slices не выполняются, startup/current recovery guard сохраняется;
 отдельный SQLite I/O/commit может выйти за time check. COMPLETE прекращает slices.
+При возрасте30s очередь каталога или context tiles получает первую фазу
+каждого второго существующего40ms slice. Выбор идёт по старейшей записи.
+Остальные slices продолжают с сохранённого phase cursor. Context preflight проверяет точку до
+группировки без временной lease allocation. Публикация группы по-прежнему
+проверяет исходные lease/digest, совместимость формата и полный readback.
+Порог60s, интервалы измерения и admission при live recovery сохраняются.
+
 В уже существующем1s callback successful fresh retention backlog получает до4
 calls/0.5s admission с yield/recheck между calls, после600s startup и initial
 reclaim. Каждый call сохраняет50ms admission/atomic archive-before-delete;

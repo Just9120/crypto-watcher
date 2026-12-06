@@ -5,6 +5,7 @@ import pytest
 from cryptowatcher import context_tile_codec as codec
 from cryptowatcher import indexed_frame, numeric_block_codec, owner_slots
 from cryptowatcher.market_storage import DAY
+from cryptowatcher.storage import encode
 from tests.test_outcomes import NOW
 
 BASE = NOW // DAY * DAY + 600000
@@ -50,6 +51,24 @@ def test_context_tile_exact_values_frozen_hashes_and_leases_share_existing_bound
     damaged = replace(tile, payload=tile.payload[:-1] + bytes([tile.payload[-1] ^ 1]))
     with pytest.raises(ValueError, match="checksum"):
         codec.get(damaged, 0, store.cached_bytes)
+
+
+def test_admission_matches_single_point_tile_and_rejects_unsupported_inputs():
+    candidate = point(frozen=True)
+    value = [candidate.stream, candidate.kind, candidate.at, candidate.stable, candidate.timing]
+    assert codec.admission_cost(candidate) == len(encode([value]).encode()) - 1
+    assert codec.signature(codec.points(codec.pack(1, [candidate]))) == codec.signature([candidate])
+
+    invalid = (
+        replace(candidate, integrity=bytes(32)),
+        replace(candidate, anchor=-1),
+        replace(candidate, integrity=None, timing={"available_at_ms": candidate.at + 1}),
+        replace(candidate, integrity=None, stable={"wide": "x" * codec.MAX_EXPANDED}),
+    )
+    for item in invalid:
+        for admit in (codec.admission_cost, lambda value: codec.pack(1, [value])):
+            with pytest.raises(ValueError):
+                admit(item)
 
 
 def test_bulk_validation_decodes_each_lease_vector_and_frame_once(monkeypatch):
