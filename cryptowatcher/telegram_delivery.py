@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
+from collections.abc import Iterator
 from contextlib import suppress
 from typing import Any, Callable
 
@@ -17,6 +18,8 @@ from .storage import Store
 
 logger = logging.getLogger(__name__)
 AUDIT_QUEUE_SIZE = 20
+SEND_BATCH_SIZE = 20
+NORMAL_SEND_RESERVE = 4
 
 
 class TelegramDelivery:
@@ -97,32 +100,69 @@ class TelegramDelivery:
         episode["available_at_ms"] = now_ms
         self.history.version("episode", episode)
 
+    def _due_priority(self, now_ms: int) -> Iterator[tuple[str, Any]]:
+        priority_prefix = PREFIX + TELEGRAM_PRIORITY
+        return self.store.scan_runtime(
+            priority_prefix, SEND_BATCH_SIZE, before=priority_prefix + f"{now_ms + 1:016d}"
+        )
+
     def due(self, now_ms: int) -> list[tuple[str, Any]]:
         until = f"{now_ms + 1:016d}"
-        priority_prefix = PREFIX + TELEGRAM_PRIORITY
         normal_prefix = PREFIX + TELEGRAM_PENDING
-        priority = list(self.store.scan_runtime(priority_prefix, 20, before=priority_prefix + until))
+        priority = list(self._due_priority(now_ms))
         normal = list(
             self.store.scan_runtime(
-                normal_prefix, 20, after=normal_prefix + "/", before=normal_prefix + until
+                normal_prefix, SEND_BATCH_SIZE, after=normal_prefix + "/", before=normal_prefix + until
             )
         )
         # Reserve up to four sends for the normal queue whenever both have due work.
-        priority_count = min(len(priority), 20 - min(len(normal), 4))
-        batch = priority[:priority_count] + normal[: 20 - priority_count]
+        priority_count = min(len(priority), SEND_BATCH_SIZE - min(len(normal), NORMAL_SEND_RESERVE))
+        batch = priority[:priority_count] + normal[: SEND_BATCH_SIZE - priority_count]
         return [(key[len(PREFIX) :], value) for key, value in batch]
+
+    def _send_batch(self, clock: Callable[[], int]) -> Iterator[tuple[str, Any]]:
+        batch = deque(self.due(clock()))
+        normal = sum(not pending.startswith(TELEGRAM_PRIORITY) for pending, _ in batch)
+        priority_left = SEND_BATCH_SIZE - min(normal, NORMAL_SEND_RESERVE)
+        started: set[str] = set()
+        while batch and len(started) < SEND_BATCH_SIZE:
+            pending, binding = batch.popleft()
+            if binding["delivery_id"] in started:
+                continue
+            if priority_left and not pending.startswith(TELEGRAM_PRIORITY):
+                # A send can wait on the network while new priority alerts
+                # become due. Recheck the index before starting ordinary work.
+                fresh = next(
+                    (
+                        (key, value)
+                        for key, value in self._due_priority(clock())
+                        if value["delivery_id"] not in started
+                    ),
+                    None,
+                )
+                if fresh is not None:
+                    batch.appendleft((pending, binding))
+                    key, binding = fresh
+                    pending = key[len(PREFIX) :]
+            if pending.startswith(TELEGRAM_PRIORITY):
+                priority_left -= 1
+            started.add(binding["delivery_id"])
+            yield pending, binding
 
     async def send_due(self, bot: Any, now_ms: int, *, clock: Callable[[], int] | None = None) -> None:
         clock = clock or (lambda: now_ms)
         async with self.lock:
             # A bounded batch yields to commands, heartbeat and ingestion even after an outage.
-            for pending, binding in self.due(clock()):
+            for pending, binding in self._send_batch(clock):
                 candidate = self.history.get("outbox:telegram:" + binding["delivery_id"])
                 if candidate is None:
                     with self.store.db:
                         self.history.delete(pending)
                     continue
-                if candidate["state"] not in ("PENDING", "RETRY", "IN_FLIGHT"):
+                if (
+                    candidate["state"] not in ("PENDING", "RETRY", "IN_FLIGHT")
+                    or candidate["pending_key"] != pending
+                ):
                     continue
                 settings = self.store.snapshot()
                 events = [
