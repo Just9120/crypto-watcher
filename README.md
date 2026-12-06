@@ -71,6 +71,12 @@ fresh mutable outputs и reference lifetime, а ASAN/UBSAN — фактичес�
 materialization paths. Эти проверки не заменяют whole-service throughput,
 shared-VPS capacity и непрерывное наблюдение.
 
+На Linux `packet_io.so` выполняет bounded incremental I/O арены через SQLite C API
+на текущем соединении Store. Закрытие временного BLOB не оставляет записей
+в списке weakrefs CPython. Границы опубликованных байтов, контрольные суммы,
+транзакция и schema арены сохраняются. Сборка образа проверяет чтение и запись
+через extension, локальный portable reader использует SQL slice.
+
 Конвертер также читает сохранённые gzip/Zstandard archives через bounded compressed
 image без дополнительной raw source copy. Explicit encoding/byte cap и полный набор
 source/candidate проверок описаны в [процедуре конвертации](docs/runbooks/delivery.md#изолированная-конвертация-legacy-history-backup).

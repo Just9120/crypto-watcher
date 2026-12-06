@@ -78,6 +78,11 @@ def main() -> None:
         ],
         check=True,
     )
+    packet_io = args.output.with_name("packet_io.so")
+    subprocess.run(
+        ["bash", str(ROOT / "native/build_packet_io.sh"), str(packet_io.resolve()), args.compiler],
+        check=True,
+    )
     print(
         json.dumps(
             {
@@ -87,6 +92,7 @@ def main() -> None:
                 "numeric_frame_sha256": hashlib.sha256(numeric.read_bytes()).hexdigest(),
                 "source_guard_sha256": hashlib.sha256(source_guard.read_bytes()).hexdigest(),
                 "frozen_codec_sha256": hashlib.sha256(frozen.read_bytes()).hexdigest(),
+                "packet_io_sha256": hashlib.sha256(packet_io.read_bytes()).hexdigest(),
             }
         )
     )

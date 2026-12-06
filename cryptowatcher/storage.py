@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .config import ConfigError, OwnerSettings, instrument_key, normalize_pair, number
+from .packet_io import Connection as PacketConnection
 
 SCHEMA_VERSION = 1
 RUNTIME_UPSERT = """
@@ -265,8 +266,10 @@ class Store:
             f"{path.resolve().as_uri()}?mode=ro" if readonly else str(path),
             uri=readonly,
             timeout=5,
+            factory=PacketConnection,
         )
         try:
+            self.db.enable_packet_io()
             if readonly:
                 # Header/counter validators must see one committed state while
                 # the application keeps writing. Release this snapshot before
@@ -277,8 +280,7 @@ class Store:
             if readonly:
                 self.db.rollback()
         except BaseException:
-            if readonly:
-                self.db.close()
+            self.db.close()
             raise
 
     def _configure_connection(self, path: Path, *, readonly: bool) -> None:

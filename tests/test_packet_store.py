@@ -132,3 +132,27 @@ def test_packet_work_is_bounded_and_append_requires_an_outer_transaction(store):
     for batch in (-1, 0, 1000000, True):
         with pytest.raises(ValueError):
             packets.collect(store.db, batch)
+
+
+def test_native_packet_io_does_not_allocate_cpython_blob_handles(store, monkeypatch):
+    if not store.db.native_packet_io:
+        pytest.skip("Linux packet I/O extension is not built")
+    prepare(store)
+
+    def reject_blobopen(*args, **kwargs):
+        raise AssertionError("Native packet I/O must not retain CPython BLOB weakrefs")
+
+    monkeypatch.setattr(type(store.db), "blobopen", reject_blobopen)
+    payload = b"a\0packet"
+    with store.db:
+        store.db.execute("BEGIN IMMEDIATE")
+        packet = packets.append(store.db, "detail_packets", 20000, payload)
+        packets.retain(store.db, packet)
+        arena = store.db.execute("SELECT arena FROM market_packets WHERE id=?", (packet,)).fetchone()[0]
+        with pytest.raises(sqlite3.IntegrityError):
+            store.db.execute("SELECT cw_packet_blob_write(?,0,?)", (arena, b"overwrite")).fetchone()
+        for _ in range(2000):
+            assert packets.read(store.db, packet) == payload
+    with closing(Store(store.path, store.owner_id, readonly=True)) as reader:
+        assert reader.db.native_packet_io
+        assert packets.read(reader.db, packet) == payload

@@ -12,6 +12,7 @@ RUN bash native/build_vfs.sh /build/compressed_vfs.so
 RUN bash native/build_numeric.sh /build/numeric_frame.so
 RUN bash native/build_source_guard.sh /build/source_guard.so
 RUN bash native/build_frozen.sh /build/frozen_codec.so gcc /build/python-include
+RUN bash native/build_packet_io.sh /build/packet_io.so
 
 FROM python:3.11-slim@sha256:e88e9763f943ec1834f992a4b51e0f24500486803e8bc534e5767af9ea65f6ce
 
@@ -33,6 +34,7 @@ COPY --from=native-builder /build/compressed_vfs.so ./cryptowatcher/_native/comp
 COPY --from=native-builder /build/numeric_frame.so ./cryptowatcher/_native/numeric_frame.so
 COPY --from=native-builder /build/source_guard.so ./cryptowatcher/_native/source_guard.so
 COPY --from=native-builder /build/frozen_codec.so ./cryptowatcher/_native/frozen_codec.so
+COPY --from=native-builder /build/packet_io.so ./cryptowatcher/_native/packet_io.so
 COPY --from=native-builder /build/native/vendor/yyjson/LICENSE ./cryptowatcher/_native/LICENSE.yyjson
 COPY --from=native-builder /build/native/vendor/zstd/LICENSE ./cryptowatcher/_native/LICENSE.zstd
 COPY --from=native-builder /build/native/vendor/sqlite/LICENSE ./cryptowatcher/_native/LICENSE.sqlite
