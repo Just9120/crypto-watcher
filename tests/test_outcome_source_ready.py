@@ -84,20 +84,27 @@ async def test_completed_source_gap_wakes_due_job_before_one_minute_retry(store,
         await radar.close()
 
 
-async def test_due_outcome_promotes_its_current_minute_ahead_of_unrelated_live_recovery(store):
+@pytest.mark.parametrize(("missing_minutes", "live_queued_first"), [(1, True), (5, True), (5, False)])
+async def test_due_outcome_promotes_queued_source_tail(store, missing_minutes, live_queued_first):
     now, radar, recovery, worker, job, event = prepare(store)
     try:
         stream = job["stream"]
         earlier = "spot/OTHERUSDT/1m"
         radar.streams.update((earlier, stream))
-        Sources(store).put(stream, future()[:-1])
+        if missing_minutes < 5:
+            Sources(store).put(stream, future()[:-missing_minutes])
         radar.request_recovery(earlier)
-        radar.request_recovery(stream)
+        if live_queued_first:
+            radar.request_recovery(stream, priority=10)
         assert radar.next_recovery()[0] == earlier
 
         incomplete = worker.calculate(store, job, event)
-        assert incomplete["missing_ranges"] == [(job["due_ms"] - MINUTE, job["due_ms"])]
+        assert incomplete["missing_ranges"] == [(job["due_ms"] - missing_minutes * MINUTE, job["due_ms"])]
         worker.apply(job, event, {"outcome_id": job["outcome_id"]}, incomplete, now)
+        if not live_queued_first:
+            assert stream not in radar._pending
+            radar.request_recovery(stream, priority=10)
+            await recovery.retire_satisfied(now)
         assert radar.next_recovery()[0] == stream
         assert set(radar._pending) == {earlier, stream}
 

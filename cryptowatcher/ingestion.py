@@ -39,6 +39,7 @@ SUBSCRIPTION_SHARD_TOPICS = 100
 LIVE_READ_AHEAD_SECONDS = 0.010
 PINNED_FAST_LIMIT = 16
 AUTO_FAST_LIMIT = 64
+MINIMUM_LIVE_WINDOW = 16
 SESSION_SHUTDOWN_SECONDS = 15
 MANAGER_INTERVAL_SECONDS = 5
 ROTATION_CLOSE_GRACE_MS = 8_000
@@ -644,11 +645,19 @@ class BybitRadar(BybitREST):
         self._work_ready.set()
 
     def prioritize_outcome_candle(self, stream: str, start: int, end: int, now: int) -> None:
-        """Bring the missing current minute into the existing live recovery queue."""
+        """Prioritize a due gap if live recovery can supply the closed candles."""
         minute = 60_000
-        if stream.endswith("/1m") and end - start == minute and end == now // minute * minute:
-            # The same worker/deduplication and REST limiter still apply.
-            # A missing source at a due horizon should precede ordinary gaps.
+        closed_end = now // minute * minute
+        if not stream.endswith("/1m") or not start < end <= closed_end or start % minute or end % minute:
+            return
+        queued = self._pending.get(stream)
+        current_minute = end == closed_end and end - start == minute
+        queued_live_window = (
+            queued is not None and queued[0] < 20 and closed_end - start <= MINIMUM_LIVE_WINDOW * minute
+        )
+        if current_minute or queued_live_window:
+            # Keep the existing worker and limiter. A wider gap only
+            # reorders an already queued live fetch.
             self.request_recovery(stream, priority=-1)
 
     def restore_current_window(self, stream: str) -> bool:
@@ -662,7 +671,7 @@ class BybitRadar(BybitREST):
         needed = min(
             WINDOW_SIZE,
             max(
-                16,
+                MINIMUM_LIVE_WINDOW,
                 settings.sma_periods + 1,
                 int(max(v for k, v in parameters.items() if k.endswith("lookback"))) + 2,
             ),
@@ -697,7 +706,7 @@ class BybitRadar(BybitREST):
             needed = min(
                 WINDOW_SIZE,
                 max(
-                    16,
+                    MINIMUM_LIVE_WINDOW,
                     settings.sma_periods + 1,
                     int(max(v for k, v in parameters.items() if k.endswith("lookback"))) + 2,
                 ),

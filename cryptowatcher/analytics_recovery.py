@@ -469,6 +469,10 @@ class AnalyticsRecovery:
                 job["stream"], job["start"], job["cursor_end"]
             ):
                 self.finish_local(job, pending, now)
+            elif (live := self.market._pending.get(job["stream"])) is not None and live[0] < 20:
+                # An admitted outcome can declare its gap before reconciliation
+                # has put the corresponding live stream into the fetch queue.
+                self.market.prioritize_outcome_candle(job["stream"], job["start"], job["cursor_end"], now)
             cursor = row[0]
             await asyncio.sleep(0)
         if len(rows) < batch and (not rows or cursor == rows[-1][0]):

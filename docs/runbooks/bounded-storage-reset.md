@@ -458,6 +458,10 @@ outcome horizons сами по себе не являются backfill и не �
 фактическое ожидание — в `max_completed_service_lag_ms`. Observer блокирует
 окно по timestamp фактического нарушения. Telegram ACK отсчитывается от
 закрытия сигнальной свечи.
+Закрытый пропуск outcome в обычном минимальном хвосте live recovery повышает
+приоритет существующей задачи по этому потоку. Это сохраняет общий REST
+лимитер и dedup. Исторические страницы и диапазоны за пределами хвоста
+сохраняют собственный путь восстановления.
 Также обязательны healthy named ingestion tasks, согласованные active streams /
 groups/sessions/connections, обе readiness flags и свежие metadata/tickers обоих
 рынков:600/300s +60s request/reconcile grace, включая возраст самого snapshot.

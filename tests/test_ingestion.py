@@ -648,6 +648,24 @@ def test_initial_bucket_windows_are_not_starved_by_an_ongoing_one_minute_gap_que
     assert radar.next_recovery()[1][0] == 0
 
 
+def test_short_outcome_range_uses_only_existing_compatible_live_recovery(radar):
+    stream = "spot/BTCUSDT/1m"
+    now = NOW + 200
+    radar.prioritize_outcome_candle(stream, NOW - 5 * 60_000, NOW, now)
+    assert stream not in radar._pending
+
+    radar.request_recovery(stream, priority=20)
+    radar.prioritize_outcome_candle(stream, NOW - 5 * 60_000, NOW, now)
+    assert radar._pending[stream][0] == 20
+
+    radar.request_recovery(stream, priority=10)
+    radar.prioritize_outcome_candle(stream, NOW - 17 * 60_000, NOW, now)
+    radar.prioritize_outcome_candle(stream, NOW - 5 * 60_000, NOW + 60_000, now)
+    assert radar._pending[stream][0] == 10
+    radar.prioritize_outcome_candle(stream, NOW - 5 * 60_000, NOW - 60_000, now)
+    assert radar._pending[stream][0] == -1
+
+
 def test_initial_recovery_workers_do_not_all_claim_the_same_missing_bucket(radar):
     radar.streams = {
         f"{market}/{symbol}/{tf}"
