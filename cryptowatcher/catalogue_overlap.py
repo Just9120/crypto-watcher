@@ -6,6 +6,7 @@ import hashlib
 import sqlite3
 import struct
 import uuid
+from functools import lru_cache
 from typing import Any
 
 from .record_blocks import KINDS
@@ -34,29 +35,37 @@ def install_check(db: sqlite3.Connection) -> None:
 
 
 def header(db: sqlite3.Connection) -> dict[str, int]:
-    marker = db.execute("SELECT value FROM market_meta WHERE key='catalogue_overlap'").fetchone()
-    if marker is None or marker[0] != "1":
-        raise ValueError("Missing or unknown catalogue overlap layout")
-    rows = db.execute(
-        "SELECT CASE WHEN typeof(name)='text' AND length(CAST(name AS BLOB))<=16 THEN name END,"
-        "CASE WHEN typeof(n)='integer' THEN n END,"
-        "CASE WHEN typeof(checksum)='blob' AND length(checksum)=32 THEN checksum END "
-        "FROM market_catalogue_overlap ORDER BY name LIMIT 13"
-    ).fetchall()
-    values = {name: value for name, value, _ in rows}
-    counter = db.execute(
-        "SELECT records,logical_bytes FROM market_counts WHERE category='catalogue_overlap'"
-    ).fetchone()
+    rows = tuple(
+        tuple(row)
+        for row in db.execute(
+            "SELECT CASE WHEN typeof(o.name)='text' AND length(CAST(o.name AS BLOB))<=16 THEN o.name END,"
+            "CASE WHEN typeof(o.n)='integer' THEN o.n END,"
+            "CASE WHEN typeof(o.checksum)='blob' AND length(o.checksum)=32 THEN o.checksum END,"
+            "CASE WHEN typeof(c.records)='integer' THEN c.records END,"
+            "CASE WHEN typeof(c.logical_bytes)='integer' THEN c.logical_bytes END "
+            "FROM market_catalogue_overlap o "
+            "JOIN market_meta m ON m.key='catalogue_overlap' AND m.value='1' "
+            "JOIN market_counts c ON c.category='catalogue_overlap' ORDER BY o.name LIMIT 13"
+        )
+    )
+    return dict(_checked_header(rows))
+
+
+@lru_cache(maxsize=32)
+def _checked_header(rows: tuple[tuple[Any, ...], ...]) -> tuple[tuple[str, int], ...]:
+    # Every operation reads current SQL values. A change to any counter or
+    # checksum requires validation even inside nested write triggers.
+    values = {name: value for name, value, _, _, _ in rows}
     if (
         set(values) != set(NAMES)
         or any(type(n) is not int or not 0 <= n < 2**63 for n in values.values())
-        or counter is None
-        or any(type(n) is not int for n in counter)
-        or tuple(counter) != (len(NAMES), SIZE)
-        or any(signature(name, value) != checksum for name, value, checksum in rows)
+        or any(
+            (count, size) != (len(NAMES), SIZE) or signature(name, value) != checksum
+            for name, value, checksum, count, size in rows
+        )
     ):
         raise ValueError("Missing or inconsistent catalogue overlap counter")
-    return values
+    return tuple(values.items())
 
 
 def binding_key(episode: bytes | None, observed: int, event: bytes) -> str:

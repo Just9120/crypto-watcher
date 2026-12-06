@@ -1833,10 +1833,57 @@ async def test_fast_rotation_keeps_healthy_sockets_at_candle_close(store, monkey
         assert radar._scope_deferred
         assert stream in radar.streams
         assert radar._sessions["spot:auto:0"] is group
-        clock[0] = NOW + ingestion.AUTO_ROTATION_GUARD_MS + 1
+        clock[0] = NOW + ingestion.ROTATION_CLOSE_GRACE_MS + 1
         await radar.reconcile(settings)
         assert not radar._scope_deferred
         assert stream not in radar.streams
         assert "spot:auto:0" not in radar._sessions
+    finally:
+        await radar.close()
+
+
+@pytest.mark.parametrize("offset", [-11_000, -1_000, 5_000])
+@pytest.mark.parametrize("owner_update", [False, True])
+async def test_base_scope_refresh_preserves_unchanged_topics_across_the_close(
+    store, monkeypatch, offset, owner_update
+):
+    radar = BybitRadar(store)
+    settings = store.snapshot().settings
+    for symbol in ("BTCUSDT", "LINKUSDT"):
+        instrument, _ = classify("spot", metadata(symbol=symbol))
+        assert instrument is not None
+        radar.instruments[instrument.key] = instrument
+        radar.tickers[instrument.key] = {"turnover24h": "2000000", "lastPrice": "100"}
+    clock = [NOW - 20_000]
+
+    async def held_session(*args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(radar, "_session", held_session)
+    monkeypatch.setattr(radar, "scope_synced", lambda: True)
+    monkeypatch.setattr(radar, "server_now", lambda: clock[0])
+    try:
+        await radar.reconcile(settings)
+        group = radar._sessions["spot:0"]
+        clock[0] = NOW + offset
+        radar.tickers["spot/LINKUSDT"]["turnover24h"] = "1"
+        if owner_update:
+            snapshot = store.snapshot()
+            store.update(snapshot.revision, settings.changed(watchlist=("spot/BTCUSDT",)))
+            settings = store.snapshot().settings
+        await radar.reconcile(settings)
+        if owner_update:
+            assert not radar._scope_deferred
+            assert radar._sessions["spot:0"] is not group
+        else:
+            assert radar._scope_deferred and radar._sessions["spot:0"] is group
+            assert not group.done()
+            assert "spot/LINKUSDT/5m" in radar.streams
+            clock[0] = NOW + ingestion.ROTATION_CLOSE_GRACE_MS
+            await radar.reconcile(settings)
+            assert not radar._scope_deferred
+            assert radar._sessions["spot:0"] is not group
+        assert "spot/BTCUSDT/5m" in radar.streams
+        assert "spot/LINKUSDT/5m" not in radar.streams
     finally:
         await radar.close()

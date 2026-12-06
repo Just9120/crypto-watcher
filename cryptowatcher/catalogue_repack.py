@@ -9,6 +9,7 @@ from . import catalogue_lifecycle, catalogue_queue, catalogue_transfer, packet_s
 from .storage import StateError, Store
 
 FLAGS = ("record_catalogue_runtime", "catalogue_queue_runtime")
+BACKLOG_AGE_MS = 60_000
 IMMUTABLE_PHASES = (
     "source_transfer_complete",
     "numeric_transfer_complete",

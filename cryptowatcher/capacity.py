@@ -619,7 +619,10 @@ def stable_reason(store: Store) -> list[str]:
             pending = catalogue_repack.status(store, int(time.time() * 1000))
             if pending["oldest_ms"] is not None and pending["oldest_ms"] > time.time() * 1000 + 30000:
                 reasons.append("CATALOGUE_CLOCK_UNKNOWN")
-            elif pending["oldest_age_ms"] is not None and pending["oldest_age_ms"] > 60000:
+            elif (
+                pending["oldest_age_ms"] is not None
+                and pending["oldest_age_ms"] > catalogue_repack.BACKLOG_AGE_MS
+            ):
                 reasons.append("CATALOGUE_BACKLOG")
             bundles = pending["bundles"]
             if (
