@@ -8,7 +8,7 @@ from collections import defaultdict
 from functools import lru_cache
 from typing import Any
 
-from . import domain_packets, owner_slots, record_blocks
+from . import owner_slots, record_blocks
 
 
 def _tally_values(db: sqlite3.Connection) -> dict[str, int]:
@@ -113,19 +113,6 @@ def owner(db: sqlite3.Connection, packet: int, slot: int, expires: int | None) -
     return selected
 
 
-def event(db: sqlite3.Connection, packet: int, slot: int, cache: Any, binary_cache: Any) -> str | None:
-    from .record_ownership import block_entry
-
-    entry = block_entry(db, packet, slot, cache, binary_cache)
-    if entry[0] == "episode":
-        coordinate = record_blocks.Coordinate(*entry[:3])
-        value = record_blocks.read(
-            domain_packets.read(db, packet, binary_cache), slot, coordinate, binary_cache
-        )
-        return value.get("event_id")
-    return entry[5]
-
-
 def bind(db: sqlite3.Connection, packet: int, owners: list[int | None]) -> None:
     groups: dict[int, list[int]] = defaultdict(list)
     if not db.in_transaction or not 0 < len(owners) <= 64:
@@ -151,6 +138,8 @@ def install_functions(db: sqlite3.Connection, cache: Any = None, binary_cache: A
 
     def admit(parent: int, packet: int, slots: bytes, checksum: bytes) -> int:
         try:
+            from .record_ownership import block_entries
+
             tallies(db, "record_owners")
             mask = owner_slots.bits(slots)
             if not mask or owner_slots.signature(parent, packet, slots) != checksum:
@@ -162,10 +151,13 @@ def install_functions(db: sqlite3.Connection, cache: Any = None, binary_cache: A
             for _, previous in packet_masks(db, packet):
                 if owner_slots.bits(previous) & mask:
                     return 0
-            for slot in range(mask.bit_length()):
-                if mask & (1 << slot) and event(db, packet, slot, cache, binary_cache) != identity:
-                    return 0
-            return 1
+            # One checked packet yields all the immutable event bindings for
+            # this owner mask, including episode revisions.
+            entries = block_entries(db, packet, cache, binary_cache)
+            return int(
+                not mask >> len(entries)
+                and all(entry[5] == identity for slot, entry in enumerate(entries) if mask & (1 << slot))
+            )
         except ValueError:
             return 0
 
@@ -176,13 +168,14 @@ def install_functions(db: sqlite3.Connection, cache: Any = None, binary_cache: A
             if type(kind) is not int or not 0 <= kind < len(record_blocks.KINDS):
                 return 0
             expected = [record_blocks.KINDS[kind], str(uuid.UUID(bytes=identity)), revision]
-            if block_entry(db, packet, slot, cache, binary_cache)[:3] != expected:
+            entry = block_entry(db, packet, slot, cache, binary_cache)
+            if entry[:3] != expected:
                 return 0
             parent = owner(db, packet, slot, expires)
             if parent is None:
                 return 1
             row = db.execute("SELECT public_uuid FROM market_record_parents WHERE id=?", (parent,)).fetchone()
-            return int(event(db, packet, slot, cache, binary_cache) == str(uuid.UUID(bytes=bytes(row[0]))))
+            return int(entry[5] == str(uuid.UUID(bytes=bytes(row[0]))))
         except ValueError:
             return 0
 

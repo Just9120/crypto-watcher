@@ -28,23 +28,31 @@ def block_references(raw: bytes) -> list[Any]:
     return result
 
 
-def block_entries(
-    db: sqlite3.Connection, packet: int, cache: Any = None, binary_cache: Any = None
-) -> list[Any]:
-    # Actual bytes are always read and authenticated before a pure cache hit.
+def _entry_lines(db: sqlite3.Connection, packet: int, cache: Any, binary_cache: Any) -> list[str]:
+    # Always authenticate the current SQL packet. Cache only a pure projection
+    # of those bytes and decode the requested slot without re-parsing its peers.
     raw = domain_packets.read(db, packet, binary_cache)
 
     def read() -> str:
-        return encode(block_references(raw))
+        return "\n".join(encode(entry) for entry in block_references(raw))
 
-    values = json.loads(read() if cache is None else cache("catalogue-refs", "", raw, read))
-    if (
-        not isinstance(values, list)
-        or not 0 < len(values) <= 64
-        or any(not isinstance(value, list) or len(value) != 6 for value in values)
-    ):
+    lines = (read() if cache is None else cache("catalogue-refs-lines", "", raw, read)).split("\n")
+    if not 0 < len(lines) <= 64 or not lines[0]:
+        raise ValueError("Invalid owned block cardinality")
+    return lines
+
+
+def _entry(line: str) -> list[Any]:
+    value = json.loads(line)
+    if not isinstance(value, list) or len(value) != 6:
         raise ValueError("Catalogue ownership coordinate mismatch")
-    return values
+    return value
+
+
+def block_entries(
+    db: sqlite3.Connection, packet: int, cache: Any = None, binary_cache: Any = None
+) -> list[Any]:
+    return [_entry(line) for line in _entry_lines(db, packet, cache, binary_cache)]
 
 
 def block_entry(
@@ -52,10 +60,10 @@ def block_entry(
 ) -> list[Any]:
     if type(slot) is not int or not 0 <= slot < 64:
         raise ValueError("Invalid catalogue ownership slot")
-    values = block_entries(db, packet, cache, binary_cache)
-    if slot >= len(values):
-        raise ValueError("Catalogue ownership coordinate mismatch")
-    return values[slot]
+    lines = _entry_lines(db, packet, cache, binary_cache)
+    if slot >= len(lines):
+        raise ValueError("Invalid catalogue ownership slot")
+    return _entry(lines[slot])
 
 
 def install_functions(db: sqlite3.Connection, cache: Any = None, binary_cache: Any = None) -> None:

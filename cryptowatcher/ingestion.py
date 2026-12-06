@@ -601,6 +601,14 @@ class BybitRadar(BybitREST):
         self._pending[stream] = (priority, self._sequence)
         self._work_ready.set()
 
+    def prioritize_outcome_candle(self, stream: str, start: int, end: int, now: int) -> None:
+        """Bring the missing current minute into the existing live recovery queue."""
+        minute = 60_000
+        if stream.endswith("/1m") and end - start == minute and end == now // minute * minute:
+            # The same worker/deduplication and REST limiter still apply.
+            # A missing source at a due horizon should precede ordinary gaps.
+            self.request_recovery(stream, priority=-1)
+
     def restore_current_window(self, stream: str) -> bool:
         """Reuse a complete closed local window, without producing an observation."""
         self.sources.load(stream)

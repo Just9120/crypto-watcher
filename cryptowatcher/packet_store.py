@@ -12,6 +12,8 @@ import sqlite3
 from contextlib import contextmanager
 from typing import Any, Iterator
 
+from .packet_io import Connection
+
 CAPACITY = 1024 * 1024
 MAXIMUM = CAPACITY // 2
 CATEGORIES = frozenset({"detail_packets", "quality_packets"})
@@ -142,13 +144,20 @@ def segment(db: sqlite3.Connection, arena: int, offset: int, length: int) -> byt
         or offset + length > CAPACITY
     ):
         raise ValueError("Invalid packet coordinate")
-    row = db.execute("SELECT used,length(payload) FROM market_packet_arenas WHERE id=?", (arena,)).fetchone()
-    if row is None or row[1] != CAPACITY or offset + length > row[0]:
+    if isinstance(db, Connection) and db.native_packet_io:
+        query = "SELECT cw_packet_blob_read(id,?,?)"
+        start = offset
+    else:
+        query = "SELECT substr(payload,?,?)"
+        start = offset + 1
+    row = db.execute(
+        query + " FROM main.market_packet_arenas WHERE id=? AND used>=? AND length(payload)=?",
+        (start, length, arena, offset + length, CAPACITY),
+    ).fetchone()
+    if row is None:
         raise ValueError("Missing published packet segment")
-    with db.blobopen("market_packet_arenas", "payload", arena, readonly=True) as blob:
-        blob.seek(offset)
-        result = blob.read(length)
-    if len(result) != length:
+    result = row[0]
+    if not isinstance(result, bytes) or len(result) != length:
         raise ValueError("Incomplete packet read")
     return result
 
@@ -197,9 +206,12 @@ def write_segment(
         arena, offset = int(cursor.lastrowid or 0), 0
     else:
         arena, offset = int(row[0]), int(row[1])
-    with db.blobopen("market_packet_arenas", "payload", arena, readonly=False) as blob:
-        blob.seek(offset)
-        blob.write(raw)
+    if isinstance(db, Connection) and db.native_packet_io:
+        db.execute("SELECT cw_packet_blob_write(?,?,?)", (arena, offset, raw)).fetchone()
+    else:
+        with db.blobopen("market_packet_arenas", "payload", arena, readonly=False) as blob:
+            blob.seek(offset)
+            blob.write(raw)
     changed = db.execute(
         "UPDATE market_packet_arenas SET used=used+? WHERE id=? AND used=?", (len(raw), arena, offset)
     ).rowcount

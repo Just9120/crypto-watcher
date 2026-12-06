@@ -415,6 +415,10 @@ logical floor, без потери преобразованных данных. 
 Backfill имеет отдельный bounded batch job и прежний shared REST limiter/live priority.
 Оба maintenance jobs ждут fresh usable OK/DEGRADED poll и нулевой live bootstrap/recovery/blocked
 queue. При transient live recovery уступают диск, затем продолжают durable progress.
+Если заявленному outcome с действующим hold нужна ровно последняя закрытая
+минутная свеча активного потока, тот же live worker поднимает её выше
+обычной recovery в существующей очереди. Startup buckets, общий лимит REST,
+приоритет источников и проверка доступности всего диапазона сохраняются.
 Новый PASS CD меняет expected source observer: завершить только прежний identified
 WAITING_STABLE unit после readback, сохранить его records, запустить один observer
 из нового exact image в новой private folder. Существующую baseline другого source

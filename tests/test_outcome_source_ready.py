@@ -84,6 +84,39 @@ async def test_completed_source_gap_wakes_due_job_before_one_minute_retry(store,
         await radar.close()
 
 
+async def test_due_outcome_promotes_its_current_minute_ahead_of_unrelated_live_recovery(store):
+    now, radar, recovery, worker, job, event = prepare(store)
+    try:
+        stream = job["stream"]
+        earlier = "spot/OTHERUSDT/1m"
+        radar.streams.update((earlier, stream))
+        Sources(store).put(stream, future()[:-1])
+        radar.request_recovery(earlier)
+        radar.request_recovery(stream)
+        assert radar.next_recovery()[0] == earlier
+
+        incomplete = worker.calculate(store, job, event)
+        assert incomplete["missing_ranges"] == [(job["due_ms"] - MINUTE, job["due_ms"])]
+        worker.apply(job, event, {"outcome_id": job["outcome_id"]}, incomplete, now)
+        assert radar.next_recovery()[0] == stream
+        assert set(radar._pending) == {earlier, stream}
+
+        radar._get = AsyncMock(
+            return_value={"time": now + 1000, "result": {"list": [c.row() for c in reversed(future())]}},
+        )
+        await radar.backfill(stream)
+        await recovery.retire_satisfied(now + 1000)
+        await worker.async_work(lambda: now + 2000)
+        outcome = worker.history.get("outcome-head:" + job["outcome_id"])
+        assert outcome["state"] == "COMPLETE"
+        assert outcome["window_end_ms"] == job["due_ms"]
+        assert outcome["available_at_ms"] - job["due_ms"] <= 60_000
+        assert earlier in radar._pending
+        radar._get.assert_awaited_once()
+    finally:
+        await radar.close()
+
+
 async def test_live_bootstrap_blocks_only_rest_and_still_wakes_arrived_outcomes(store, infrastructure):
     now, radar, recovery, worker, job, event = prepare(store)
     try:

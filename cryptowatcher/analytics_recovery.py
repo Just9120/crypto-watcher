@@ -28,9 +28,11 @@ class AnalyticsRecovery:
             return None
         expires = None
         if self.store.bounded:
-            expires = self.owner_deadline(stream, start, end, self.market.server_now())
+            now = self.market.server_now()
+            expires = self.owner_deadline(stream, start, end, now)
             if expires is None:
                 return "REFERENCED_OWNER_EXPIRED"
+            self.market.prioritize_outcome_candle(stream, start, end, now)
         merged: list[dict[str, Any]] = []
         recent: list[str] = []
         if self.store.bounded:
