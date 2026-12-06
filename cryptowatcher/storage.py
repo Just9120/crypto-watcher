@@ -269,7 +269,8 @@ class Store:
             factory=PacketConnection,
         )
         try:
-            self.db.enable_packet_io()
+            if isinstance(self.db, PacketConnection):
+                self.db.enable_packet_io()
             if readonly:
                 # Header/counter validators must see one committed state while
                 # the application keeps writing. Release this snapshot before
