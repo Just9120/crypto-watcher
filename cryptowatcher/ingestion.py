@@ -462,18 +462,25 @@ class BybitRadar(BybitREST):
             for name in self._groups.keys() | new_groups.keys()
             if self._groups.get(name) != new_groups.get(name)
         }
-        minute_ms = now % 60_000
+        rotation_now = self.server_now()
+        minute_ms = rotation_now % 60_000
         retiring = self._groups.keys() & changed_groups
         self._scope_deferred = bool(
-            now > 0
+            rotation_now > 0
             and retiring
             and scope_revision is not None
             and scope_revision == self._scope_revision
-            and self.scope_synced()
+            and (
+                self.scope_synced()
+                or (
+                    self.streams == {stream for group in self._groups.values() for stream in group}
+                    and any(self._subscription_ready(name) for name in retiring)
+                )
+            )
             and (
                 not ROTATION_CLOSE_GRACE_MS <= minute_ms < ROTATION_CUTOFF_MS
                 or any(
-                    self._waiting_for_current_close(stream, now)
+                    self._waiting_for_current_close(stream, rotation_now)
                     for name in retiring
                     for stream in self._groups[name]
                     if stream in new_streams
@@ -484,7 +491,14 @@ class BybitRadar(BybitREST):
         # with many unchanged topics. Wait for close deliveries and leave time
         # for shutdown, new subscription ACKs and recovery before the next close.
         if self._scope_deferred:
-            return
+            if self.scope_synced():
+                return
+            # Repair tasks for the current scope. An unrelated failed socket
+            # must not bring forward a planned rotation of healthy groups.
+            new_streams = self.streams
+            new_groups = self._groups
+            changed_groups.clear()
+            followed = self._scope_followed
         self._scope_revision = scope_revision
         if not changed_groups and new_streams == self.streams and self.scope_synced():
             self._scope_followed = followed
@@ -550,6 +564,17 @@ class BybitRadar(BybitREST):
                 )
         self._groups = new_groups
         self._scope_followed = followed
+
+    def _subscription_ready(self, name: str) -> bool:
+        task = self._sessions.get(name)
+        connection = self.connections.get(name, {})
+        return (
+            task is not None
+            and not task.done()
+            and not task.cancelling()
+            and connection.get("state") == "CONNECTED"
+            and connection.get("requested") == connection.get("acknowledged") == len(self._groups[name])
+        )
 
     def _waiting_for_current_close(self, stream: str, now_ms: int) -> bool:
         """Keep a retained topic connected while its next confirmation is arriving."""
