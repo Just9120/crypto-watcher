@@ -1842,6 +1842,56 @@ async def test_fast_rotation_keeps_healthy_sockets_at_candle_close(store, monkey
         await radar.close()
 
 
+async def test_failed_auto_socket_recovers_without_rotating_healthy_base_at_close(store, monkeypatch):
+    radar = BybitRadar(store)
+    settings = store.snapshot().settings
+    for symbol in ("BTCUSDT", "LINKUSDT", "ATOMUSDT"):
+        instrument, _ = classify("spot", metadata(symbol=symbol))
+        assert instrument is not None
+        radar.instruments[instrument.key] = instrument
+        radar.tickers[instrument.key] = {"turnover24h": "2000000", "lastPrice": "100"}
+    clock = [NOW + 12_000]
+    radar.followed_instruments = lambda: {"spot/LINKUSDT"}
+
+    async def held_session(name, market, streams):
+        radar.connections[name] = {
+            "state": "CONNECTED",
+            "requested": len(streams),
+            "acknowledged": len(streams),
+        }
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(radar, "_session", held_session)
+    monkeypatch.setattr(radar, "server_now", lambda: clock[0])
+    try:
+        await radar.reconcile(settings)
+        await asyncio.sleep(0)
+        assert radar.scope_synced()
+        base = radar._sessions["spot:0"]
+        auto = radar._sessions["spot:auto:0"]
+        auto.cancel()
+        await asyncio.gather(auto, return_exceptions=True)
+        radar.tickers["spot/ATOMUSDT"]["turnover24h"] = "1"
+        clock[0] = NOW + 59_000
+
+        await radar.reconcile(settings)
+        await asyncio.sleep(0)
+        assert radar.scope_synced() and radar._scope_deferred
+        assert radar._sessions["spot:0"] is base and not base.done()
+        healed = radar._sessions["spot:auto:0"]
+        assert healed is not auto and not healed.done()
+        assert "spot/ATOMUSDT/5m" in radar.streams
+
+        clock[0] = NOW + 60_000 + ingestion.ROTATION_CLOSE_GRACE_MS
+        await radar.reconcile(settings)
+        assert not radar._scope_deferred
+        assert radar._sessions["spot:0"] is not base
+        assert radar._sessions["spot:auto:0"] is healed
+        assert "spot/ATOMUSDT/5m" not in radar.streams
+    finally:
+        await radar.close()
+
+
 @pytest.mark.parametrize("offset", [-11_000, -1_000, 5_000, 19_000])
 @pytest.mark.parametrize("owner_update", [False, True])
 async def test_base_scope_refresh_preserves_unchanged_topics_across_the_close(

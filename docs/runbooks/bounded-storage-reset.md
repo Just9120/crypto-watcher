@@ -474,6 +474,10 @@ snapshot при проверке deadline. Missing/неполный summary ли
 messages обрабатываются без отдельного recv-task на кадр, с yield не позднее
 16кадров или5ms работы. Cancellation при завершении recv должна сохраняться;
 subscription shutdown budget15s и close timeout5s не увеличиваются.
+При отложенной плановой смене scope той же owner revision worker восстанавливает
+отказавшие задачи в текущем составе. Здоровые группы сохраняются до безопасной
+смены после подтверждения свечи. Прерванное применение нового scope и явное
+изменение настроек сверяются сразу.
 Время завершения bootstrap/repack фиксируется как observed, не выдуманный exact end.
 Ожидание ограничено12h; затем WAIT_LIMIT_REACHED с причинами. После baseline —24h,
 deep scans только на baseline/final. Обычные samples не обходят runtime/quality/indexes.
