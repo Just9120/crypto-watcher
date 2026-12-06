@@ -438,6 +438,14 @@ ingestion recovery/gaps и отдельной analytics-gap-pending queue, с п
 current analytics и COMPLETE repack/admission. Analytics queue проверяется одним
 indexed existence lookup с LIMIT1, без count/scan. Нормальные ожидающие наступления
 outcome horizons сами по себе не являются backfill и не блокируют baseline.
+Порог 60 с для outcome считается от более позднего из двух моментов, закрытия
+исходного горизонта и фактического отбора в пул. Recovery считает служебное
+ожидание с момента первого запроса на уже закрытый диапазон. Повторные попытки
+и объединение диапазонов сохраняют исходное начало обслуживания. Возраст
+свечи или горизонта виден в `max_completed_due_lag_ms`, а максимальное
+фактическое ожидание — в `max_completed_service_lag_ms`. Observer блокирует
+окно по timestamp фактического нарушения. Telegram ACK отсчитывается от
+закрытия сигнальной свечи.
 Также обязательны healthy named ingestion tasks, согласованные active streams /
 groups/sessions/connections, обе readiness flags и свежие metadata/tickers обоих
 рынков:600/300s +60s request/reconcile grace, включая возраст самого snapshot.

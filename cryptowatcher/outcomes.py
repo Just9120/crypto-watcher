@@ -245,7 +245,7 @@ class OutcomeWorker:
             if previous is None:
                 self.history.put("outcome-method:" + METHOD, DEFINITION)
 
-    def admit(self, event: dict[str, Any]) -> None:
+    def admit(self, event: dict[str, Any], *, selected_ms: int | None = None) -> None:
         """Called inside the event producer's or initial-admission transaction."""
         episode = self.history.get("episode-head:" + event["episode_id"])
         if event.get("outcome_unit") not in (None, "EVENT_REFERENCE", "EPISODE"):
@@ -277,7 +277,8 @@ class OutcomeWorker:
             ):
                 continue
             due = event["reference_time_ms"] + horizon * MINUTE
-            pending = pending_key(due, outcome_id)
+            eligible = max(due, selected_ms) if selected_ms is not None else due
+            pending = pending_key(eligible, outcome_id)
             hold = f"hold:{stream}:{outcome_id}"
             job = {
                 "outcome_id": outcome_id,
@@ -287,11 +288,13 @@ class OutcomeWorker:
                 "methodology_version": method,
                 "stream": stream,
                 "state": "PENDING",
-                "next_attempt_ms": due,
+                "next_attempt_ms": eligible,
                 "due_ms": due,
                 "pending_key": pending,
                 "hold_key": hold,
             }
+            if selected_ms is not None:
+                job["selected_ms"] = selected_ms
             self.history.put(key, job)
             from .queue_health import arrival
 
@@ -414,6 +417,7 @@ class OutcomeWorker:
         read_seconds = time.monotonic() - started
         applied = 0
         completed_lags = []
+        service_lags = []
         slowest: dict[str, Any] | None = None
 
         def apply_prepared(item: Any) -> None:
@@ -429,11 +433,23 @@ class OutcomeWorker:
                     due_ms = job.get("due_ms", event["reference_time_ms"] + job["horizon_min"] * MINUTE)
                     finished_ms = clock()
                     lag_ms = max(0, finished_ms - due_ms)
+                    selected_ms = job.get("selected_ms")
+                    if selected_ms is None and event.get("outcome_unit") == "EPISODE":
+                        # Older pending jobs still have the pool's durable selection receipt.
+                        from .episode_pool import selection
+
+                        selected_ms = (selection(self.history, event) or {}).get("selected_ms")
+                    service_start_ms = max(due_ms, selected_ms) if type(selected_ms) is int else due_ms
+                    service_lag_ms = max(0, finished_ms - service_start_ms)
                     completed_lags.append(lag_ms)
+                    service_lags.append(service_lag_ms)
                     if slowest is None or lag_ms > slowest["lag_ms"]:
                         slowest = {
                             "lag_ms": lag_ms,
                             "due_ms": due_ms,
+                            "selected_ms": selected_ms,
+                            "service_start_ms": service_start_ms,
+                            "service_lag_ms": service_lag_ms,
                             "batch_started_ms": now_ms,
                             "completed_ms": finished_ms,
                             "state_before_batch": previous_state,
@@ -449,6 +465,7 @@ class OutcomeWorker:
             clock(),
             completed_lags,
             time.monotonic() - started,
+            service_lags=service_lags,
             read_seconds=read_seconds,
             timing=timing,
             slowest=slowest,

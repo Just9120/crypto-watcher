@@ -168,7 +168,7 @@ class EpisodePool:
                 ]
                 if queued + len(jobs) > 256:
                     continue
-                self.worker.admit(event)
+                self.worker.admit(event, selected_ms=now)
                 db.execute(
                     "UPDATE episode_pool SET state='SELECTED',selected_ms=?,jobs=? WHERE episode_id=?",
                     (now, encode(jobs), episode_id),
