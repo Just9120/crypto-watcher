@@ -105,6 +105,26 @@ def test_late_interior_points_remain_hot_without_infinite_work_or_crossing_a_til
     assert read_context(store.db, "ticker", "spot/BTCUSDT", BASE + 1)["available_at_ms"] == BASE + 1
 
 
+def test_live_context_group_does_not_cross_a_tile_between_its_points(store):
+    setup(store, 0)
+    state = {}
+    assert tick(store, state)
+    with store.db:
+        for index in range(8, 16):
+            save_context(store.db, "ticker", "spot/BTCUSDT", values(index))
+        keys = store.db.execute("SELECT stream,kind,at FROM market_context ORDER BY at").fetchall()
+        tiles.publish(store.db, [tuple(key) for key in keys])
+        for index in (*range(8), *range(16, 24)):
+            save_context(store.db, "ticker", "spot/BTCUSDT", values(index))
+
+    assert tick(store, state, now=(BASE // DAY + 1) * DAY)
+    published = store.db.execute("SELECT first_at,last_at FROM market_context_tiles ORDER BY first_at")
+    assert [tuple(row) for row in published] == [
+        (values(first)["available_at_ms"], values(last)["available_at_ms"])
+        for first, last in ((0, 7), (8, 15), (16, 23))
+    ]
+
+
 def test_unsupported_old_scalar_stays_exactly_hot_and_is_visible_as_unqualified_fallback(store):
     _, _, _ = setup(store, 0)
     with store.db:
@@ -156,7 +176,7 @@ def test_deadline_and_publication_failure_do_not_advance_source_cursor(store, mo
     assert state == {}
     before = list(store.db.iterdump())
     monkeypatch.setattr(
-        tiles, "publish", lambda *_: (_ for _ in ()).throw(RuntimeError("interrupted publication"))
+        tiles, "_publish_selected", lambda *_: (_ for _ in ()).throw(RuntimeError("interrupted publication"))
     )
     with pytest.raises(RuntimeError, match="interrupted"):
         tick(store, state, now=BASE + DAY)
@@ -222,6 +242,36 @@ async def test_context_pending_reuses_existing_worker_without_a_new_job(store):
     with patch("cryptowatcher.storage_repack.work", side_effect=[pending, pending, idle]) as tick_work:
         assert await async_work(store, BASE, slices=8) == idle
     assert tick_work.call_count == 3 and not catalogue_repack.busy(idle)
+
+
+def test_aged_live_context_gets_alternating_first_turns_without_resetting_phase(store, monkeypatch):
+    from cryptowatcher import catalogue_compaction, storage_repack
+
+    setup(store, 8)
+    settled = complete(store, BASE)
+    store.put_runtime("storage_repack", {**settled, "next_phase": 14})
+    now = (BASE // DAY + 1) * DAY + 30_001
+    assert maintenance.status(store.db, now)["oldest_age_ms"] == 30_001
+    clock = [0.0]
+    calls = []
+
+    def context(*args, **kwargs):
+        calls.append("context")
+        clock[0] += 1.0
+
+    def bundle(*args, **kwargs):
+        calls.append("bundle")
+        clock[0] += 1.0
+
+    monkeypatch.setattr(storage_repack.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(maintenance, "advance", context)
+    monkeypatch.setattr(catalogue_compaction, "advance", bundle)
+
+    assert work(store, now)["next_phase"] == 14
+    with closing(Store(store.path, store.owner_id)) as reopened:
+        assert work(reopened, now + 1)["next_phase"] == 15
+        assert work(reopened, now + 2)["next_phase"] == 15
+    assert calls == ["context", "bundle", "context"]
 
 
 def test_unknown_context_layout_is_rejected_before_installing_other_extensions(store):

@@ -289,6 +289,22 @@ def signature(rows: list[Point]) -> str:
     )
 
 
+def admission_cost(point: Point) -> int:
+    """Check a prospective point before grouping it for publication."""
+    _point(point)
+    value = _value(point)
+    encoded = encode(value)
+    cost = len(encoded.encode()) + 1
+    if cost + 1 > MAX_EXPANDED:
+        raise indexed_frame.FrameSizeError("Context tile expanded admission bound")
+    _, raw = indexed_frame.data(indexed_frame.pack([value]))
+    if len(raw) > MAX_EXPANDED:
+        raise indexed_frame.FrameSizeError("Context tile expanded admission bound")
+    if encode(typed_unpack(raw, MAX_EXPANDED)) != encoded:
+        raise ValueError("Context tile changed source values")
+    return cost
+
+
 def pack(identity: int, rows: list[Point]) -> Tile:
     if type(identity) is not int or not 0 < identity < 2**57 or not 0 < len(rows) <= 64:
         raise ValueError("Context tile identity/cardinality bound")

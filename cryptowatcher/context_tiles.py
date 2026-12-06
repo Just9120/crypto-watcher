@@ -419,9 +419,25 @@ def publish(db: sqlite3.Connection, keys: list[tuple[int, str, int]]) -> int:
             if row is None:
                 raise StateError("Missing hot context publication source")
             source.append(tuple(row))
+        return _publish_selected(db, source, [hot_point(db, row) for row in source])
+
+
+def _publish_selected(
+    db: sqlite3.Connection, source: list[tuple[Any, ...]], expected: list[codec.Point]
+) -> int:
+    """Publish already decoded hot rows from this writer transaction."""
+    if (
+        not db.in_transaction
+        or not 0 < len(source) == len(expected) <= 64
+        or any(
+            row[:3] != (point.stream, point.kind, point.at)
+            for row, point in zip(source, expected, strict=True)
+        )
+    ):
+        raise StateError("Invalid context tile publication boundary")
+    with _atomic(db):
         seq = db.execute("SELECT seq FROM sqlite_sequence WHERE name=?", (TABLE,)).fetchone()
         identity = (seq[0] if seq is not None else 0) + 1
-        expected = [hot_point(db, row) for row in source]
         tile = codec.pack(identity, expected)
         for row in source:
             result = db.execute(

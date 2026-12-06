@@ -15,7 +15,7 @@ from . import context_tile_codec as codec
 from . import context_tiles as tiles
 from . import indexed_frame
 from .market_storage import DAY
-from .storage import StateError, encode
+from .storage import StateError
 
 SENTINEL: list[Any] = [0, "", -1]
 
@@ -110,30 +110,41 @@ def _process(
         return
     day = keys[0][2] // DAY
     group = (keys[0][0], keys[0][1], day)
-    allowed: list[tuple[int, str, int]] = []
+    # Tiles never overlap. If the last tile that starts inside or before
+    # this group ends before its first point, no earlier tile can intersect.
+    last_tile = db.execute(
+        "SELECT last_at FROM market_context_tiles WHERE stream=? AND kind=? AND first_at<=? "
+        "ORDER BY first_at DESC LIMIT 1",
+        (*group[:2], keys[-1][2]),
+    ).fetchone()
+    overlaps = last_tile is not None and last_tile[0] >= keys[0][2]
+    selected: list[tuple[Any, ...]] = []
+    points: list[codec.Point] = []
     charge = 0
     fallback = False
     for key in keys:
         if tuple(key[:2]) != group[:2] or key[2] // DAY != day:
             break
         state["rows_examined"] = state.get("rows_examined", 0) + 1
-        # A late hot point in an existing interval remains indexed and readable.
-        interval = db.execute(
-            "SELECT last_at FROM market_context_tiles WHERE stream=? AND kind=? AND first_at<=? ORDER BY first_at DESC LIMIT 1",
-            (key[0], key[1], key[2]),
-        ).fetchone()
-        if interval is not None and interval[0] >= key[2]:
-            if allowed:
-                break
-            continue
-        if (
-            allowed
-            and db.execute(
-                "SELECT 1 FROM market_context_tiles WHERE stream=? AND kind=? AND first_at>? AND first_at<=? LIMIT 1",
-                (key[0], key[1], allowed[-1][2], key[2]),
+        if overlaps:
+            # A late point already inside a tile stays in the hot index.
+            interval = db.execute(
+                "SELECT last_at FROM market_context_tiles WHERE stream=? AND kind=? "
+                "AND first_at<=? ORDER BY first_at DESC LIMIT 1",
+                (key[0], key[1], key[2]),
             ).fetchone()
-        ):
-            break
+            if interval is not None and interval[0] >= key[2]:
+                if points:
+                    break
+                continue
+            if (
+                points
+                and db.execute(
+                    "SELECT 1 FROM market_context_tiles WHERE stream=? AND kind=? AND first_at>? AND first_at<=? LIMIT 1",
+                    (key[0], key[1], points[-1].at, key[2]),
+                ).fetchone()
+            ):
+                break
         row = db.execute(
             "SELECT stream,kind,at,body,timing,needed_anchor,purge_after,integrity FROM market_context "
             "WHERE stream=? AND kind=? AND at=?",
@@ -143,27 +154,26 @@ def _process(
             raise StateError("Missing context tile transfer source")
         point = tiles.hot_point(db, row)
         try:
-            # Same codec admission as publication; no coercion of old values.
-            codec.pack(1, [point])
+            cost = codec.admission_cost(point)
         except (ValueError, indexed_frame.FrameSizeError):
             fallback = True
             state["fallback_points"] = state.get("fallback_points", 0) + 1
             continue
-        cost = len(encode([point.stream, point.kind, point.at, point.stable, point.timing]).encode()) + 1
         if charge + cost > codec.MAX_EXPANDED - 2:
             break
         charge += cost
-        allowed.append(tuple(key))
-    moved = len(allowed) >= 8 and (len(allowed) == 64 or (day + 1) * DAY <= now)
+        selected.append(tuple(row))
+        points.append(point)
+    moved = len(points) >= 8 and (len(points) == 64 or (day + 1) * DAY <= now)
     if moved:
-        tiles.publish(db, allowed)
-        state["points_moved"] = state.get("points_moved", 0) + len(allowed)
+        tiles._publish_selected(db, selected, points)
+        state["points_moved"] = state.get("points_moved", 0) + len(points)
         state["tiles_created"] = state.get("tiles_created", 0) + 1
     _schedule(db, group, now, blocked=fallback)
     if not initial and not moved:
         # A late point inside a sealed interval remains a hot fallback; do not
         # repeatedly select the same ineligible gap. A later insert requeues it.
-        eligible = max(now, (day + 1) * DAY) if len(allowed) >= 8 else None
+        eligible = max(now, (day + 1) * DAY) if len(points) >= 8 else None
         db.execute(
             "UPDATE market_context_tile_pending SET eligible_at=? WHERE stream=? AND kind=? AND day=?",
             (None if fallback else eligible, *group),
