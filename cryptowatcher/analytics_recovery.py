@@ -403,7 +403,7 @@ class AnalyticsRecovery:
             job = self.history.get(job_key)
             if (
                 job is None
-                or job.get("state") != "INCOMPLETE"
+                or job.get("state") not in ("PENDING", "INCOMPLETE")
                 or job.get("stream") != recovered["stream"]
                 or job.get("hold_key") != key[len(PREFIX) :]
                 or type(job.get("due_ms", end)) is not int

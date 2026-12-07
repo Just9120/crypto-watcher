@@ -303,3 +303,50 @@ async def test_recovery_owner_wakeup_rolls_back_pending_rekey_and_durable_cursor
         assert recovery.history.get("analytics-gap:" + gap["id"]) == gap
     finally:
         await radar.close()
+
+
+@pytest.mark.parametrize("arrival", ["before_publish", "during_recovery", "missing"])
+async def test_exact_recent_outcome_tail_uses_existing_source_grace(store, arrival):
+    from cryptowatcher.config import CLOSED_CANDLE_GRACE_MS
+
+    now, radar, recovery, worker, job, event = prepare(store)
+    try:
+        history = worker.history
+        job_key = "outcome-job:" + job["outcome_id"]
+        head_key = "outcome-head:" + job["outcome_id"]
+        warning_key = "analytics-blocked:outcome:" + job["outcome_id"]
+        due = job["due_ms"]
+        admitted = store.get_runtime("analytics_progress:outcome")["admitted_total"]
+        Sources(store).put(job["stream"], future()[:-1])
+        snapshot = worker.calculate(store, job, event)
+        assert snapshot["missing_ranges"] == [(due - MINUTE, due)]
+        if arrival == "before_publish":
+            Sources(store).put(job["stream"], future()[-1:])
+        worker.apply(job, event, {"outcome_id": job["outcome_id"]}, snapshot, now)
+        pending = history.get(job_key)
+        assert pending["state"] == "PENDING" and pending["due_ms"] == due
+        assert history.get(head_key) is None and history.get(warning_key) is None
+        assert recovery.history.count("analytics-gap-pending:") == int(arrival != "before_publish")
+
+        if arrival == "missing":
+            later = due + CLOSED_CANDLE_GRACE_MS
+        else:
+            later = now + 1000
+            if arrival == "during_recovery":
+                assert pending["next_attempt_ms"] > later
+                Sources(store).put(job["stream"], future()[-1:])
+                await recovery.retire_satisfied(later)
+                assert history.get(job_key)["next_attempt_ms"] == later
+        radar.server_now = lambda: later
+        await worker.async_work(lambda: later)
+        outcome = history.get(head_key)
+        assert outcome["available_at_ms"] == later and outcome["revision"] == 1
+        assert store.get_runtime("analytics_progress:outcome")["admitted_total"] == admitted
+        if arrival == "missing":
+            assert outcome["state"] == "INCOMPLETE"
+            assert history.get(warning_key)["state"] == "INCOMPLETE"
+        else:
+            assert outcome["state"] == "COMPLETE" and later - due < 60000
+            assert history.get(job_key) is None and history.get(warning_key) is None
+    finally:
+        await radar.close()

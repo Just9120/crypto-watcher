@@ -8,7 +8,7 @@ import time
 from dataclasses import asdict
 from typing import Any, Callable
 
-from .config import OwnerSettings
+from .config import CLOSED_CANDLE_GRACE_MS, OwnerSettings
 from .events import PREFIX, History, identity
 from .sources import Candle, Sources
 from .storage import StateError, Store, encode, json_payload
@@ -489,6 +489,27 @@ class OutcomeWorker:
                 locally_ready = locally_ready and gap_reason is None
                 if gap_reason:
                     reason = gap_reason
+        if (
+            result["state"] == "INCOMPLETE"
+            and job["state"] == "PENDING"
+            and self.request_gap is not None
+            and reason in (None, "REFERENCED_RECOVERY_PENDING")
+            and type(end := result.get("window_end_ms")) is int
+            and result["missing_ranges"] == [(end - MINUTE, end)]
+            and 0 <= now_ms - end < CLOSED_CANDLE_GRACE_MS
+        ):
+            # The source can still arrive within its normal freshness window.
+            # Its recovery was queued above. Keep the same admitted job and
+            # deadline while waiting briefly for the exact final minute.
+            with self.store.db:
+                self.history.delete(job["pending_key"])
+                job["next_attempt_ms"] = (
+                    now_ms if locally_ready else min(now_ms + 5000, end + CLOSED_CANDLE_GRACE_MS)
+                )
+                job["pending_key"] = pending_key(job["next_attempt_ms"], job["outcome_id"])
+                self.history.put(job["pending_key"], binding)
+                self.history.put("outcome-job:" + job["outcome_id"], job)
+            return
         if reason:
             result["recovery_reason"] = reason
         result.update(
