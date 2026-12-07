@@ -99,3 +99,27 @@ async def test_contiguous_bounded_bootstrap_keeps_short_calculation_request(stor
         assert not radar.sources.blocked and not radar.sources.live
     finally:
         await radar.close()
+
+
+async def test_bounded_reactivation_fills_a_distant_window_in_one_request(store):
+    radar, stream, _ = prepare(store, "3m", gap=False)
+    delta = 100 * 180_000
+    old_rows = [[row[0] - delta, *row[1:]] for row in history("3m", 77)]
+    old_candles = [Candle.parse(row, "3m", "rest", NOW, NOW) for row in old_rows]
+    stream = stream.replace("METISUSDT", "LITUSDT")
+    radar.tickers["linear/LITUSDT"] = {"turnover24h": "1000000", "lastPrice": "106"}
+    Sources(store).put(stream, old_candles, recovery=True)
+    radar.streams.add(stream)
+
+    async def response(path, params):
+        return {"time": NOW, "result": {"list": history("3m", params["limit"])}}
+
+    radar._get = AsyncMock(side_effect=response)
+    try:
+        await radar.backfill(stream)
+        assert radar._get.call_args.args[1]["limit"] == WINDOW_SIZE + 2
+        assert radar.restore_current_window(stream)
+        assert stream not in radar.sources.blocked and stream not in radar._history
+        assert not radar.sources.live
+    finally:
+        await radar.close()
