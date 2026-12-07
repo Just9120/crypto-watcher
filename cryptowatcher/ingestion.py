@@ -9,6 +9,7 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any, Iterator
 
 import httpx
@@ -46,6 +47,8 @@ CLOSE_REPAIR_DELAY_MS = 15_000
 CLOSE_REPAIR_LIMIT = 4
 ROTATION_CLOSE_GRACE_MS = 8_000
 ROTATION_CUTOFF_MS = 25_000
+MAX_PREPARED_ROTATION_SOCKETS = 2
+ROTATION_ACK_SECONDS = 6
 ObservationCallback = Callable[[str, list[Candle], float, float, int, bool], None]
 
 
@@ -110,6 +113,13 @@ def _subscription_groups(
     return groups
 
 
+@dataclass
+class _RotationSocket:
+    ready: asyncio.Event = field(default_factory=asyncio.Event)
+    activate: asyncio.Event = field(default_factory=asyncio.Event)
+    diagnostics: dict[str, Any] = field(default_factory=dict)
+
+
 class BybitRadar(BybitREST):
     def __init__(
         self,
@@ -137,6 +147,7 @@ class BybitRadar(BybitREST):
         self._tasks: list[asyncio.Task[Any]] = []
         self._sessions: dict[str, asyncio.Task[Any]] = {}
         self._groups: dict[str, tuple[str, ...]] = {}
+        self._retiring_sessions: set[asyncio.Task[Any]] = set()
         self._work_ready = asyncio.Event()
         self._pending: dict[str, tuple[int, int]] = {}
         self._close_repairs: dict[str, int] = {}
@@ -269,12 +280,13 @@ class BybitRadar(BybitREST):
         self._tasks += [asyncio.create_task(self._worker(), name=f"ingestion:recovery:{i}") for i in range(4)]
 
     async def close(self) -> None:
-        tasks = [*self._tasks, *self._sessions.values()]
+        tasks = [*self._tasks, *self._sessions.values(), *self._retiring_sessions]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
         self._sessions.clear()
+        self._retiring_sessions.clear()
         self._groups.clear()
         self._started = False
         await super().close()
@@ -503,28 +515,15 @@ class BybitRadar(BybitREST):
             new_groups = self._groups
             changed_groups.clear()
             followed = self._scope_followed
-        self._scope_revision = scope_revision
-        if not changed_groups and new_streams == self.streams and self.scope_synced():
-            self._scope_followed = followed
-            return
         removed = self.streams - new_streams
         added = new_streams - self.streams
-        self.streams = new_streams
-        self._recovered_buckets.intersection_update(self.recovery_bucket(stream) for stream in new_streams)
-        for stream in removed:
-            self.sources.remove_window(stream)
-            self._pending.pop(stream, None)
-            self._history.pop(stream, None)
-            self._history_errors.pop(stream, None)
+        pending_gaps = {}
         for index, stream in enumerate(added):
             saved = self.store.get_runtime(f"source:v1:gap:{stream}", {})
             if saved.get("state") == "PENDING":
-                self._history[stream] = saved
+                pending_gaps[stream] = saved
             if index % 32 == 31:
                 await asyncio.sleep(0)
-        # Recovery/closed WS observations load each bounded window on demand. Loading
-        # every stored candle here blocks subscriptions and the event loop at restart.
-        # Each market gets early bootstrap slots; no market waits for the other's entire universe.
         by_market = {
             m: sorted(
                 [s for s in added if s.startswith(m + "/")],
@@ -532,6 +531,38 @@ class BybitRadar(BybitREST):
             )
             for m in ("spot", "linear")
         }
+        prepared = None
+        if (
+            self._started
+            and changed_groups
+            and len(changed_groups) <= MAX_PREPARED_ROTATION_SOCKETS
+            and scope_revision is not None
+            and scope_revision == self._scope_revision
+            and self.scope_synced()
+            and all(self._subscription_ready(name) for name in self._groups)
+        ):
+            if self._retiring_sessions:
+                self._scope_deferred = True
+                return
+            prepared = await self._prepare_rotation(new_groups, changed_groups, scope_revision)
+            if prepared is None:
+                self._scope_deferred = True
+                return
+        self._scope_revision = scope_revision
+        if not changed_groups and new_streams == self.streams and self.scope_synced():
+            self._scope_followed = followed
+            return
+        self.streams = new_streams
+        self._recovered_buckets.intersection_update(self.recovery_bucket(stream) for stream in new_streams)
+        for stream in removed:
+            self.sources.remove_window(stream)
+            self._pending.pop(stream, None)
+            self._history.pop(stream, None)
+            self._history_errors.pop(stream, None)
+        self._history.update(pending_gaps)
+        # Recovery/closed WS observations load each bounded window on demand. Loading
+        # every stored candle here blocks subscriptions and the event loop at restart.
+        # Each market gets early bootstrap slots; no market waits for the other's entire universe.
         for index in range(max(map(len, by_market.values()), default=0)):
             for market in by_market:
                 if index < len(by_market[market]):
@@ -545,6 +576,21 @@ class BybitRadar(BybitREST):
             or self._sessions[name].cancelling()
         }
         old_sessions = [self._sessions[name] for name in changed if name in self._sessions]
+        if prepared is not None:
+            for name in changed:
+                self._sessions.pop(name, None)
+                self.connections.pop(name, None)
+            for name, (task, socket) in prepared.items():
+                self._sessions[name] = task
+                self.connections[name] = socket.diagnostics
+                socket.activate.set()
+            self._groups = new_groups
+            self._scope_followed = followed
+            for task in old_sessions:
+                self._retiring_sessions.add(task)
+                task.add_done_callback(self._retiring_sessions.discard)
+                task.cancel()
+            return
         for task in old_sessions:
             task.cancel()
         if old_sessions:
@@ -568,6 +614,43 @@ class BybitRadar(BybitREST):
                 )
         self._groups = new_groups
         self._scope_followed = followed
+
+    async def _prepare_rotation(
+        self, groups: dict[str, tuple[str, ...]], changed: set[str], revision: int
+    ) -> dict[str, tuple[asyncio.Task[None], _RotationSocket]] | None:
+        """Keep the current owners until all prepared sockets acknowledge their new scope."""
+        sockets: dict[str, tuple[asyncio.Task[None], _RotationSocket]] = {}
+        for name in changed.intersection(groups):
+            socket = _RotationSocket()
+            sockets[name] = (
+                asyncio.create_task(
+                    self._session(name, name.split(":")[0], list(groups[name]), rotation=socket),
+                    name="ingestion:ws:" + name,
+                ),
+                socket,
+            )
+        ready = False
+        try:
+            async with asyncio.timeout(ROTATION_ACK_SECONDS):
+                await asyncio.gather(*(socket.ready.wait() for _, socket in sockets.values()))
+            ready = (
+                self.store.snapshot().revision == revision
+                and self.scope_synced()
+                and all(self._subscription_ready(name) for name in self._groups)
+                and ROTATION_CLOSE_GRACE_MS <= self.server_now() % 60_000 < ROTATION_CUTOFF_MS
+                and all(
+                    not task.done() and socket.diagnostics.get("state") == "CONNECTED"
+                    for task, socket in sockets.values()
+                )
+            )
+            return sockets if ready else None
+        except TimeoutError:
+            return None
+        finally:
+            if not ready:
+                for task, _ in sockets.values():
+                    task.cancel()
+                await asyncio.gather(*(task for task, _ in sockets.values()), return_exceptions=True)
 
     def _subscription_ready(self, name: str) -> bool:
         task = self._sessions.get(name)
@@ -622,8 +705,10 @@ class BybitRadar(BybitREST):
         now = self.server_now()
         for stream, close in tuple(self._close_repairs.items()):
             step = int(stream.rsplit("/", 1)[1][:-1]) * 60_000
-            if stream not in self.streams or now >= close + step:
+            if stream not in self.streams:
                 self._close_repairs.pop(stream)
+            elif now > close + step:
+                self.archive_close_repair(stream, close, step)
         slots = CLOSE_REPAIR_LIMIT - sum(
             stream in self._pending or stream in self._working for stream in self._close_repairs
         )
@@ -687,9 +772,17 @@ class BybitRadar(BybitREST):
         candle = Candle.parse(rows[0], tf, "rest", int(time.time() * 1000), clock)
         if candle.start != start:
             raise MarketError("invalid_close_repair_boundary")
+        # A historical event with this candle's identity would consume a later
+        # eligible WebSocket observation. Preserve the closed input now and
+        # publish it as history only after the live slot has passed.
         self.sources.put(stream, [candle])
-        self.publish_observation(stream, live=False, through=candle.start)
         return True
+
+    def archive_close_repair(self, stream: str, close: int, step: int) -> None:
+        candle = self.sources.windows.get(stream, {}).get(close - step)
+        if candle is not None and candle.source == "rest":
+            self.publish_observation(stream, live=False, through=candle.start)
+        self._close_repairs.pop(stream, None)
 
     async def _configuration_loop(self) -> None:
         # A REST request/backoff must not delay an explicit owner scope change.
@@ -1031,6 +1124,9 @@ class BybitRadar(BybitREST):
                     raise MarketError("candle_end_mismatch")
                 fresh = 0 <= self.server_now() - candle.end <= candle.step
                 self.sources.load(stream)
+                repair = self._close_repairs.get(stream)
+                if repair is not None and candle.start >= repair:
+                    self.archive_close_repair(stream, repair, candle.step)
                 previous_end = max((c.end for c in self.sources.windows[stream].values()), default=0)
                 if previous_end and candle.start > previous_end:
                     self.record_gap(stream, previous_end, candle.start - 1)
@@ -1099,7 +1195,15 @@ class BybitRadar(BybitREST):
         finally:
             await websocket.close()
 
-    async def _receive_messages(self, websocket: Any, name: str, market: str, allowed: set[str]) -> None:
+    async def _receive_messages(
+        self,
+        websocket: Any,
+        name: str,
+        market: str,
+        allowed: set[str],
+        diagnostics: dict[str, Any] | None = None,
+    ) -> None:
+        connection = self.connections[name] if diagnostics is None else diagnostics
         started, processed = time.monotonic(), 0
         while True:
             async with asyncio.timeout(65):
@@ -1145,7 +1249,7 @@ class BybitRadar(BybitREST):
             for frame, at_ms in batch:
                 self.accept_message(market, frame, allowed, received_ms=at_ms)
                 last_accepted_ms = max(last_accepted_ms, at_ms)
-                self.connections[name]["last_received_ms"] = last_accepted_ms
+                connection["last_received_ms"] = last_accepted_ms
                 processed += 1
                 if processed >= 16 or time.monotonic() - started >= 0.005:
                     await asyncio.sleep(0)
@@ -1153,17 +1257,25 @@ class BybitRadar(BybitREST):
             if receive_error is not None:
                 raise receive_error
 
-    async def _session(self, name: str, market: str, streams: list[str]) -> None:
+    async def _session(
+        self, name: str, market: str, streams: list[str], *, rotation: _RotationSocket | None = None
+    ) -> None:
         allowed = set(streams)
         backoff = 1.0
         while True:
-            self.connections[name] = {
+            connection: dict[str, Any] = {
                 "state": "CONNECTING",
                 "phase": "CONNECT",
                 "market": market,
                 "requested": len(streams),
                 "acknowledged": 0,
             }
+            preparing = rotation is not None and not rotation.activate.is_set()
+            if preparing:
+                assert rotation is not None
+                rotation.diagnostics = connection
+            else:
+                self.connections[name] = connection
             try:
                 async with self.connector(
                     f"wss://stream.bybit.com/v5/public/{market}",
@@ -1175,26 +1287,27 @@ class BybitRadar(BybitREST):
                 ) as websocket:
                     ping = asyncio.create_task(self._ping(websocket))
                     try:
-                        self.connections[name]["phase"] = "RECOVERY"
-                        for stream in streams:
-                            self.sources.live.pop(stream, None)
-                            window = self.sources.windows.get(stream, {})
-                            latest_end = max((c.end for c in window.values()), default=0)
-                            step = int(stream.rsplit("/", 1)[1][:-1]) * 60_000
-                            current = latest_end and latest_end == (self.server_now() // step) * step
-                            if current and self.sources.blocked.get(stream) == "stream_disconnected":
-                                self.sources.blocked.pop(stream)
-                            if (
-                                not current or stream in self.sources.blocked
-                            ) and stream not in self._pending:
-                                self.request_recovery(stream, 0)
+                        connection["phase"] = "RECOVERY"
+                        if not preparing:
+                            for stream in streams:
+                                self.sources.live.pop(stream, None)
+                                window = self.sources.windows.get(stream, {})
+                                latest_end = max((c.end for c in window.values()), default=0)
+                                step = int(stream.rsplit("/", 1)[1][:-1]) * 60_000
+                                current = latest_end and latest_end == (self.server_now() // step) * step
+                                if current and self.sources.blocked.get(stream) == "stream_disconnected":
+                                    self.sources.blocked.pop(stream)
+                                if (
+                                    not current or stream in self.sources.blocked
+                                ) and stream not in self._pending:
+                                    self.request_recovery(stream, 0)
                         batch_size = 10 if market == "spot" else 100
                         deferred: list[tuple[dict[str, Any], int]] = []
                         deferred_bytes = 0
                         for offset in range(0, len(streams), batch_size):
                             batch = streams[offset : offset + batch_size]
                             request_id = f"cw{offset}"
-                            self.connections[name]["phase"] = "SUBSCRIBE_SEND"
+                            connection["phase"] = "SUBSCRIBE_SEND"
                             await websocket.send(
                                 json.dumps(
                                     {
@@ -1206,7 +1319,7 @@ class BybitRadar(BybitREST):
                             )
                             deadline = time.monotonic() + 15
                             started, processed = time.monotonic(), 0
-                            self.connections[name]["phase"] = "SUBSCRIBE_ACK"
+                            connection["phase"] = "SUBSCRIBE_ACK"
                             while True:
                                 remaining = deadline - time.monotonic()
                                 if remaining <= 0:
@@ -1220,8 +1333,9 @@ class BybitRadar(BybitREST):
                                 parts = str(message.get("topic", "")).split(".")
                                 if len(parts) == 3 and parts[0] == "kline":
                                     stream = f"{market}/{parts[2]}/{parts[1]}m"
-                                    if stream in allowed and stream in self.streams:
-                                        self.observe_clock(message["ts"])
+                                    if stream in allowed and (preparing or stream in self.streams):
+                                        if not preparing:
+                                            self.observe_clock(message["ts"])
                                         if any(row.get("confirm") is True for row in message.get("data", [])):
                                             size = (
                                                 len(raw.encode("utf-8")) if isinstance(raw, str) else len(raw)
@@ -1230,10 +1344,12 @@ class BybitRadar(BybitREST):
                                                 len(deferred) >= SUBSCRIPTION_BUFFER_MESSAGES
                                                 or deferred_bytes + size > SUBSCRIPTION_BUFFER_BYTES
                                             ):
+                                                if preparing:
+                                                    raise MarketError("rotation_subscription_buffer_overflow")
                                                 self.sources.blocked[stream] = "subscription_buffer_overflow"
                                                 self.sources.live.pop(stream, None)
                                                 self.request_recovery(stream, 0)
-                                                self.connections[name]["buffer_overflows"] = (
+                                                connection["buffer_overflows"] = (
                                                     self.connections[name].get("buffer_overflows", 0) + 1
                                                 )
                                             else:
@@ -1242,31 +1358,37 @@ class BybitRadar(BybitREST):
                                 if message.get("op") == "subscribe" and message.get("req_id") == request_id:
                                     if message.get("success") is not True:
                                         raise MarketError("subscription_rejected")
-                                    self.connections[name]["acknowledged"] += len(batch)
+                                    connection["acknowledged"] += len(batch)
                                     break
                                 processed += 1
                                 if processed >= 16 or time.monotonic() - started >= 0.005:
                                     await asyncio.sleep(0)
                                     started, processed = time.monotonic(), 0
-                        self.connections[name]["state"] = "CONNECTED"
-                        self.connections[name]["phase"] = "DEFERRED"
+                        connection["state"] = "CONNECTED"
+                        if preparing:
+                            assert rotation is not None
+                            connection["phase"] = "PREPARED"
+                            rotation.ready.set()
+                            await rotation.activate.wait()
+                        connection["phase"] = "DEFERRED"
                         backoff = 1.0
                         for message, received_ms in deferred:
                             self.accept_message(market, message, allowed, received_ms=received_ms)
                             await asyncio.sleep(0)
                         deferred.clear()
-                        self.connections[name]["phase"] = "RECEIVE"
-                        await self._receive_messages(websocket, name, market, allowed)
+                        connection["phase"] = "RECEIVE"
+                        await self._receive_messages(websocket, name, market, allowed, connection)
                     finally:
                         ping.cancel()
                         await asyncio.gather(ping, return_exceptions=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.connections[name]["state"] = "RECONNECTING"
-                self.connections[name]["reason"] = (
-                    str(exc) if isinstance(exc, MarketError) else type(exc).__name__
-                )
+                connection["state"] = "RECONNECTING"
+                connection["reason"] = str(exc) if isinstance(exc, MarketError) else type(exc).__name__
+                if rotation is not None and not rotation.activate.is_set():
+                    rotation.ready.set()
+                    return
                 for stream in streams:
                     if stream not in self.streams:
                         continue

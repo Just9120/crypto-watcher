@@ -768,16 +768,16 @@ async def test_missing_close_is_recovered_before_the_next_ws_bar(radar, tf, monk
     assert radar.confirmed_source_diagnostic(close + 30_001)["late_streams"] == 0 or all(
         item["stream"] != stream for item in radar.confirmed_source_diagnostic(close + 30_001)["samples"]
     )
-    assert radar.on_observation.call_args.args[-1] is False
+    radar.on_observation.assert_not_called()
     assert stream not in radar.sources.live
 
     radar.accept_message("spot", ws, radar.streams)
     assert radar.sources.live[stream] == NOW
     assert radar.sources.windows[stream][NOW].source == "rest"
     assert radar.on_observation.call_args.args[-1] is True
-    assert radar.on_observation.call_count == 2
+    radar.on_observation.assert_called_once()
     radar.accept_message("spot", ws, radar.streams)
-    assert radar.on_observation.call_count == 2
+    radar.on_observation.assert_called_once()
 
 
 def test_missing_close_repairs_share_a_bounded_queue_without_retry_fanout(radar, monkeypatch):
@@ -798,6 +798,58 @@ def test_missing_close_repairs_share_a_bounded_queue_without_retry_fanout(radar,
     assert already_due not in radar._close_repairs and first[already_due][0] == -1
     radar.queue_missing_closes()
     assert radar._pending == first
+
+
+async def test_missing_current_rest_does_not_consume_the_real_ws_alert(radar, infrastructure, monkeypatch):
+    stream = "spot/BTCUSDT/1m"
+    close = NOW + 60_000
+    clock = close + 18_000
+    monkeypatch.setattr(radar, "server_now", lambda: clock)
+    Controller(infrastructure, radar.store, radar)
+    saved = History(radar.store)
+    radar.queue_missing_closes()
+    row = message()["data"][0]
+    radar._get = AsyncMock(
+        return_value={
+            "time": clock,
+            "result": {
+                "list": [[row[k] for k in ("start", "open", "high", "low", "close", "volume", "turnover")]]
+            },
+        }
+    )
+    assert await radar.repair_missing_close(stream, close)
+    assert not saved.events() and not saved.items("pending:")
+    radar.accept_message("spot", message(), radar.streams)
+    assert saved.events() and all(event["live"] for event in saved.events())
+    assert saved.items("pending:telegram:")
+    count = len(saved.events())
+    radar.accept_message("spot", message(), radar.streams)
+    assert len(saved.events()) == count
+
+
+async def test_missing_close_without_a_ws_receipt_enters_history_after_live_window(radar, monkeypatch):
+    stream = "spot/BTCUSDT/1m"
+    close = NOW + 60_000
+    clock = close + 18_000
+    monkeypatch.setattr(radar, "server_now", lambda: clock)
+    radar.on_observation = Mock()
+    radar.queue_missing_closes()
+    row = message()["data"][0]
+    radar._get = AsyncMock(
+        return_value={
+            "time": clock,
+            "result": {
+                "list": [[row[k] for k in ("start", "open", "high", "low", "close", "volume", "turnover")]]
+            },
+        }
+    )
+    assert await radar.repair_missing_close(stream, close)
+    radar.on_observation.assert_not_called()
+    clock = close + 60_001
+    radar.queue_missing_closes()
+    assert stream not in radar._close_repairs
+    radar.on_observation.assert_called_once()
+    assert radar.on_observation.call_args.args[-1] is False
 
 
 async def test_missing_close_repair_yields_to_a_ws_receipt_during_rest(radar, monkeypatch):
@@ -976,6 +1028,65 @@ class Socket:
 
     async def __aexit__(self, *_):
         self.closed = True
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_planned_rotation_keeps_active_topics_until_replacement_ack(store, monkeypatch, rejected):
+    radar = BybitRadar(store)
+    btc, _ = classify("spot", metadata(symbol="BTCUSDT"))
+    link, _ = classify("spot", metadata(symbol="LINKUSDT"))
+    radar.instruments[btc.key] = btc
+    radar.tickers[btc.key] = {"turnover24h": "2000000", "lastPrice": "100"}
+    mark = ingestion.time.monotonic()
+    radar.metadata_at = {"spot": mark, "linear": mark}
+    radar.tickers_at = {"spot": mark, "linear": mark}
+    monkeypatch.setattr(radar, "server_now", lambda: NOW + 12_000)
+    radar._started = True
+    subscribed = asyncio.Event()
+    release = asyncio.Event()
+    old = Socket()
+
+    class SlowAck(Socket):
+        async def send(self, raw):
+            payload = json.loads(raw)
+            if payload["op"] == "subscribe":
+                subscribed.set()
+                await release.wait()
+            await super().send(raw)
+
+    standby = SlowAck(rejected=rejected)
+    sockets = iter((old, standby))
+    radar.connector = lambda *args, **kwargs: next(sockets)
+    transition = None
+    try:
+        await radar.reconcile(store.snapshot().settings)
+        await wait_condition(lambda: radar._subscription_ready("spot:0"))
+        active = set(radar.streams)
+        previous_task = radar._sessions["spot:0"]
+        radar.instruments[link.key] = link
+        radar.tickers[link.key] = {"turnover24h": "2000000", "lastPrice": "100"}
+        transition = asyncio.create_task(radar.reconcile(store.snapshot().settings))
+        await asyncio.wait_for(subscribed.wait(), 1)
+        assert radar.scope_synced()
+        assert radar.streams == active and radar._sessions["spot:0"] is previous_task
+        assert radar.connections["spot:0"]["acknowledged"] == len(active)
+        assert not old.closed
+        release.set()
+        await asyncio.wait_for(transition, 1)
+        assert radar.scope_synced()
+        if rejected:
+            assert radar.streams == active and radar._sessions["spot:0"] is previous_task
+            assert not old.closed and standby.closed
+        else:
+            assert radar._sessions["spot:0"] is not previous_task
+            assert radar.connections["spot:0"]["acknowledged"] == len(radar.streams)
+            assert "spot/LINKUSDT/5m" in radar.streams
+            await wait_condition(lambda: old.closed)
+    finally:
+        if transition is not None and not transition.done():
+            transition.cancel()
+            await asyncio.gather(transition, return_exceptions=True)
+        await radar.close()
 
 
 async def wait_condition(predicate):
