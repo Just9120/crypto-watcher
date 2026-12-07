@@ -2472,3 +2472,64 @@ async def test_base_scope_refresh_preserves_unchanged_topics_across_the_close(
         assert "spot/LINKUSDT/5m" not in radar.streams
     finally:
         await radar.close()
+
+
+async def test_read_ahead_deadline_does_not_report_a_live_session_as_stopping(radar, monkeypatch):
+    name = "spot:0"
+    stream = "spot/BTCUSDT/1m"
+    now = int(ingestion.time.time() * 1000)
+    radar.streams = {stream}
+    radar._groups = {name: (stream,)}
+    radar.connections = {
+        name: {
+            "state": "CONNECTED",
+            "phase": "RECEIVE",
+            "requested": 1,
+            "acknowledged": 1,
+            "last_received_ms": now,
+        },
+    }
+    deadline_reached = asyncio.Event()
+    release_read = asyncio.Event()
+    read_processed = asyncio.Event()
+    keep_reading = asyncio.Event()
+
+    class DeadlineSocket:
+        calls = 0
+
+        async def recv(self):
+            self.calls += 1
+            if self.calls == 1:
+                return json.dumps({"topic": "kline.1.BTCUSDT", "data": []})
+            if self.calls != 2:
+                return await keep_reading.wait()
+            try:
+                return await keep_reading.wait()
+            except asyncio.CancelledError:
+                deadline_reached.set()
+                await release_read.wait()
+                raise
+
+    def accept(*_, **__):
+        read_processed.set()
+
+    monkeypatch.setattr(radar, "accept_message", accept)
+    monkeypatch.setattr(ingestion, "LIVE_READ_AHEAD_SECONDS", 0.005)
+    task = asyncio.create_task(radar._receive_messages(DeadlineSocket(), name, "spot", {stream}))
+    radar._sessions[name] = task
+    try:
+        await asyncio.wait_for(deadline_reached.wait(), timeout=1)
+        assert radar.scope_synced() and radar.components_healthy()
+        assert radar._subscription_ready(name)
+        radar.persist_diagnostics()
+        persisted = radar.store.get_runtime("ingestion")
+        assert persisted["subscriptions"][name]["task_state"] == "RUNNING"
+        release_read.set()
+        await asyncio.wait_for(read_processed.wait(), timeout=1)
+        task.cancel()
+        assert not radar.scope_synced() and not radar.components_healthy()
+        assert not radar._subscription_ready(name)
+    finally:
+        release_read.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
