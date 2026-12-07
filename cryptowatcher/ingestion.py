@@ -1357,23 +1357,9 @@ class BybitRadar(BybitREST):
             received_ms = int(time.time() * 1000)
             batch = [(json.loads(raw), received_ms)]
             buffered_bytes = len(raw.encode("utf-8")) if isinstance(raw, str) else len(raw)
-            receive_error: Exception | None = None
-            # Collect frames already arriving at the same boundary before running
-            # synchronous source writes and detection. recv cancellation is safe.
-            try:
-                async with asyncio.timeout(LIVE_READ_AHEAD_SECONDS):
-                    while (
-                        len(batch) < SUBSCRIPTION_SHARD_TOPICS and buffered_bytes < SUBSCRIPTION_BUFFER_BYTES
-                    ):
-                        raw = await websocket.recv()
-                        received_ms = int(time.time() * 1000)
-                        batch.append((json.loads(raw), received_ms))
-                        buffered_bytes += len(raw.encode("utf-8")) if isinstance(raw, str) else len(raw)
-            except TimeoutError:
-                pass
-            except Exception as exc:
-                # Preserve the valid frames received before the connection failed.
-                receive_error = exc
+            # Use one child task for the batch. The expected read-ahead timeout
+            # must not cancel the owning subscription even transiently.
+            receive_error = await asyncio.create_task(self._read_ahead(websocket, batch, buffered_bytes))
 
             if len(batch) > 1:
                 followed = self.followed_instruments() if self.followed_instruments is not None else set()
@@ -1402,6 +1388,25 @@ class BybitRadar(BybitREST):
                     started, processed = time.monotonic(), 0
             if receive_error is not None:
                 raise receive_error
+
+    async def _read_ahead(
+        self, websocket: Any, batch: list[tuple[dict[str, Any], int]], buffered_bytes: int
+    ) -> Exception | None:
+        # Collect the frames arriving at the same boundary before synchronous
+        # source writes and detection. Cancelling an outstanding recv is safe.
+        try:
+            async with asyncio.timeout(LIVE_READ_AHEAD_SECONDS):
+                while len(batch) < SUBSCRIPTION_SHARD_TOPICS and buffered_bytes < SUBSCRIPTION_BUFFER_BYTES:
+                    raw = await websocket.recv()
+                    received_ms = int(time.time() * 1000)
+                    batch.append((json.loads(raw), received_ms))
+                    buffered_bytes += len(raw.encode("utf-8")) if isinstance(raw, str) else len(raw)
+        except TimeoutError:
+            pass
+        except Exception as exc:
+            # The caller still processes the valid frames received before failure.
+            return exc
+        return None
 
     async def _session(
         self, name: str, market: str, streams: list[str], *, rotation: _RotationSocket | None = None
