@@ -1815,6 +1815,7 @@ class BybitRadar(BybitREST):
                 "historical_gap_errors": self._history_errors,
                 "buffered_candles": sum(map(len, self.sources.windows.values())),
                 "market_errors": self.market_errors,
+                "rest": self.rest_diagnostics(),
                 "server_ms": self.server_now(),
                 "at": time.time(),
             },
