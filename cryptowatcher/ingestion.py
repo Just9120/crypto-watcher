@@ -557,7 +557,10 @@ class BybitRadar(BybitREST):
         rotation_now = self.server_now()
         minute_ms = rotation_now % 60_000
         retiring = self._groups.keys() & changed_groups
-        self._scope_deferred = bool(
+        repair_existing = planned and (
+            not self.scope_synced() or not all(self._subscription_ready(name) for name in self._groups)
+        )
+        self._scope_deferred = repair_existing or bool(
             rotation_now > 0
             and (retiring or planned)
             and scope_revision is not None
@@ -571,7 +574,6 @@ class BybitRadar(BybitREST):
             )
             and (
                 not ROTATION_CLOSE_GRACE_MS <= minute_ms < ROTATION_CUTOFF_MS
-                or (planned and not all(self._subscription_ready(name) for name in self._groups))
                 or any(
                     self._waiting_for_current_close(stream, rotation_now)
                     for name in retiring
@@ -588,8 +590,8 @@ class BybitRadar(BybitREST):
                 return
             # Repair tasks for the current scope. An unrelated failed socket
             # must not bring forward a planned rotation of healthy groups.
-            new_streams = self.streams
             new_groups = self._groups
+            new_streams = {stream for group in new_groups.values() for stream in group}
             changed_groups.clear()
             followed = self._scope_followed
         removed = self.streams - new_streams
@@ -610,16 +612,15 @@ class BybitRadar(BybitREST):
         }
         prepared = None
         rotation_windows = None
-        if (
-            planned
-            and changed_groups
-            and len(changed_groups) <= MAX_PREPARED_ROTATION_SOCKETS
-            and scope_revision is not None
-            and scope_revision == self._scope_revision
-            and self.scope_synced()
-            and all(self._subscription_ready(name) for name in self._groups)
-        ):
-            if self._retiring_sessions:
+        if planned and changed_groups:
+            if (
+                len(changed_groups) > MAX_PREPARED_ROTATION_SOCKETS
+                or scope_revision is None
+                or scope_revision != self._scope_revision
+                or not self.scope_synced()
+                or not all(self._subscription_ready(name) for name in self._groups)
+                or self._retiring_sessions
+            ):
                 self._scope_deferred = True
                 return
             if self.store.bounded and added:
@@ -829,6 +830,14 @@ class BybitRadar(BybitREST):
             self.persist_diagnostics()
             await asyncio.sleep(MANAGER_INTERVAL_SECONDS)
 
+    def _close_repair_ready(self, stream: str) -> bool:
+        blocked = self.sources.blocked.get(stream)
+        if blocked is None:
+            return True
+        return blocked in ("stream_disconnected", "rest_recovery_failed") and any(
+            stream in topics and self._subscription_ready(name) for name, topics in self._groups.items()
+        )
+
     def queue_missing_closes(self) -> None:
         """Recover a missed close even if the healthy socket sends no gap marker yet."""
         now = self.server_now()
@@ -845,7 +854,7 @@ class BybitRadar(BybitREST):
             return
         candidates = []
         for stream in self.streams:
-            if stream in self._pending or stream in self._working or stream in self.sources.blocked:
+            if stream in self._pending or stream in self._working or not self._close_repair_ready(stream):
                 continue
             window = self.sources.windows.get(stream)
             if not window:
@@ -865,7 +874,7 @@ class BybitRadar(BybitREST):
         step = int(tf[:-1]) * 60_000
         start = close - step
         window = self.sources.windows.get(stream, {})
-        if not close <= self.server_now() < close + step or stream in self.sources.blocked:
+        if not close <= self.server_now() < close + step or not self._close_repair_ready(stream):
             return False
         if start in window:
             return True
@@ -885,7 +894,7 @@ class BybitRadar(BybitREST):
         current = self.sources.windows.get(stream)
         if (
             stream not in self.streams
-            or stream in self.sources.blocked
+            or not self._close_repair_ready(stream)
             or current is None
             or start in current
             or start - step not in current
@@ -904,8 +913,8 @@ class BybitRadar(BybitREST):
         # A historical event with this candle's identity would consume a later
         # eligible WebSocket observation. Preserve the closed input now and
         # publish it as history only after the live slot has passed.
-        self.sources.put(stream, [candle])
-        return True
+        self.sources.put(stream, [candle], recovery=stream in self.sources.blocked)
+        return stream not in self.sources.blocked
 
     def archive_close_repair(self, stream: str, close: int, step: int) -> None:
         candle = self.sources.windows.get(stream, {}).get(close - step)
@@ -1527,6 +1536,8 @@ class BybitRadar(BybitREST):
                 if rotation is not None and not rotation.activate.is_set():
                     rotation.ready.set()
                     return
+                if self.connections.get(name) is not connection:
+                    return  # A retired socket cannot block the current owner's streams.
                 for stream in streams:
                     if stream not in self.streams:
                         continue

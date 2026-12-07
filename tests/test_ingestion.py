@@ -780,6 +780,50 @@ async def test_missing_close_is_recovered_before_the_next_ws_bar(radar, tf, monk
     radar.on_observation.assert_called_once()
 
 
+@pytest.mark.parametrize("reason", ["stream_disconnected", "rest_recovery_failed"])
+async def test_disconnected_close_is_recovered_once_the_new_socket_is_acknowledged(
+    radar, monkeypatch, reason
+):
+    stream = "spot/BTCUSDT/5m"
+    close = NOW + 300_000
+    clock = close + 18_000
+    monkeypatch.setattr(radar, "server_now", lambda: clock)
+    ready = [False]
+    radar._groups = {"spot:0": (stream,)}
+    monkeypatch.setattr(radar, "_subscription_ready", lambda _name: ready[0])
+    radar.sources.blocked[stream] = reason
+    radar.on_observation = Mock()
+
+    radar.queue_missing_closes()
+    assert stream not in radar._pending
+    ready[0] = True
+    radar.queue_missing_closes()
+    assert radar._pending[stream][0] == 0 and radar._close_repairs[stream] == close
+
+    ws = message("5m")
+    row = ws["data"][0]
+    radar._get = AsyncMock(
+        return_value={
+            "time": clock,
+            "result": {
+                "list": [
+                    [row[key] for key in ("start", "open", "high", "low", "close", "volume", "turnover")]
+                ]
+            },
+        }
+    )
+    assert await radar.repair_missing_close(stream, close)
+    radar._get.assert_awaited_once()
+    assert stream not in radar.sources.blocked
+    assert radar.sources.windows[stream][NOW].source == "rest"
+    radar.on_observation.assert_not_called()
+
+    radar.accept_message("spot", ws, radar.streams)
+    radar.accept_message("spot", ws, radar.streams)
+    radar.on_observation.assert_called_once()
+    assert radar.on_observation.call_args.args[-1] is True
+
+
 def test_missing_close_repairs_share_a_bounded_queue_without_retry_fanout(radar, monkeypatch):
     original = radar.sources.windows["spot/BTCUSDT/1m"]
     streams = {f"spot/TEST{i}USDT/1m" for i in range(8)}
@@ -1286,6 +1330,72 @@ async def test_linked_scope_rotation_keeps_existing_topic_owners_when_three_sock
         assert "spot/BUSDT/1m" in radar._groups["spot:0"]
         assert "spot/CUSDT/1m" in radar._groups["spot:1"]
         assert sum(len(group) for group in radar._groups.values()) == len(radar.streams)
+    finally:
+        await radar.close()
+
+
+async def test_retired_socket_does_not_block_the_replacement_owner(store):
+    class RetiringSocket(Socket):
+        async def recv(self):
+            raw = await super().recv()
+            if raw == "fixture disconnect":
+                raise ConnectionError("fixture disconnect after ownership changed")
+            return raw
+
+    old = RetiringSocket()
+    radar = BybitRadar(store, connector=lambda *args, **kwargs: old)
+    instrument, _ = classify("spot", metadata(symbol="BTCUSDT"))
+    radar.instruments[instrument.key] = instrument
+    radar.tickers[instrument.key] = {"turnover24h": "2000000", "lastPrice": "100"}
+    try:
+        await radar.reconcile(store.snapshot().settings)
+        await wait_condition(lambda: radar._subscription_ready("spot:0"))
+        task = radar._sessions["spot:0"]
+        retiring = radar.connections["spot:0"]
+        radar.connections["spot:0"] = dict(retiring)
+        await old.messages.put("fixture disconnect")
+        await wait_condition(lambda: task.done() or retiring["state"] == "RECONNECTING")
+        assert task.done()
+        assert not radar.sources.blocked
+        assert radar.connections["spot:0"]["state"] == "CONNECTED"
+    finally:
+        await radar.close()
+
+
+async def test_planned_scope_repairs_the_existing_socket_before_applying_new_topics(store, monkeypatch):
+    radar = BybitRadar(store, connector=lambda *args, **kwargs: Socket())
+    radar._started = True
+    tick_at = ingestion.time.monotonic()
+    radar.metadata_at = radar.tickers_at = {"spot": tick_at, "linear": tick_at}
+    monkeypatch.setattr(radar, "server_now", lambda: NOW + 12_000)
+    for market, symbol in (("spot", "BTCUSDT"), ("linear", "BTCUSDT")):
+        item, _ = classify(market, metadata(symbol=symbol, market=market))
+        radar.instruments[item.key] = item
+        radar.tickers[item.key] = {"turnover24h": "2000000", "lastPrice": "100"}
+    settings = store.snapshot().settings
+    try:
+        await radar.reconcile(settings)
+        await wait_condition(lambda: all(radar._subscription_ready(name) for name in radar._groups))
+        current = set(radar.streams)
+        unaffected = radar._sessions["linear:0"]
+        failed = radar._sessions["spot:0"]
+        failed.cancel()
+        await asyncio.gather(failed, return_exceptions=True)
+
+        link, _ = classify("spot", metadata(symbol="LINKUSDT"))
+        radar.instruments[link.key] = link
+        radar.tickers[link.key] = {"turnover24h": "2000000", "lastPrice": "100"}
+        await radar.reconcile(settings)
+        await wait_condition(lambda: all(radar._subscription_ready(name) for name in radar._groups))
+        assert radar.scope_synced() and radar._scope_deferred
+        assert radar.streams == current
+        assert radar._sessions["spot:0"] is not failed
+        assert radar._sessions["linear:0"] is unaffected
+
+        await radar.reconcile(settings)
+        assert radar.scope_synced() and not radar._scope_deferred
+        assert "spot/LINKUSDT/5m" in radar.streams
+        assert radar._sessions["linear:0"] is unaffected
     finally:
         await radar.close()
 
