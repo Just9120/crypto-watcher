@@ -93,7 +93,9 @@ def _schedule(db: sqlite3.Connection, key: tuple[int, str, int], now: int, *, bl
     if not rows or len(rows) < 8 and not blocked:
         db.execute("DELETE FROM market_context_tile_pending WHERE stream=? AND kind=? AND day=?", key)
         return
-    eligible = now if len(rows) == 64 else max(now, (key[2] + 1) * DAY) if len(rows) >= 8 else None
+    eligible = None
+    if not blocked:
+        eligible = now if len(rows) >= tiles.live_tile_points(*key[:2]) else max(now, (key[2] + 1) * DAY)
     db.execute(
         "INSERT INTO market_context_tile_pending VALUES(?,?,?,?,?,?) ON CONFLICT(stream,kind,day) DO UPDATE "
         "SET eligible_at=CASE WHEN excluded.eligible_at IS NULL THEN NULL "
@@ -164,7 +166,8 @@ def _process(
         charge += cost
         selected.append(tuple(row))
         points.append(point)
-    moved = len(points) >= 8 and (len(points) == 64 or (day + 1) * DAY <= now)
+    target = 64 if initial else tiles.live_tile_points(*group[:2])
+    moved = len(points) >= 8 and (len(points) >= target or (day + 1) * DAY <= now)
     if moved:
         tiles._publish_selected(db, selected, points)
         state["points_moved"] = state.get("points_moved", 0) + len(points)

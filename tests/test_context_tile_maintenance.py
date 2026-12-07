@@ -88,6 +88,54 @@ def test_partial_progress_keeps_the_original_live_queue_age_until_the_last_chunk
     assert not maintenance.status(store.db, now + 2)["pending_work"]
 
 
+def test_minute_aligned_ticker_streams_become_eligible_at_separate_points(store):
+    setup(store, 0)
+    state = {}
+    assert tick(store, state)
+    instruments = ("spot/AAAUSDT", "spot/BBBUSDT")
+    ready = {}
+    for index in range(64):
+        now = BASE + 60_000 * index
+        store.clock_ms = lambda: now
+        with store.db:
+            for instrument in instruments:
+                stream, _, _ = save_context(store.db, "ticker", instrument, values(index))
+                ready[stream] = BASE + (tiles.live_tile_points(stream, "ticker") - 1) * 60_000
+        if now in ready.values():
+            assert maintenance.status(store.db, now)["oldest_ms"] == now
+            assert tick(store, state, now=now)
+    assert len(set(ready.values())) == len(instruments)
+    packed = dict(store.db.execute("SELECT stream,n FROM market_context_tiles"))
+    assert packed == {stream: tiles.live_tile_points(stream, "ticker") for stream in ready}
+    for instrument in instruments:
+        for index in range(64):
+            assert read_context(store.db, "ticker", instrument, values(index)["available_at_ms"]) == values(
+                index
+            )
+
+
+def test_enqueue_upgrade_preserves_due_age_and_trigger_in_an_old_database(store):
+    setup(store, 0)
+    state = {}
+    assert tick(store, state)
+    with store.db:
+        store.db.execute("DROP TRIGGER market_context_tile_enqueue")
+        store.db.execute(tiles.enqueue_guard(staggered=False))
+        for index in range(64):
+            stream, _, _ = save_context(store.db, "ticker", "spot/BTCUSDT", values(index))
+    eligible = "SELECT queued_at,eligible_at FROM market_context_tile_pending WHERE stream=?"
+    before = tuple(store.db.execute(eligible, (stream,)).fetchone())
+    assert before == (BASE, BASE)
+    tiles.install(store.db)
+    assert tuple(store.db.execute(eligible, (stream,)).fetchone()) == before
+    assert maintenance.status(store.db, BASE + 60_001)["oldest_age_ms"] == 60_001
+    assert tick(store, state, now=BASE + 60_001)
+    assert state["points_moved"] == 64
+    assert (
+        store.db.execute("SELECT n FROM market_context_tiles WHERE stream=?", (stream,)).fetchone()[0] == 64
+    )
+
+
 def test_late_interior_points_remain_hot_without_infinite_work_or_crossing_a_tile(store):
     keys, _, _ = setup(store, 8)
     tiles.publish(store.db, keys)
