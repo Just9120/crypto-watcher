@@ -21,6 +21,34 @@ FIELDS = "id,stream,kind,day,payload,leases,frozen,seal"
 META = "n,first_at,last_at,due"
 
 
+TICKER_MIN_POINTS = 52
+TICKER_PACK_SIZES = 65 - TICKER_MIN_POINTS
+
+
+def live_tile_points(stream: int, kind: str) -> int:
+    """Use different early packing points for minute-aligned ticker streams."""
+    return TICKER_MIN_POINTS + stream % TICKER_PACK_SIZES if kind == "ticker" else 64
+
+
+def enqueue_guard(*, staggered: bool) -> str:
+    target = "64"
+    if staggered:
+        target = f"(CASE WHEN NEW.kind='ticker' THEN {TICKER_MIN_POINTS}+NEW.stream%{TICKER_PACK_SIZES} ELSE 64 END)"
+    hot_count = """(SELECT count(*) FROM (SELECT at FROM market_context
+        WHERE stream=NEW.stream AND kind=NEW.kind AND at>=NEW.at/86400000*86400000
+            AND at<(NEW.at/86400000+1)*86400000 LIMIT 64))"""
+    return f"""CREATE TRIGGER market_context_tile_enqueue AFTER INSERT ON market_context
+        WHEN NEW.at>=0 AND NEW.kind IN ('instrument','ticker') BEGIN
+        INSERT INTO market_context_tile_pending(stream,kind,day,queued_at,eligible_at)
+            VALUES(NEW.stream,NEW.kind,NEW.at/86400000,cw_clock_ms(),
+                CASE WHEN {hot_count}>={target} THEN cw_clock_ms() WHEN {hot_count}>=8
+                     THEN max(cw_clock_ms(),(NEW.at/86400000+1)*86400000) ELSE NULL END)
+            ON CONFLICT(stream,kind,day) DO UPDATE SET blocked=0,
+                eligible_at=CASE WHEN eligible_at IS NULL THEN excluded.eligible_at
+                    WHEN excluded.eligible_at IS NULL THEN eligible_at ELSE min(eligible_at,excluded.eligible_at) END;
+        END"""
+
+
 def publication_guard(*, ordered: bool) -> str:
     new = ",".join("NEW." + field for field in FIELDS.split(","))
     join = "CROSS JOIN" if ordered else "JOIN"
@@ -36,28 +64,50 @@ def publication_guard(*, ordered: bool) -> str:
             END"""
 
 
-def _upgrade_publication_guard(db: sqlite3.Connection) -> None:
+def _upgrade_guards(db: sqlite3.Connection) -> None:
     def canonical(sql: str) -> str:
         return " ".join(sql.split()).rstrip(";")
 
-    desired = publication_guard(ordered=True)
-    row = db.execute(
-        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='market_context_tile_validate_insert'"
-    ).fetchone()
-    if row is not None and canonical(row[0]) == canonical(desired):
+    existing = dict(
+        db.execute(
+            "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name IN (?,?)",
+            ("market_context_tile_validate_insert", "market_context_tile_enqueue"),
+        )
+    )
+    variants = (
+        (
+            "market_context_tile_validate_insert",
+            "publication",
+            publication_guard(ordered=False),
+            publication_guard(ordered=True),
+        ),
+        (
+            "market_context_tile_enqueue",
+            "enqueue",
+            enqueue_guard(staggered=False),
+            enqueue_guard(staggered=True),
+        ),
+    )
+    upgrades = []
+    for name, label, previous, desired in variants:
+        sql = existing.get(name)
+        if sql is None or canonical(sql) not in (canonical(previous), canonical(desired)):
+            raise StateError(f"Unknown context {label} guard; database preserved")
+        if canonical(sql) == canonical(previous):
+            upgrades.append((name, label, sql, desired))
+    if not upgrades:
         return
-    if row is None or canonical(row[0]) != canonical(publication_guard(ordered=False)):
-        raise StateError("Unknown context publication guard; database preserved")
     if db.in_transaction:
-        raise StateError("Context publication guard upgrade requires an outer boundary")
+        raise StateError("Context tile guard upgrade requires an outer boundary")
     with _atomic(db):
-        current = db.execute(
-            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='market_context_tile_validate_insert'"
-        ).fetchone()
-        if current is None or current[0] != row[0]:
-            raise StateError("Stale context publication guard; database preserved")
-        db.execute("DROP TRIGGER market_context_tile_validate_insert")
-        db.execute(desired)
+        for name, label, before, desired in upgrades:
+            current = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (name,)
+            ).fetchone()
+            if current is None or current[0] != before:
+                raise StateError(f"Stale context {label} guard; database preserved")
+            db.execute(f"DROP TRIGGER {name}")
+            db.execute(desired)
 
 
 def installed(db: sqlite3.Connection) -> bool:
@@ -178,7 +228,7 @@ def install_functions(db: sqlite3.Connection, cache: Any = None) -> None:
 
 def install(db: sqlite3.Connection, cache: Any = None) -> None:
     if installed(db):
-        _upgrade_publication_guard(db)
+        _upgrade_guards(db)
         return
     marker = db.execute("SELECT value FROM market_meta WHERE key='context_integrity'").fetchone()
     if db.in_transaction or marker is None or marker[0] != "1":
@@ -251,19 +301,7 @@ def install(db: sqlite3.Connection, cache: Any = None) -> None:
             db.execute(
                 f"CREATE TRIGGER market_context_tile_count_{event} AFTER {event} ON market_context_tiles BEGIN {body} END"
             )
-        hot_count = """(SELECT count(*) FROM (SELECT at FROM market_context
-            WHERE stream=NEW.stream AND kind=NEW.kind AND at>=NEW.at/86400000*86400000
-                AND at<(NEW.at/86400000+1)*86400000 LIMIT 64))"""
-        db.execute(f"""CREATE TRIGGER market_context_tile_enqueue AFTER INSERT ON market_context
-            WHEN NEW.at>=0 AND NEW.kind IN ('instrument','ticker') BEGIN
-            INSERT INTO market_context_tile_pending(stream,kind,day,queued_at,eligible_at)
-                VALUES(NEW.stream,NEW.kind,NEW.at/86400000,cw_clock_ms(),
-                    CASE WHEN {hot_count}>=64 THEN cw_clock_ms() WHEN {hot_count}>=8
-                         THEN max(cw_clock_ms(),(NEW.at/86400000+1)*86400000) ELSE NULL END)
-                ON CONFLICT(stream,kind,day) DO UPDATE SET blocked=0,
-                    eligible_at=CASE WHEN eligible_at IS NULL THEN excluded.eligible_at
-                        WHEN excluded.eligible_at IS NULL THEN eligible_at ELSE min(eligible_at,excluded.eligible_at) END;
-            END""")
+        db.execute(enqueue_guard(staggered=True))
         for event in ("INSERT", "DELETE"):
             sql = (
                 "INSERT INTO market_counts VALUES('context_tile_pending',1,48,48,0) "
