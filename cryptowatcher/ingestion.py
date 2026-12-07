@@ -75,7 +75,7 @@ def shards(streams: list[str]) -> list[list[str]]:
 
 
 def _subscription_groups(
-    market: str, streams: set[str], previous: dict[str, tuple[str, ...]]
+    market: str, streams: set[str], previous: dict[str, tuple[str, ...]], *, compact: bool = True
 ) -> dict[str, tuple[str, ...]]:
     """Keep unaffected sockets while retaining the original count/byte bounds."""
     fresh = {f"{market}:{i}": tuple(group) for i, group in enumerate(shards(list(streams)))}
@@ -104,6 +104,8 @@ def _subscription_groups(
             while f"{market}:{index}" in groups:
                 index += 1
             groups[f"{market}:{index}"] = (stream,)
+    if not compact:
+        return groups
     # Removals can leave sparse groups. Consolidate the smallest one first;
     # never allow more sockets than the original bounded packing would use.
     while len(groups) > len(fresh):
@@ -112,6 +114,32 @@ def _subscription_groups(
         if not all(place(stream) for stream in moved):
             return fresh  # Unusual topic byte sizes may require a full repack.
     return groups
+
+
+def _group_changes(previous: dict[str, tuple[str, ...]], target: dict[str, tuple[str, ...]]) -> set[str]:
+    return {name for name in previous.keys() | target.keys() if previous.get(name) != target.get(name)}
+
+
+def _rotation_membership(
+    previous: dict[str, tuple[str, ...]], target: dict[str, tuple[str, ...]]
+) -> dict[str, tuple[str, ...]]:
+    """Keep the owner of retained topics when compaction links too many sockets."""
+    active = {stream for group in previous.values() for stream in group}
+    desired = {stream for group in target.values() for stream in group}
+    interim: dict[str, tuple[str, ...]] = {}
+    for market in ("spot", "linear"):
+        for label in (market, f"{market}:auto"):
+            old = {name: group for name, group in previous.items() if name.rsplit(":", 1)[0] == label}
+            retained = {stream for group in old.values() for stream in group if stream in desired}
+            additions = {
+                stream
+                for name, group in target.items()
+                if name.rsplit(":", 1)[0] == label
+                for stream in group
+                if stream not in active
+            }
+            interim.update(_subscription_groups(label, retained | additions, old, compact=False))
+    return interim
 
 
 def _rotation_batch(
@@ -501,11 +529,7 @@ class BybitRadar(BybitREST):
                 new_groups.update(
                     _subscription_groups(label, {s for s in layer if s.startswith(market + "/")}, previous)
                 )
-        changed_groups = {
-            name
-            for name in self._groups.keys() | new_groups.keys()
-            if self._groups.get(name) != new_groups.get(name)
-        }
+        changed_groups = _group_changes(self._groups, new_groups)
         planned = bool(
             self._started
             and self._groups
@@ -516,13 +540,20 @@ class BybitRadar(BybitREST):
         partial_rotation = False
         if planned and len(changed_groups) > MAX_PREPARED_ROTATION_SOCKETS:
             batch = _rotation_batch(self._groups, new_groups, changed_groups)
-            if batch:
+            if not batch:
+                # Socket compaction is optional. Keep the desired coverage changes
+                # while avoiding a stop-first replacement of mutually dependent groups.
+                new_groups = _rotation_membership(self._groups, new_groups)
+                changed_groups = _group_changes(self._groups, new_groups)
+                batch = _rotation_batch(self._groups, new_groups, changed_groups)
+            if batch != changed_groups:
                 partial_rotation = True
                 new_groups = {name: group for name, group in self._groups.items() if name not in batch} | {
                     name: new_groups[name] for name in batch if name in new_groups
                 }
                 new_streams = {stream for group in new_groups.values() for stream in group}
                 changed_groups = batch
+            planned = bool(changed_groups)
         rotation_now = self.server_now()
         minute_ms = rotation_now % 60_000
         retiring = self._groups.keys() & changed_groups
@@ -1465,6 +1496,7 @@ class BybitRadar(BybitREST):
                                     if message.get("success") is not True:
                                         raise MarketError("subscription_rejected")
                                     connection["acknowledged"] += len(batch)
+                                    connection["last_received_ms"] = received_ms
                                     break
                                 processed += 1
                                 if processed >= 16 or time.monotonic() - started >= 0.005:
@@ -1783,6 +1815,7 @@ class BybitRadar(BybitREST):
                 "historical_gap_errors": self._history_errors,
                 "buffered_candles": sum(map(len, self.sources.windows.values())),
                 "market_errors": self.market_errors,
+                "rest": self.rest_diagnostics(),
                 "server_ms": self.server_now(),
                 "at": time.time(),
             },

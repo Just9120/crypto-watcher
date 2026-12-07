@@ -1041,6 +1041,8 @@ async def test_planned_rotation_keeps_active_topics_until_replacement_ack(store,
     radar.metadata_at = {"spot": mark, "linear": mark}
     radar.tickers_at = {"spot": mark, "linear": mark}
     monkeypatch.setattr(radar, "server_now", lambda: NOW + 12_000)
+    wall_ms = [NOW + 12_000]
+    monkeypatch.setattr(ingestion.time, "time", lambda: wall_ms[0] / 1_000)
     radar._started = True
     subscribed = asyncio.Event()
     release = asyncio.Event()
@@ -1071,15 +1073,18 @@ async def test_planned_rotation_keeps_active_topics_until_replacement_ack(store,
         assert radar.streams == active and radar._sessions["spot:0"] is previous_task
         assert radar.connections["spot:0"]["acknowledged"] == len(active)
         assert not old.closed
+        wall_ms[0] += 500
         release.set()
         await asyncio.wait_for(transition, 1)
         assert radar.scope_synced()
         if rejected:
             assert radar.streams == active and radar._sessions["spot:0"] is previous_task
             assert not old.closed and standby.closed
+            assert radar.connections["spot:0"]["last_received_ms"] == NOW + 12_000
         else:
             assert radar._sessions["spot:0"] is not previous_task
             assert radar.connections["spot:0"]["acknowledged"] == len(radar.streams)
+            assert radar.connections["spot:0"]["last_received_ms"] == wall_ms[0]
             assert "spot/LINKUSDT/5m" in radar.streams
             await wait_condition(lambda: old.closed)
     finally:
@@ -1229,6 +1234,58 @@ async def test_simultaneous_market_and_fast_scope_changes_are_applied_in_bounded
         assert {"linear/LITUSDT/5m", "spot/LITUSDT/15m"} <= radar.streams
         assert radar._sessions["spot:0"] is before["spot:0"]
         assert all(radar._subscription_ready(name) for name in radar._groups)
+    finally:
+        await radar.close()
+
+
+async def test_linked_scope_rotation_keeps_existing_topic_owners_when_three_sockets_would_move(
+    store, monkeypatch
+):
+    initial_groups = {
+        "spot:0": ("spot/AUSDT/5m", "spot/BUSDT/1m"),
+        "spot:1": ("spot/CUSDT/1m", "spot/FUSDT/5m"),
+        "spot:auto:0": ("spot/DUSDT/1m", "spot/EUSDT/3m"),
+    }
+    desired_groups = {
+        "spot:0": ("spot/AUSDT/5m",),
+        "spot:1": ("spot/BUSDT/1m", "spot/FUSDT/5m", "spot/GUSDT/5m"),
+        "spot:auto:0": ("spot/CUSDT/1m", "spot/DUSDT/1m"),
+    }
+    groups = initial_groups
+    radar = BybitRadar(store, connector=lambda *args, **kwargs: Socket())
+    radar._started = True
+    for allocation in (initial_groups, desired_groups):
+        for group in allocation.values():
+            for stream in group:
+                radar.tickers[stream.rsplit("/", 1)[0]] = {"turnover24h": "2000000", "lastPrice": "100"}
+
+    def layers(*_):
+        return set(groups["spot:0"] + groups["spot:1"]), set(groups["spot:auto:0"])
+
+    original_packing = ingestion._subscription_groups
+
+    def packing(label, streams, previous, **options):
+        if not options.get("compact", True):
+            return original_packing(label, streams, previous, **options)
+        return {name: group for name, group in groups.items() if name.rsplit(":", 1)[0] == label}
+
+    monkeypatch.setattr(radar, "_scope_layers", layers)
+    monkeypatch.setattr(ingestion, "_subscription_groups", packing)
+    monkeypatch.setattr(radar, "server_now", lambda: NOW + 12_000)
+    settings = store.snapshot().settings
+    try:
+        await radar.reconcile(settings)
+        await wait_condition(lambda: all(radar._subscription_ready(name) for name in initial_groups))
+        before = dict(radar._sessions)
+        groups = desired_groups
+
+        await radar.reconcile(settings)
+        assert radar.scope_synced() and all(radar._subscription_ready(name) for name in radar._groups)
+        assert sum(radar._sessions.get(name) is old for name, old in before.items()) >= 1
+        assert radar.streams == {stream for group in desired_groups.values() for stream in group}
+        assert "spot/BUSDT/1m" in radar._groups["spot:0"]
+        assert "spot/CUSDT/1m" in radar._groups["spot:1"]
+        assert sum(len(group) for group in radar._groups.values()) == len(radar.streams)
     finally:
         await radar.close()
 

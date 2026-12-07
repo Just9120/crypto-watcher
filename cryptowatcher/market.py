@@ -91,40 +91,120 @@ class BybitREST:
     """G1 preserves Top100/custom scan; broad metadata/WS comes in G2A."""
 
     def __init__(self, client: httpx.AsyncClient | None = None) -> None:
-        self.client = client or httpx.AsyncClient(timeout=12, limits=httpx.Limits(max_connections=4))
+        self.client = client if client is not None else self._open_client()
         self._owned = client is None
         self._concurrency = asyncio.Semaphore(4)
         self._rate_lock = asyncio.Lock()
         self._next_request = 0.0
+        self._pool_idle = asyncio.Event()
+        self._pool_idle.set()
+        self._requests_active = 0
+        self._transport_errors = 0
+        self._replace_pool = False
+        self._next_pool_replacement = 0.0
+        self._pool_replacements = 0
+        self._pool_cleanup: asyncio.Task[None] | None = None
+        self._last_rest_error: dict[str, int | str] = {}
+        self._last_rest_success_ms: int | None = None
+
+    @staticmethod
+    def _open_client() -> httpx.AsyncClient:
+        return httpx.AsyncClient(timeout=12, limits=httpx.Limits(max_connections=4))
 
     async def close(self) -> None:
         if self._owned:
-            await self.client.aclose()
+            try:
+                await self._finish_pool_cleanup()
+            finally:
+                await self.client.aclose()
+
+    async def _finish_pool_cleanup(self) -> None:
+        cleanup = self._pool_cleanup
+        if cleanup is None:
+            return
+        try:
+            await asyncio.shield(cleanup)
+        except (httpx.HTTPError, OSError) as exc:
+            self._last_rest_error = {"kind": type(exc).__name__, "at_ms": int(time.time() * 1000)}
+        finally:
+            if cleanup.done():
+                self._pool_cleanup = None
+
+    def rest_diagnostics(self) -> dict[str, Any]:
+        return {
+            "pool_replacements": self._pool_replacements,
+            "requests_active": self._requests_active,
+            "limiter_remaining_ms": max(0, int((self._next_request - time.monotonic()) * 1000)),
+            "last_error": self._last_rest_error,
+            "last_success_ms": self._last_rest_success_ms,
+        }
 
     async def _get(self, endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
         async with self._concurrency:
             async with self._rate_lock:
-                delay = self._next_request - time.monotonic()
-                if delay > 0:
+                if self._pool_cleanup is not None:
+                    await self._finish_pool_cleanup()
+                if self._replace_pool and time.monotonic() >= self._next_pool_replacement:
+                    # Only this caller can start more HTTP requests while existing ones finish.
+                    # The new pool uses the same Bybit rate and backoff deadline.
+                    await self._pool_idle.wait()
+                    previous = self.client
+                    self.client = self._open_client()
+                    self._replace_pool = False
+                    self._transport_errors = 0
+                    self._next_pool_replacement = time.monotonic() + 30
+                    self._pool_replacements += 1
+                    self._pool_cleanup = asyncio.create_task(previous.aclose())
+                    await self._finish_pool_cleanup()
+                while (delay := self._next_request - time.monotonic()) > 0:
                     await asyncio.sleep(delay)
                 self._next_request = time.monotonic() + 0.2
+                self._requests_active += 1
+                self._pool_idle.clear()
             try:
-                response = await self.client.get(f"https://api.bybit.com{endpoint}", params=params)
-                if response.status_code in (403, 429):
-                    self._next_request = max(
-                        self._next_request, time.monotonic() + (600 if response.status_code == 403 else 60)
-                    )
-                    raise MarketError("rate_limited")
-                response.raise_for_status()
-                data = response.json()
-            except (httpx.HTTPError, ValueError) as exc:
-                raise MarketError("market_request_failed") from exc
-            if not isinstance(data, dict) or data.get("retCode") != 0:
-                if isinstance(data, dict) and data.get("retCode") == 10006:
-                    self._next_request = max(self._next_request, time.monotonic() + 60)
-                    raise MarketError("rate_limited")
-                raise MarketError("market_response_rejected")
-            return data
+                return await self._request(endpoint, params)
+            finally:
+                self._requests_active -= 1
+                if not self._requests_active:
+                    self._pool_idle.set()
+
+    async def _request(self, endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            response = await self.client.get(f"https://api.bybit.com{endpoint}", params=params)
+            self._transport_errors = 0
+            if response.status_code in (403, 429):
+                self._next_request = max(
+                    self._next_request, time.monotonic() + (600 if response.status_code == 403 else 60)
+                )
+                self._last_rest_error = {
+                    "kind": "rate_limited",
+                    "http_status": response.status_code,
+                    "at_ms": int(time.time() * 1000),
+                }
+                raise MarketError("rate_limited")
+            response.raise_for_status()
+            data = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            self._last_rest_error = {"kind": type(exc).__name__, "at_ms": int(time.time() * 1000)}
+            if isinstance(exc, httpx.HTTPStatusError):
+                self._last_rest_error["http_status"] = exc.response.status_code
+            if self._owned and isinstance(exc, httpx.TransportError):
+                self._transport_errors += 1
+                if isinstance(exc, httpx.PoolTimeout) or self._transport_errors >= 3:
+                    self._replace_pool = True
+            raise MarketError("market_request_failed") from exc
+        if not isinstance(data, dict) or data.get("retCode") != 0:
+            if isinstance(data, dict) and data.get("retCode") == 10006:
+                self._next_request = max(self._next_request, time.monotonic() + 60)
+                self._last_rest_error = {
+                    "kind": "rate_limited",
+                    "bybit_code": 10006,
+                    "at_ms": int(time.time() * 1000),
+                }
+                raise MarketError("rate_limited")
+            raise MarketError("market_response_rejected")
+        self._last_rest_success_ms = int(time.time() * 1000)
+        return data
 
     async def snapshot(self, settings: OwnerSettings) -> RadarResult:
         data = await self._get("/v5/market/tickers", {"category": settings.bybit_category})
