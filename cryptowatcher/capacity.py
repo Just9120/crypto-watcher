@@ -8,6 +8,7 @@ import re
 import sqlite3
 import time
 from collections import Counter, defaultdict
+from collections.abc import Generator
 from typing import Any
 
 from . import runtime_resources
@@ -25,6 +26,10 @@ from .storage import StateError, Store, json_payload
 from .storage_meter import measure_indexes, report
 
 DAY_MS = 86_400_000
+# Packet reads retain compact membership metadata instead of a set per cohort.
+# Size the separate defensive population bound for two boundaries of the live 24h run.
+CATALOGUE_MEMBERSHIPS = 150_000
+LEGACY_MEMBERSHIPS = 100_000
 DETAILS = {
     "event",
     "event-head",
@@ -215,19 +220,177 @@ def comparator_sample(store: Store, limit: int = 128) -> dict[str, Any]:
     }
 
 
+def _catalogue_episode_membership(
+    store: Store, history: History, deadline: float
+) -> tuple[bool, str, int, int, int, dict[tuple[Any, ...], int], set[float]]:
+    """Aggregate by episode after reading each retained packet at most once per namespace."""
+    import json
+    from contextlib import closing
+    from functools import lru_cache
+
+    from .catalogue_reader import cohort_packets
+    from .config import OwnerSettings
+    from .history_codec import MARKER, SCHEMA
+    from .storage import encode
+
+    @lru_cache(maxsize=128)
+    def horizons(payload: str) -> tuple[int, ...]:
+        return OwnerSettings.from_payload(
+            history.codec.unpack(json.loads(payload))["settings_snapshot"]
+        ).outcome_horizons
+
+    def frozen_horizons(event: dict[str, Any]) -> tuple[int, ...]:
+        settings = {"settings_snapshot": event["settings_snapshot"]}
+        if MARKER in event:
+            storage = event[MARKER]
+            fields = storage["fields"]
+            if storage["schema"] != SCHEMA:
+                raise StateError("Invalid cohort origin storage schema")
+            if "settings_snapshot" in fields:
+                settings[MARKER] = {
+                    "schema": SCHEMA,
+                    "fields": {"settings_snapshot": fields["settings_snapshot"]},
+                }
+        return horizons(encode(settings))
+
+    def retained(kind: str) -> Generator[tuple[str, dict[str, Any]], None, None]:
+        namespace = kind + (":" if kind == "event" else "-head:")
+        prefix = PREFIX + namespace
+        hot = set()
+        with closing(
+            store.db.execute("SELECT key FROM runtime WHERE key>=? AND key<?", (prefix, prefix + "~"))
+        ) as rows:
+            for (key,) in rows:
+                if kind == "episode":
+                    identity = key[len(prefix) :]
+                    value = history.metadata(namespace + identity)
+                else:
+                    value = history.codec.record_value(store.get_runtime(key))
+                    if not isinstance(value, dict) or value.get("revision") != 1:
+                        continue
+                    identity = value["event_id"]
+                hot.add(key)
+                yield identity, value
+        with closing(cohort_packets(store.db, kind, cache=store.cached_bytes)) as rows:
+            for coordinate, value, head in rows:
+                key = prefix + coordinate.identity if kind == "episode" else PREFIX + coordinate.key
+                if key in hot:
+                    continue
+                if kind == "episode" and (
+                    head is None
+                    or encode(head) != encode(history._head(kind, value, coordinate.key, bounded=True))
+                ):
+                    raise StateError("Missing or conflicting history head revision")
+                yield coordinate.identity, value
+
+    origins: dict[str, str] = {}
+    roots: dict[str, tuple[int, tuple[int, ...]]] = {}
+    memberships: dict[str, list[tuple[Any, ...]]] = defaultdict(list)
+    dimensions: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+    strengths: set[float] = set()
+    counts: Counter[tuple[Any, ...]] = Counter()
+    members = 0
+    reason = "TIME_OR_POPULATION_BUDGET"
+    complete = False
+    try:
+        with closing(retained("episode")) as episode_rows:
+            for episode, head in episode_rows:
+                if time.monotonic() >= deadline or len(origins) >= CATALOGUE_MEMBERSHIPS:
+                    break
+                if episode in origins:
+                    raise StateError("Conflicting current record revisions")
+                origins[episode] = head["origin_event_id"]
+            else:
+                with closing(retained("event")) as events:
+                    for event_id, event in events:
+                        if time.monotonic() >= deadline or members >= CATALOGUE_MEMBERSHIPS:
+                            break
+                        if event.get("outcome_unit") != "EPISODE":
+                            reason = "MIXED_LEGACY_EVENT_UNITS"
+                            break
+                        episode = event["episode_id"]
+                        origin = origins.get(episode)
+                        if origin is None:
+                            reason = "MISSING_FROZEN_ORIGIN"
+                            break
+                        if event_id == origin:
+                            roots[episode] = (event["reference_time_ms"] // DAY_MS, frozen_horizons(event))
+                        settings = event["settings_snapshot"]
+                        key = (
+                            event["detector_id"],
+                            event["detector_version"],
+                            event["settings_revision"],
+                            settings.get("profile", "custom"),
+                            event["market_type"],
+                            event["timeframe"],
+                            event["symbol"],
+                            settings["alert_universe_mode"],
+                            event["direction"],
+                        )
+                        memberships[episode].append(dimensions.setdefault(key, key))
+                        strengths.add(event["strength"])
+                        members += 1
+                    else:
+                        complete = True
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_INTERRUPT:
+            raise
+    # Use the canonical origin path for a retained membership whose origin did not appear
+    # in the first-revision scan (for example, a very old hot record).
+    facts = 0
+    episodes = 0
+    for episode, groups in memberships.items():
+        if time.monotonic() >= deadline:
+            complete = False
+            break
+        root = roots.get(episode)
+        if root is None:
+            if not complete:
+                continue
+            origin = history.metadata(f"event:{origins[episode]}:0000000001")
+            if origin is None:
+                complete = False
+                reason = "MISSING_FROZEN_ORIGIN"
+                break
+            root = (
+                origin["reference_time_ms"] // DAY_MS,
+                OwnerSettings.from_payload(origin["settings_snapshot"]).outcome_horizons,
+            )
+        day, selected = root
+        facts += len(selected)
+        episodes += 1
+        for group in set(groups):
+            for horizon in selected:
+                counts[(day, *group, horizon, "2")] += 1
+    return complete, reason, members, episodes, facts, counts, strengths
+
+
 def prospective_episode_cohorts(store: Store, seconds: float) -> dict[str, Any]:
     """Explicit bounded metadata-only diagnostic; never a periodic bot scan."""
     import json
 
+    from .catalogue_reader import reading
     from .catalogue_sql import read_snapshot, source
     from .config import OwnerSettings
 
     deadline = time.monotonic() + seconds
     history = History(store)
+    with read_snapshot(store):
+        if store.bounded and reading(store.db):
+            store.db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            try:
+                report = _episode_cohort_report(
+                    *_catalogue_episode_membership(store, history, deadline),
+                    population_limit=CATALOGUE_MEMBERSHIPS,
+                )
+                if time.monotonic() >= deadline and report["state"] == "MEASURED_PROSPECTIVE":
+                    report.update(state="PARTIAL_BUDGET", reason="TIME_OR_POPULATION_BUDGET")
+                return report
+            finally:
+                store.db.set_progress_handler(None, 0)
     counts: dict[tuple[Any, ...], set[str]] = defaultdict(set)
     roots: dict[str, tuple[int, tuple[int, ...]]] = {}
     facts: set[tuple[str, int]] = set()
-    marginal: dict[str, set[Any]] = defaultdict(set)
     strengths: set[float] = set()
     members = 0
     complete = False
@@ -242,7 +405,7 @@ def prospective_episode_cohorts(store: Store, seconds: float) -> dict[str, Any]:
                 + " WHERE key>=? AND key<? AND json_extract(cw_record_json(payload_json),'$.revision')=1"
             )
             for (payload,) in store.db.execute(query, (prefix, prefix + "~")):
-                if time.monotonic() >= deadline or members >= 100000:
+                if time.monotonic() >= deadline or members >= LEGACY_MEMBERSHIPS:
                     break
                 event = json.loads(payload)
                 if event.get("outcome_unit") != "EPISODE":
@@ -287,18 +450,41 @@ def prospective_episode_cohorts(store: Store, seconds: float) -> dict[str, Any]:
             raise
     finally:
         store.db.set_progress_handler(None, 0)
+    return _episode_cohort_report(
+        complete,
+        reason,
+        members,
+        len(roots),
+        len(facts),
+        {group: len(ids) for group, ids in counts.items()},
+        strengths,
+    )
+
+
+def _episode_cohort_report(
+    complete: bool,
+    reason: str,
+    members: int,
+    episodes: int,
+    facts: int,
+    counts: dict[tuple[Any, ...], int],
+    strengths: set[float],
+    *,
+    population_limit: int = LEGACY_MEMBERSHIPS,
+) -> dict[str, Any]:
+    marginal: dict[str, set[Any]] = defaultdict(set)
     for group in counts:
         for field, value in zip(COHORT_FIELDS, group):
             marginal[field].add(value)
-    density = sorted(len(ids) for ids in counts.values())
+    density = sorted(counts.values())
     return {
         "state": "MEASURED_PROSPECTIVE" if complete else "PARTIAL_BUDGET",
         "reason": None if complete else reason,
         "unit": "EPISODE",
         "event_records": members,
         "event_revisions": {1: members},
-        "episode_records": len(roots),
-        "facts_if_archived": len(facts),
+        "episode_records": episodes,
+        "facts_if_archived": facts,
         "membership_facts_if_archived": sum(density),
         "cohort_days_if_archived": len(counts),
         "density_histogram": dict(Counter(density)),
@@ -313,7 +499,7 @@ def prospective_episode_cohorts(store: Store, seconds: float) -> dict[str, Any]:
         "limitations": [
             "Live first-revision membership only; archived summaries are separate",
             "One numeric result per episode/horizon; group Ns are not additive",
-            "Explicit metadata diagnostic bounded by time and100000 memberships; not physical capacity proof",
+            f"Explicit metadata diagnostic bounded by time and {population_limit} memberships; not physical capacity proof",
         ],
     }
 

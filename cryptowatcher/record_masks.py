@@ -113,6 +113,31 @@ def owner(db: sqlite3.Connection, packet: int, slot: int, expires: int | None) -
     return selected
 
 
+def check_packet_owners(db: sqlite3.Connection, packet: int, slots: list[tuple[int, int | None]]) -> None:
+    """Validate selected bindings after all tallies were checked in the same read snapshot."""
+    if not db.in_transaction:
+        raise ValueError("Owner batch requires a read snapshot")
+    masks = packet_masks(db, packet)
+    parents = set()
+    for slot, expires in slots:
+        owner_slots.slot_number(slot)
+        parent = next((parent for parent, mask in masks if owner_slots.has(mask, slot)), None)
+        if (parent is None) == (expires is None) or (expires is not None and type(expires) is not int):
+            raise ValueError("Missing or inconsistent record owner")
+        if parent is not None:
+            parents.add(parent)
+    if parents:
+        marks = ",".join("?" for _ in parents)
+        found = {
+            row[0]
+            for row in db.execute(
+                f"SELECT id FROM market_record_parents WHERE id IN({marks})", tuple(parents)
+            )
+        }
+        if found != parents:
+            raise ValueError("Missing retained record parent")
+
+
 def bind(db: sqlite3.Connection, packet: int, owners: list[int | None]) -> None:
     groups: dict[int, list[int]] = defaultdict(list)
     if not db.in_transaction or not 0 < len(owners) <= 64:

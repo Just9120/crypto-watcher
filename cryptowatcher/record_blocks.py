@@ -327,6 +327,34 @@ def projected(raw: bytes, slot: int, expected: Coordinate, cache: Any = None) ->
     return head
 
 
+def read_slots(
+    raw: bytes, selected: list[tuple[int, Coordinate]]
+) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
+    """Authenticate and decompress a packet once for a bounded set of slots."""
+    p, b = frames(raw)
+    if raw.startswith(LEGACY_MAGIC):
+        projected, bodies = parse(p), parse(b)
+    else:
+        projected = indexed_frame.all_values(p)
+        bodies = _body_parts(b)
+    if not isinstance(projected, list) or not isinstance(bodies, list) or len(projected) != len(bodies):
+        raise ValueError("Domain body cardinality mismatch")
+    result = []
+    for slot, expected in selected:
+        if not 0 <= slot < len(bodies):
+            raise ValueError("Domain slot identity mismatch")
+        actual, head = projection(projected[slot])
+        if actual != expected:
+            raise ValueError("Domain slot identity mismatch")
+        value = (
+            bodies[slot]
+            if raw.startswith(LEGACY_MAGIC)
+            else typed_unpack(bodies[slot], indexed_frame.MAX_BYTES)
+        )
+        result.append((expanded(expected, value), head))
+    return result
+
+
 def read(raw: bytes, slot: int, expected: Coordinate, cache: Any = None) -> dict[str, Any]:
     p, b = frames(raw)
     if raw.startswith((MAGIC, SHARED_MAGIC)):
