@@ -42,6 +42,8 @@ AUTO_FAST_LIMIT = 64
 MINIMUM_LIVE_WINDOW = 16
 SESSION_SHUTDOWN_SECONDS = 15
 MANAGER_INTERVAL_SECONDS = 5
+CLOSE_REPAIR_DELAY_MS = 15_000
+CLOSE_REPAIR_LIMIT = 4
 ROTATION_CLOSE_GRACE_MS = 8_000
 ROTATION_CUTOFF_MS = 25_000
 ObservationCallback = Callable[[str, list[Candle], float, float, int, bool], None]
@@ -137,6 +139,7 @@ class BybitRadar(BybitREST):
         self._groups: dict[str, tuple[str, ...]] = {}
         self._work_ready = asyncio.Event()
         self._pending: dict[str, tuple[int, int]] = {}
+        self._close_repairs: dict[str, int] = {}
         self._working: set[str] = set()
         self._history: dict[str, dict[str, Any]] = {}
         self._history_errors: dict[str, str] = {}
@@ -610,8 +613,83 @@ class BybitRadar(BybitREST):
     async def _diagnostic_loop(self) -> None:
         # REST discovery/backoff must not freeze the persisted WS/recovery snapshot.
         while True:
+            self.queue_missing_closes()
             self.persist_diagnostics()
-            await asyncio.sleep(5)
+            await asyncio.sleep(MANAGER_INTERVAL_SECONDS)
+
+    def queue_missing_closes(self) -> None:
+        """Recover a missed close even if the healthy socket sends no gap marker yet."""
+        now = self.server_now()
+        for stream, close in tuple(self._close_repairs.items()):
+            step = int(stream.rsplit("/", 1)[1][:-1]) * 60_000
+            if stream not in self.streams or now >= close + step:
+                self._close_repairs.pop(stream)
+        slots = CLOSE_REPAIR_LIMIT - sum(
+            stream in self._pending or stream in self._working for stream in self._close_repairs
+        )
+        if slots <= 0:
+            return
+        candidates = []
+        for stream in self.streams:
+            if stream in self._pending or stream in self._working or stream in self.sources.blocked:
+                continue
+            window = self.sources.windows.get(stream)
+            if not window:
+                continue
+            step = int(stream.rsplit("/", 1)[1][:-1]) * 60_000
+            close = now // step * step
+            start = close - step
+            if now - close >= CLOSE_REPAIR_DELAY_MS and start not in window and start - step in window:
+                candidates.append((close, stream))
+        for close, stream in sorted(candidates)[:slots]:
+            self._close_repairs[stream] = close
+            self.request_recovery(stream, priority=0)
+
+    async def repair_missing_close(self, stream: str, close: int) -> bool:
+        """Read one expected current close. A real WS receipt can confirm it later."""
+        market, symbol, tf = stream.split("/")
+        step = int(tf[:-1]) * 60_000
+        start = close - step
+        window = self.sources.windows.get(stream, {})
+        if not close <= self.server_now() < close + step or stream in self.sources.blocked:
+            return False
+        if start in window:
+            return True
+        if start - step not in window:
+            return False
+        result = await self._get(
+            "/v5/market/kline",
+            {
+                "category": market,
+                "symbol": symbol,
+                "interval": tf[:-1],
+                "start": start,
+                "end": close - 1,
+                "limit": 1,
+            },
+        )
+        current = self.sources.windows.get(stream)
+        if (
+            stream not in self.streams
+            or stream in self.sources.blocked
+            or current is None
+            or start in current
+            or start - step not in current
+            or self._close_repairs.get(stream) != close
+        ):
+            return True  # The normal WS or scope path won the race.
+        clock = int(result["time"])
+        rows = result["result"]["list"]
+        if not rows or not close <= clock < close + step or not close <= self.server_now() < close + step:
+            return True  # The next diagnostic pass may try again while this close is current.
+        if len(rows) != 1:
+            raise MarketError("invalid_close_repair_response")
+        candle = Candle.parse(rows[0], tf, "rest", int(time.time() * 1000), clock)
+        if candle.start != start:
+            raise MarketError("invalid_close_repair_boundary")
+        self.sources.put(stream, [candle])
+        self.publish_observation(stream, live=False, through=candle.start)
+        return True
 
     async def _configuration_loop(self) -> None:
         # A REST request/backoff must not delay an explicit owner scope change.
@@ -828,6 +906,12 @@ class BybitRadar(BybitREST):
                 try:
                     if priority == 20 and stream in self._history:
                         await self.history_page(stream)
+                    elif (
+                        priority == 0
+                        and (close := self._close_repairs.get(stream)) is not None
+                        and (await self.repair_missing_close(stream, close))
+                    ):
+                        pass
                     elif not self.restore_current_window(stream):
                         await self.backfill(stream)
                         if stream in self.sources.blocked:
@@ -966,16 +1050,35 @@ class BybitRadar(BybitREST):
                         )
                         handled = True
 
-                joined = previous is None and observer is not None and self.on_observation is observer[0]
+                confirm_rest = (
+                    fresh
+                    and previous is not None
+                    and previous.source == "rest"
+                    and self._close_repairs.get(stream) == candle.end
+                    and candle.start == max(self.sources.windows[stream])
+                    and self.sources.live.get(stream) != candle.start
+                    and stream not in self.sources.blocked
+                )
+                joined = (
+                    (previous is None or confirm_rest)
+                    and observer is not None
+                    and self.on_observation is observer[0]
+                )
 
                 def write_source() -> bool:
-                    if joined:
-                        return self.sources.put(stream, [candle], live=fresh, after_write=after_write)
-                    return self.sources.put(stream, [candle], live=fresh)
+                    return self.sources.put(
+                        stream,
+                        [candle],
+                        live=fresh,
+                        confirm_rest=confirm_rest,
+                        after_write=after_write if joined else None,
+                    )
 
                 advanced = self._measure("closed_ws_source", write_source)
-                if previous is None and not handled:
+                if (previous is None or confirm_rest) and not handled:
                     self.publish_observation(stream, live=advanced, through=candle.start)
+                if self._close_repairs.get(stream) == candle.end:
+                    self._close_repairs.pop(stream)
                 if (
                     stream in self.sources.blocked
                     or len(self.sources.windows[stream]) < self.store.snapshot().settings.sma_periods + 2

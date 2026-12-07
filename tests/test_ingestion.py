@@ -733,6 +733,92 @@ async def test_native_interleaved_streams_duplicates_and_no_bootstrap_alert(rada
     assert result.quotes["linear/BTCUSDT/3m"]["freshness"] == "FRESH"
 
 
+@pytest.mark.parametrize("tf", ["1m", "3m"])
+@pytest.mark.parametrize("radar", ["plain", "blocks"], indirect=True)
+async def test_missing_close_is_recovered_before_the_next_ws_bar(radar, tf, monkeypatch):
+    step = int(tf[:-1]) * 60_000
+    stream = f"spot/BTCUSDT/{tf}"
+    close = NOW + step
+    ws = message(tf)
+    raw = ws["data"][0]
+    clock = close + 10_000
+    monkeypatch.setattr(radar, "server_now", lambda: clock)
+    radar.on_observation = Mock()
+    radar.queue_missing_closes()
+    assert stream not in radar._pending
+    clock = close + 18_000
+    radar.queue_missing_closes()
+    assert stream in radar._pending
+    radar.queue_missing_closes()
+    assert radar._close_repairs[stream] == close
+
+    radar._get = AsyncMock(
+        return_value={
+            "time": clock,
+            "result": {
+                "list": [[raw[f] for f in ("start", "open", "high", "low", "close", "volume", "turnover")]]
+            },
+        }
+    )
+    assert await radar.repair_missing_close(stream, close)
+    radar._get.assert_awaited_once()
+    assert radar._get.await_args.args[1]["start"] == NOW
+    assert radar._get.await_args.args[1]["end"] == close - 1
+    assert radar.sources.windows[stream][NOW].source == "rest"
+    assert radar.confirmed_source_diagnostic(close + 30_001)["late_streams"] == 0 or all(
+        item["stream"] != stream for item in radar.confirmed_source_diagnostic(close + 30_001)["samples"]
+    )
+    assert radar.on_observation.call_args.args[-1] is False
+    assert stream not in radar.sources.live
+
+    radar.accept_message("spot", ws, radar.streams)
+    assert radar.sources.live[stream] == NOW
+    assert radar.sources.windows[stream][NOW].source == "rest"
+    assert radar.on_observation.call_args.args[-1] is True
+    assert radar.on_observation.call_count == 2
+    radar.accept_message("spot", ws, radar.streams)
+    assert radar.on_observation.call_count == 2
+
+
+def test_missing_close_repairs_share_a_bounded_queue_without_retry_fanout(radar, monkeypatch):
+    original = radar.sources.windows["spot/BTCUSDT/1m"]
+    streams = {f"spot/TEST{i}USDT/1m" for i in range(8)}
+    radar.streams = streams
+    for stream in streams:
+        radar.sources.windows[stream] = dict(original)
+    stale = sorted(streams)[0]
+    radar.sources.windows[stale].pop(NOW - 60_000)
+    already_due = sorted(streams)[1]
+    radar.request_recovery(already_due, priority=-1)
+    monkeypatch.setattr(radar, "server_now", lambda: NOW + 78_000)
+    radar.queue_missing_closes()
+    first = dict(radar._pending)
+    assert len(radar._close_repairs) == ingestion.CLOSE_REPAIR_LIMIT
+    assert stale not in first
+    assert already_due not in radar._close_repairs and first[already_due][0] == -1
+    radar.queue_missing_closes()
+    assert radar._pending == first
+
+
+async def test_missing_close_repair_yields_to_a_ws_receipt_during_rest(radar, monkeypatch):
+    stream = "spot/BTCUSDT/1m"
+    close = NOW + 60_000
+    clock = close + 18_000
+    monkeypatch.setattr(radar, "server_now", lambda: clock)
+    radar.on_observation = Mock()
+    radar.queue_missing_closes()
+
+    async def rest(*args):
+        radar.accept_message("spot", message(), radar.streams)
+        return {"time": clock, "result": {"list": []}}
+
+    radar._get = AsyncMock(side_effect=rest)
+    assert await radar.repair_missing_close(stream, close)
+    radar.on_observation.assert_called_once()
+    assert radar.on_observation.call_args.args[-1] is True
+    assert radar.sources.windows[stream][NOW].source == "websocket"
+
+
 async def test_gap_priority_recovery_never_promotes_historical_to_live(radar):
     stream = "spot/BTCUSDT/1m"
     radar.request_recovery(stream, 10)
