@@ -110,6 +110,7 @@ class Sources:
         *,
         live: bool = False,
         recovery: bool = False,
+        confirm_rest: bool = False,
         after_write: Callable[[Sources, bool], None] | None = None,
     ) -> bool:
         """Commit sources and an optional synchronous consumer atomically.
@@ -145,9 +146,22 @@ class Sources:
         ordered = sorted(prospective)
         latest = max(prospective, default=-1)
         advanced = latest > previous
+        confirmed = (
+            confirm_rest
+            and live
+            and not recovery
+            and not advanced
+            and len(candles) == 1
+            and candles[0].source == "websocket"
+            and candles[0].start == previous
+            and window[previous].source == "rest"
+            and candles[0].row() == window[previous].row()
+            and self.live.get(stream) != latest
+            and stream not in self.blocked
+        )
         next_live = None if recovery else self.live.get(stream)
         next_blocked = None if recovery else self.blocked.get(stream)
-        if live and advanced and latest == max((c.start for c in candles), default=-1):
+        if confirmed or (live and advanced and latest == max((c.start for c in candles), default=-1)):
             next_live = latest
         if any(b - a != prospective[b].step for a, b in zip(ordered, ordered[1:])):
             next_blocked, next_live = "candle_gap", None
@@ -168,7 +182,7 @@ class Sources:
                     candidate.live[stream] = next_live
                 if next_blocked is not None:
                     candidate.blocked[stream] = next_blocked
-                after_write(candidate, advanced)
+                after_write(candidate, advanced or confirmed)
         window.clear()
         window.update(prospective)
         if next_live is None:
@@ -179,7 +193,7 @@ class Sources:
             self.blocked.pop(stream, None)
         else:
             self.blocked[stream] = next_blocked
-        return advanced
+        return advanced or confirmed
 
     def rows(self, stream: str, count: int) -> list[list[Any]]:
         self.load(stream)
