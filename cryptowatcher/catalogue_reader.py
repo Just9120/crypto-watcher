@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Generator
 from dataclasses import dataclass
 from heapq import merge
+from itertools import groupby
 from typing import Any
 
 from . import catalogue_bounds, domain_packets, record_blocks, record_catalog, record_masks
@@ -323,6 +324,40 @@ def scan(
     finally:
         for stream in streams:
             stream.close()
+
+
+def cohort_packets(
+    db: sqlite3.Connection, kind: str, *, cache: Any = None
+) -> Generator[tuple[Coordinate, dict[str, Any], dict[str, Any] | None], None, None]:
+    """Scan the retained first events or current episodes in packet order."""
+    selector = {"event": "revision=1", "episode": "current=1"}[kind]
+    if not db.in_transaction:
+        raise StateError("A cohort scan requires a read snapshot")
+    if not reading(db):
+        return
+    version = record_catalog.layout(db)
+    cursor = db.execute(
+        "SELECT packet,slot,public_uuid,revision,expires FROM market_records WHERE kind=? AND "
+        + selector
+        + " ORDER BY packet,slot",
+        (KINDS.index(kind),),
+    )
+    try:
+        for packet, bundle in groupby(cursor, key=lambda row: row[0]):
+            selected = []
+            bindings: list[tuple[int, int | None]] = []
+            for _, slot, identity, revision, expires in bundle:
+                if bindings and slot <= bindings[-1][0]:
+                    raise StateError("Conflicting catalogue packet slot")
+                bindings.append((slot, expires))
+                selected.append((slot, Coordinate(kind, str(uuid.UUID(bytes=bytes(identity))), revision)))
+            if version == 3:
+                record_masks.check_packet_owners(db, packet, bindings)
+            records = record_blocks.read_slots(domain_packets.read(db, packet, cache), selected)
+            for (_, coordinate), (value, head) in zip(selected, records, strict=True):
+                yield coordinate, value, head
+    finally:
+        cursor.close()
 
 
 def count(db: sqlite3.Connection, prefix: str) -> int:
