@@ -1465,6 +1465,7 @@ class BybitRadar(BybitREST):
                                     if message.get("success") is not True:
                                         raise MarketError("subscription_rejected")
                                     connection["acknowledged"] += len(batch)
+                                    connection["last_received_ms"] = received_ms
                                     break
                                 processed += 1
                                 if processed >= 16 or time.monotonic() - started >= 0.005:

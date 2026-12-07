@@ -1041,6 +1041,8 @@ async def test_planned_rotation_keeps_active_topics_until_replacement_ack(store,
     radar.metadata_at = {"spot": mark, "linear": mark}
     radar.tickers_at = {"spot": mark, "linear": mark}
     monkeypatch.setattr(radar, "server_now", lambda: NOW + 12_000)
+    wall_ms = [NOW + 12_000]
+    monkeypatch.setattr(ingestion.time, "time", lambda: wall_ms[0] / 1_000)
     radar._started = True
     subscribed = asyncio.Event()
     release = asyncio.Event()
@@ -1071,15 +1073,18 @@ async def test_planned_rotation_keeps_active_topics_until_replacement_ack(store,
         assert radar.streams == active and radar._sessions["spot:0"] is previous_task
         assert radar.connections["spot:0"]["acknowledged"] == len(active)
         assert not old.closed
+        wall_ms[0] += 500
         release.set()
         await asyncio.wait_for(transition, 1)
         assert radar.scope_synced()
         if rejected:
             assert radar.streams == active and radar._sessions["spot:0"] is previous_task
             assert not old.closed and standby.closed
+            assert radar.connections["spot:0"]["last_received_ms"] == NOW + 12_000
         else:
             assert radar._sessions["spot:0"] is not previous_task
             assert radar.connections["spot:0"]["acknowledged"] == len(radar.streams)
+            assert radar.connections["spot:0"]["last_received_ms"] == wall_ms[0]
             assert "spot/LINKUSDT/5m" in radar.streams
             await wait_condition(lambda: old.closed)
     finally:
