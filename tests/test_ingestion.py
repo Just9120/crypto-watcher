@@ -1089,6 +1089,150 @@ async def test_planned_rotation_keeps_active_topics_until_replacement_ack(store,
         await radar.close()
 
 
+@pytest.mark.parametrize("short_history", [False, True])
+async def test_reactivation_prepares_closed_windows_before_activating_and_preserves_live_ws(
+    store, monkeypatch, short_history
+):
+    from cryptowatcher.market_storage import enable
+    from cryptowatcher.sources import Sources
+
+    enable(store.db)
+    store.bounded = True
+    store.clock_ms = lambda: NOW
+    radar = BybitRadar(store, connector=lambda *args, **kwargs: Socket())
+    radar._started = True
+    market, symbol = "linear", "LITUSDT"
+    key = f"{market}/{symbol}"
+    instrument, _ = classify(market, metadata(symbol=symbol, market=market))
+    radar.instruments[key] = instrument
+    radar.tickers[key] = {"turnover24h": "2000000", "lastPrice": "100"}
+    mark = ingestion.time.monotonic()
+    radar.metadata_at = radar.tickers_at = {market: mark}
+    monkeypatch.setattr(radar, "server_now", lambda: NOW + 12_000)
+    followed = set()
+    radar.followed_instruments = lambda: followed
+    for tf in ("1m",) if short_history else ("1m", "3m"):
+        rows = [[row[0] - 5 * 3_600_000, *row[1:]] for row in history(tf, 77)]
+        Sources(store).put(
+            f"{key}/{tf}", [Candle.parse(row, tf, "rest", NOW, NOW) for row in rows], recovery=True
+        )
+    previous_gap = dict(state="PENDING", start=NOW - 28_800_000, end=NOW - 27_000_000)
+    store.put_runtime(f"source:v1:gap:{key}/1m", previous_gap)
+    settings = store.snapshot().settings
+    radar.on_observation = Mock()
+    try:
+        await radar.reconcile(settings)
+        await wait_condition(lambda: radar._subscription_ready("linear:0"))
+        old_streams = set(radar.streams)
+        old_task = radar._sessions["linear:0"]
+        radar._pending.clear()
+        followed.add(key)
+        radar._get = AsyncMock(side_effect=MarketError("temporary_fixture_failure"))
+        await radar.reconcile(settings)
+        radar._get.assert_awaited_once()
+        assert radar._scope_deferred and radar.scope_synced()
+        assert radar.streams == old_streams
+        assert radar._sessions["linear:0"] is old_task
+        assert not radar._pending and not radar.sources.windows
+
+        async def rest(path, params):
+            assert radar.streams == old_streams
+            assert radar._sessions["linear:0"] is old_task
+            assert not radar._pending
+            count = 3 if short_history and params["interval"] == "3" else params["limit"]
+            return {"time": NOW + 12_000, "result": {"list": history(params["interval"] + "m", count)}}
+
+        radar._get = AsyncMock(side_effect=rest)
+        await radar.reconcile(settings)
+        assert radar._get.await_count == 2
+        assert [call.args[1]["limit"] for call in radar._get.await_args_list] == [
+            258,
+            24 if short_history else 258,
+        ]
+        assert radar.scope_synced() and not radar._scope_deferred
+        assert radar._sessions["linear:0"] is old_task
+        assert radar.streams == old_streams | {f"{key}/1m", f"{key}/3m"}
+        assert all(
+            max(radar.sources.windows[f"{key}/{tf}"]) == NOW - int(tf[:-1]) * 60_000 for tf in ("1m", "3m")
+        )
+        assert not radar.sources.blocked and not radar.sources.live
+        assert radar._history == {f"{key}/1m": previous_gap}
+        assert {stream: v[0] for stream, v in radar._pending.items()} == {f"{key}/1m": 20}
+        radar.on_observation.assert_not_called()
+
+        start, open_, high, low, close, volume, turnover = history("3m")[0]
+        ws = message(
+            "3m",
+            symbol,
+            start=start,
+            open=open_,
+            high=high,
+            low=low,
+            close=close,
+            volume=volume,
+            turnover=turnover,
+        )
+        radar.accept_message(market, ws, radar.streams)
+        radar.accept_message(market, ws, radar.streams)
+        radar.on_observation.assert_called_once()
+        assert radar.on_observation.call_args.args[-1] is True
+        if short_history:
+            assert len(radar.on_observation.call_args.args[1]) == 3
+            assert radar._pending[f"{key}/3m"][0] == 0
+    finally:
+        await radar.close()
+
+
+def test_rotation_batches_keep_both_owners_of_a_moved_topic():
+    old = {"linear:0": ("A",), "linear:1": ("B",), "spot:0": ("C",), "spot:auto:0": ("D",)}
+    new = {"linear:0": ("A", "B"), "spot:0": ("E",), "spot:auto:0": ("F",)}
+    assert ingestion._rotation_batch(old, new, set(old)) == {"linear:0", "linear:1"}
+    assert ingestion._rotation_batch(old, new, {"spot:0", "spot:auto:0"}) == {"spot:0", "spot:auto:0"}
+
+
+async def test_simultaneous_market_and_fast_scope_changes_are_applied_in_bounded_batches(store, monkeypatch):
+    radar = BybitRadar(store, connector=lambda *args, **kwargs: Socket())
+    radar._started = True
+    followed = {"linear/LITUSDT", "spot/LITUSDT"}
+    radar.followed_instruments = lambda: followed
+    mark = ingestion.time.monotonic()
+    radar.metadata_at = radar.tickers_at = {"spot": mark, "linear": mark}
+    monkeypatch.setattr(radar, "server_now", lambda: NOW + 12_000)
+    for market, symbol in (("spot", "LITUSDT"), ("linear", "LITUSDT"), ("linear", "RUNEUSDT")):
+        instrument, _ = classify(market, metadata(symbol=symbol, market=market))
+        radar.instruments[instrument.key] = instrument
+        radar.tickers[instrument.key] = {"turnover24h": "2000000", "lastPrice": "100"}
+    settings = store.snapshot().settings
+    try:
+        await radar.reconcile(settings)
+        await wait_condition(lambda: all(radar._subscription_ready(name) for name in radar._groups))
+        before = dict(radar._sessions)
+        assert "spot/LITUSDT/3m" in radar.streams
+        assert "linear/LITUSDT/3m" in radar.streams
+        followed.clear()
+        radar.tickers["linear/RUNEUSDT"]["turnover24h"] = "1"
+
+        await radar.reconcile(settings)
+        assert radar._scope_deferred
+        assert radar.scope_synced()
+        assert "spot/LITUSDT/3m" in radar.streams
+        assert "linear/LITUSDT/3m" not in radar.streams
+        assert "linear/RUNEUSDT/5m" not in radar.streams
+        assert radar._sessions["linear:0"] is not before["linear:0"]
+        assert radar._sessions["spot:auto:0"] is before["spot:auto:0"]
+        assert all(radar._subscription_ready(name) for name in radar._groups)
+        await wait_condition(lambda: not radar._retiring_sessions)
+
+        await radar.reconcile(settings)
+        assert radar.scope_synced() and not radar._scope_deferred
+        assert "spot/LITUSDT/3m" not in radar.streams
+        assert {"linear/LITUSDT/5m", "spot/LITUSDT/15m"} <= radar.streams
+        assert radar._sessions["spot:0"] is before["spot:0"]
+        assert all(radar._subscription_ready(name) for name in radar._groups)
+    finally:
+        await radar.close()
+
+
 async def wait_condition(predicate):
     async with asyncio.timeout(2):
         while not predicate():

@@ -49,6 +49,7 @@ ROTATION_CLOSE_GRACE_MS = 8_000
 ROTATION_CUTOFF_MS = 25_000
 MAX_PREPARED_ROTATION_SOCKETS = 2
 ROTATION_ACK_SECONDS = 6
+ROTATION_WINDOW_SECONDS = 4
 ObservationCallback = Callable[[str, list[Candle], float, float, int, bool], None]
 
 
@@ -111,6 +112,33 @@ def _subscription_groups(
         if not all(place(stream) for stream in moved):
             return fresh  # Unusual topic byte sizes may require a full repack.
     return groups
+
+
+def _rotation_batch(
+    previous: dict[str, tuple[str, ...]],
+    target: dict[str, tuple[str, ...]],
+    changed: set[str],
+) -> set[str]:
+    """Move a topic's old and new owners together, with at most two standby sockets."""
+    old_owners = {stream: name for name in changed for stream in previous.get(name, ())}
+    links: dict[str, set[str]] = {name: set() for name in changed}
+    for name in changed:
+        for stream in target.get(name, ()):
+            old = old_owners.get(stream)
+            if old is not None and old != name:
+                links[name].add(old)
+                links[old].add(name)
+    batch: set[str] = set()
+    for name in sorted(changed):
+        component = {name}
+        todo = [name]
+        while todo:
+            neighbors = links[todo.pop()] - component
+            component.update(neighbors)
+            todo.extend(neighbors)
+        if len(component | batch) <= MAX_PREPARED_ROTATION_SOCKETS:
+            batch.update(component)
+    return batch
 
 
 @dataclass
@@ -478,12 +506,29 @@ class BybitRadar(BybitREST):
             for name in self._groups.keys() | new_groups.keys()
             if self._groups.get(name) != new_groups.get(name)
         }
+        planned = bool(
+            self._started
+            and self._groups
+            and changed_groups
+            and scope_revision is not None
+            and scope_revision == self._scope_revision
+        )
+        partial_rotation = False
+        if planned and len(changed_groups) > MAX_PREPARED_ROTATION_SOCKETS:
+            batch = _rotation_batch(self._groups, new_groups, changed_groups)
+            if batch:
+                partial_rotation = True
+                new_groups = {name: group for name, group in self._groups.items() if name not in batch} | {
+                    name: new_groups[name] for name in batch if name in new_groups
+                }
+                new_streams = {stream for group in new_groups.values() for stream in group}
+                changed_groups = batch
         rotation_now = self.server_now()
         minute_ms = rotation_now % 60_000
         retiring = self._groups.keys() & changed_groups
         self._scope_deferred = bool(
             rotation_now > 0
-            and retiring
+            and (retiring or planned)
             and scope_revision is not None
             and scope_revision == self._scope_revision
             and (
@@ -495,6 +540,7 @@ class BybitRadar(BybitREST):
             )
             and (
                 not ROTATION_CLOSE_GRACE_MS <= minute_ms < ROTATION_CUTOFF_MS
+                or (planned and not all(self._subscription_ready(name) for name in self._groups))
                 or any(
                     self._waiting_for_current_close(stream, rotation_now)
                     for name in retiring
@@ -532,8 +578,9 @@ class BybitRadar(BybitREST):
             for m in ("spot", "linear")
         }
         prepared = None
+        rotation_windows = None
         if (
-            self._started
+            planned
             and changed_groups
             and len(changed_groups) <= MAX_PREPARED_ROTATION_SOCKETS
             and scope_revision is not None
@@ -544,7 +591,14 @@ class BybitRadar(BybitREST):
             if self._retiring_sessions:
                 self._scope_deferred = True
                 return
-            prepared = await self._prepare_rotation(new_groups, changed_groups, scope_revision)
+            if self.store.bounded and added:
+                rotation_windows = await self._prepare_rotation_windows(added, settings)
+                if rotation_windows is None:
+                    self._scope_deferred = True
+                    return
+            prepared = await self._prepare_rotation(
+                new_groups, changed_groups, scope_revision, rotation_windows
+            )
             if prepared is None:
                 self._scope_deferred = True
                 return
@@ -556,17 +610,29 @@ class BybitRadar(BybitREST):
         self._recovered_buckets.intersection_update(self.recovery_bucket(stream) for stream in new_streams)
         for stream in removed:
             self.sources.remove_window(stream)
+            self._close_repairs.pop(stream, None)
             self._pending.pop(stream, None)
             self._history.pop(stream, None)
             self._history_errors.pop(stream, None)
         self._history.update(pending_gaps)
+        if rotation_windows is not None:
+            for stream, window in rotation_windows.windows.items():
+                self.sources.windows[stream] = window
+                latest = window[max(window)]
+                if latest.source == "rest":
+                    # A matching real WS close can still claim the live identity.
+                    self._close_repairs[stream] = latest.end
+                if stream in pending_gaps:
+                    self.request_recovery(stream, 20)
         # Recovery/closed WS observations load each bounded window on demand. Loading
         # every stored candle here blocks subscriptions and the event loop at restart.
         # Each market gets early bootstrap slots; no market waits for the other's entire universe.
         for index in range(max(map(len, by_market.values()), default=0)):
             for market in by_market:
                 if index < len(by_market[market]):
-                    self.request_recovery(by_market[market][index], 10)
+                    stream = by_market[market][index]
+                    if rotation_windows is None or stream not in rotation_windows.windows:
+                        self.request_recovery(stream, 10)
         changed = {
             name
             for name in set(self._groups) | set(new_groups)
@@ -586,6 +652,7 @@ class BybitRadar(BybitREST):
                 socket.activate.set()
             self._groups = new_groups
             self._scope_followed = followed
+            self._scope_deferred = partial_rotation
             for task in old_sessions:
                 self._retiring_sessions.add(task)
                 task.add_done_callback(self._retiring_sessions.discard)
@@ -615,8 +682,34 @@ class BybitRadar(BybitREST):
         self._groups = new_groups
         self._scope_followed = followed
 
+    async def _prepare_rotation_windows(self, added: set[str], settings: OwnerSettings) -> Sources | None:
+        """Prepare new closed inputs before making a still-healthy scope give up ownership."""
+        staged = Sources(self.store)
+        try:
+            async with asyncio.timeout(ROTATION_WINDOW_SECONDS):
+                for stream in sorted(added):
+                    staged.load(stream)
+                    minimum = self._calculation_window_size(settings, stream)
+                    if not self._current_window(staged, stream, minimum):
+                        if self._working or self._pending or self._next_request > time.monotonic() + 1:
+                            return None
+                        candles = await self._read_recovery_window(staged, stream, settings)
+                        self._measure("recovery_source", lambda: staged.put(stream, candles, recovery=True))
+                        # New listings may only have a few contiguous bars. Detectors
+                        # still enforce their full minimum once the stream is active.
+                        if not self._current_window(staged, stream, 1):
+                            return None
+                    await asyncio.sleep(0)
+        except (TimeoutError, MarketError, KeyError, TypeError, ValueError):
+            return None
+        return staged
+
     async def _prepare_rotation(
-        self, groups: dict[str, tuple[str, ...]], changed: set[str], revision: int
+        self,
+        groups: dict[str, tuple[str, ...]],
+        changed: set[str],
+        revision: int,
+        windows: Sources | None = None,
     ) -> dict[str, tuple[asyncio.Task[None], _RotationSocket]] | None:
         """Keep the current owners until all prepared sockets acknowledge their new scope."""
         sockets: dict[str, tuple[asyncio.Task[None], _RotationSocket]] = {}
@@ -633,8 +726,13 @@ class BybitRadar(BybitREST):
         try:
             async with asyncio.timeout(ROTATION_ACK_SECONDS):
                 await asyncio.gather(*(socket.ready.wait() for _, socket in sockets.values()))
+            snapshot = self.store.snapshot()
             ready = (
-                self.store.snapshot().revision == revision
+                snapshot.revision == revision
+                and (
+                    windows is None
+                    or all(self._current_window(windows, stream, 1) for stream in windows.windows)
+                )
                 and self.scope_synced()
                 and all(self._subscription_ready(name) for name in self._groups)
                 and ROTATION_CLOSE_GRACE_MS <= self.server_now() % 60_000 < ROTATION_CUTOFF_MS
@@ -837,9 +935,17 @@ class BybitRadar(BybitREST):
         blocked = self.sources.blocked.get(stream)
         if blocked not in (None, "stream_disconnected"):
             return False
-        settings = self.store.snapshot().settings
+        minimum = self._calculation_window_size(self.store.snapshot().settings, stream)
+        if not self._current_window(self.sources, stream, minimum):
+            return False
+        if blocked == "stream_disconnected":
+            self.sources.blocked.pop(stream)
+        return True
+
+    @staticmethod
+    def _calculation_window_size(settings: OwnerSettings, stream: str) -> int:
         parameters = effective_parameters(settings, stream.rsplit("/", 1)[0])
-        needed = min(
+        return min(
             WINDOW_SIZE,
             max(
                 MINIMUM_LIVE_WINDOW,
@@ -847,41 +953,38 @@ class BybitRadar(BybitREST):
                 int(max(v for k, v in parameters.items() if k.endswith("lookback"))) + 2,
             ),
         )
-        window = self.sources.windows[stream]
+
+    def _current_window(self, source: Sources, stream: str, minimum: int) -> bool:
+        window = source.windows[stream]
         ordered = sorted(window)
         step = int(stream.rsplit("/", 1)[1][:-1]) * 60_000
-        if (
-            len(ordered) < needed
-            or window[ordered[-1]].end != (self.server_now() // step) * step
-            or any(b - a != step for a, b in zip(ordered, ordered[1:]))
-        ):
-            return False
-        if blocked == "stream_disconnected":
-            self.sources.blocked.pop(stream)
-        return True
+        return (
+            len(ordered) >= minimum
+            and window[ordered[-1]].end == self.server_now() // step * step
+            and not any(b - a != step for a, b in zip(ordered, ordered[1:]))
+        )
 
-    async def backfill(self, stream: str) -> None:
+    async def _read_recovery_window(
+        self, source: Sources, stream: str, settings: OwnerSettings
+    ) -> list[Candle]:
         market, symbol, tf = stream.split("/")
-        self.sources.load(stream)
-        window = self.sources.windows[stream]
+        step = int(tf[:-1]) * 60_000
+        source.load(stream)
+        window = source.windows[stream]
         ordered = sorted(window)
-        has_gap = any(b - a != window[b].step for a, b in zip(ordered, ordered[1:]))
-        needed = WINDOW_SIZE
+        has_gap = any(b - a != step for a, b in zip(ordered, ordered[1:]))
         # A short calculation tail cannot repair an older hole retained in
         # memory. Recover the existing bounded window for that stream only.
-        if self.store.bounded and not has_gap:
-            from .detector_config import effective_parameters
-
-            settings = self.store.snapshot().settings
-            parameters = effective_parameters(settings)
-            needed = min(
-                WINDOW_SIZE,
-                max(
-                    MINIMUM_LIVE_WINDOW,
-                    settings.sma_periods + 1,
-                    int(max(v for k, v in parameters.items() if k.endswith("lookback"))) + 2,
-                ),
-            )
+        needed = (
+            self._calculation_window_size(settings, stream)
+            if self.store.bounded and not has_gap
+            else WINDOW_SIZE
+        )
+        current_close = self.server_now() // step * step
+        if ordered and window[ordered[-1]].end < current_close - needed * step:
+            # A contiguous old window can still be separated from the short
+            # response. Ask for the full bounded tail before inserting a hole.
+            needed = WINDOW_SIZE
         result = await self._get(
             "/v5/market/kline",
             {
@@ -891,10 +994,7 @@ class BybitRadar(BybitREST):
                 "limit": needed + 2,
             },
         )
-        if stream not in self.streams:
-            return  # Universe changed during network I/O; do not resurrect its memory window.
         clock = int(result["time"])
-        step = int(tf[:-1]) * 60_000
         raw_rows = result["result"]["list"]
         if not isinstance(raw_rows, list) or any(
             not isinstance(row, list) or len(row) != 7 for row in raw_rows
@@ -908,6 +1008,12 @@ class BybitRadar(BybitREST):
         candles = sorted(candles, key=lambda c: c.start)[-needed:]
         if not candles:
             raise MarketError("empty_closed_history")
+        return candles
+
+    async def backfill(self, stream: str) -> None:
+        candles = await self._read_recovery_window(self.sources, stream, self.store.snapshot().settings)
+        if stream not in self.streams:
+            return  # Universe changed during network I/O; do not resurrect its memory window.
         self.sources.load(stream)
         previous_end = max((c.end for c in self.sources.windows[stream].values()), default=0)
         oldest = candles[0].start
@@ -1636,6 +1742,7 @@ class BybitRadar(BybitREST):
                     "stages": {name: dict(value) for name, value in self._work_timing.items()},
                 },
                 "scope_synced": self.scope_synced(),
+                "scope_deferred": self._scope_deferred,
                 "subscriptions": {
                     name: {
                         **value,
