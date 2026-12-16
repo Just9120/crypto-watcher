@@ -1,7 +1,7 @@
 import time
 from contextlib import closing
 
-from cryptowatcher import disk_validation
+from cryptowatcher import cohort_meter, disk_validation, storage_repack
 from cryptowatcher.capacity import prospective_cohorts
 from cryptowatcher.episode_cohort_index import EPISODE, advance, install, pending
 from cryptowatcher.episode_cohorts import read_cohorts
@@ -11,6 +11,36 @@ from cryptowatcher.outcomes import MINUTE, OutcomeWorker
 from cryptowatcher.storage import Store
 from tests.catalogue_fixture import move_events
 from tests.test_events import NOW, observe, selected
+
+
+def test_projection_gets_a_turn_when_legacy_cohort_rebuild_uses_its_entire_slice(store, monkeypatch):
+    enable(store.db)
+    store.bounded = True
+    store.clock_ms = lambda: NOW
+    worker = OutcomeWorker(store)
+    engine = EventEngine(store, selected("price", "composite"), on_event=worker.admit)
+    observe(engine, market="spot")
+    move_events(store, ("event", "episode"))
+    assert store.get_runtime("radar:v1:outcome-method:2") is not None
+    clock = [0.0]
+    meter_calls = []
+
+    def slow_legacy_meter(db, batch, deadline):
+        meter_calls.append(clock[0])
+        clock[0] += 1  # Historical meter cleanup can overrun the budget.
+        return False
+
+    monkeypatch.setattr(storage_repack.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(cohort_meter, "drain", slow_legacy_meter)
+    for _ in range(2):
+        state = store.get_runtime("storage_repack", {})
+        with store.db:
+            store.put_runtime("storage_repack", {**state, "next_phase": 8})
+        storage_repack.work(store, NOW, batch=1, seconds=0.04)
+    cursor = store.db.execute("SELECT cursor FROM market_episode_projection_scan").fetchone()[0]
+    events = store.db.execute("SELECT count(*) FROM market_episode_projection_events").fetchone()[0]
+    assert cursor > 0 and events > 0
+    assert meter_calls
 
 
 def test_episode_projection_preserves_mixed_report_and_resumes_after_rollback(store, tmp_path, monkeypatch):

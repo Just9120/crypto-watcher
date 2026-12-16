@@ -21,6 +21,7 @@ class AnalyticsRecovery:
     def __init__(self, store: Store, market: BybitRadar) -> None:
         self.store, self.market, self.history = store, market, History(store)
         self.outcomes_woken = False
+        self.retirement_lock = asyncio.Lock()
 
     def request(self, stream: str, start: int, end: int) -> str | None:
         if start >= end:
@@ -447,6 +448,12 @@ class AnalyticsRecovery:
             self.history.put("analytics-gap:" + job["id"], job)
 
     async def retire_satisfied(self, now: int, batch: int = 64) -> None:
+        if self.retirement_lock.locked():
+            return
+        async with self.retirement_lock:
+            await self._retire_satisfied(now, batch)
+
+    async def _retire_satisfied(self, now: int, batch: int) -> None:
         cursor = self.history.get("recovery-retire-cursor", "")
         prefix = "radar:v1:analytics-gap-pending:"
         rows = self.store.db.execute(

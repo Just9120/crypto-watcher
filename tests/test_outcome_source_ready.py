@@ -1,5 +1,6 @@
 """Read-only snapshot races and bounded recovery completion must not wait a minute."""
 
+import asyncio
 import copy
 import time
 from unittest.mock import AsyncMock
@@ -160,6 +161,59 @@ async def test_live_bootstrap_blocks_only_rest_and_still_wakes_arrived_outcomes(
         assert outcome["state"] == "COMPLETE" and outcome["available_at_ms"] == later
         assert outcome["window_end_ms"] == NOW + 5 * MINUTE
     finally:
+        await radar.close()
+
+
+async def test_ready_websocket_outcome_overtakes_its_inflight_rest_response(store, infrastructure):
+    _, radar, recovery, worker, job, event = prepare(store)
+    due = job["due_ms"]
+    clock = [due + 30_366]
+    radar.server_now = lambda: clock[0]
+    controller = Controller(infrastructure, store, radar)
+    store.put_runtime(
+        "ingestion",
+        {
+            "at": time.time(),
+            "bootstrap_pending_streams": 0,
+            "blocked_streams": 0,
+            "recovery_pending": 0,
+            "recovery_working": 0,
+        },
+    )
+    store.put_runtime("last_poll_status", {"state": "OK", "at": time.time(), "available": 1, "requested": 1})
+    Sources(store).put(job["stream"], future()[:-1])
+    worker.apply(job, event, {"outcome_id": job["outcome_id"]}, worker.calculate(store, job, event), clock[0])
+    assert recovery.history.count("analytics-gap-pending:") == 1
+    head = "outcome-head:" + job["outcome_id"]
+    assert worker.history.get(head)["state"] == "INCOMPLETE"
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def response(endpoint, params):
+        entered.set()
+        await release.wait()
+        return {"time": clock[0], "result": {"list": [future()[-1].row()]}}
+
+    radar._get = AsyncMock(side_effect=response)
+    task = asyncio.create_task(controller.backfill_job(None))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        clock[0] = due + 37_799
+        Sources(store).put(job["stream"], future()[-1:])
+        clock[0] = due + 40_000
+        await controller.analytics_job(None)
+        assert not task.done() and not release.is_set()
+        outcome = worker.history.get(head)
+        assert outcome["state"] == "COMPLETE" and outcome["available_at_ms"] - due == 40_000
+        assert not recovery.history.count("analytics-gap-pending:")
+        clock[0] = due + 60_096
+        release.set()
+        await task
+        assert worker.history.get(head) == outcome
+        assert not recovery.history.count("analytics-gap-pending:")
+        radar._get.assert_awaited_once()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
         await radar.close()
 
 

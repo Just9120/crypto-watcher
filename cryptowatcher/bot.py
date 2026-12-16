@@ -819,6 +819,10 @@ class Controller:
             phase = "OUTCOMES"
             try:
                 started = time.monotonic()
+                if self.recovery_lock.locked():
+                    # The same range can become ready through WebSocket while
+                    # the independent backfill worker waits for an HTTP response.
+                    await self.recovery.retire_satisfied(now)
                 if self.episode_pool is not None:
                     self.episode_pool.advance(now)
                 self.recovery.outcomes_woken = False

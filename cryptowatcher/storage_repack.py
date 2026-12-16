@@ -757,9 +757,22 @@ def work(
             elif phase == 7:
                 state["key_registry_complete"] = drain_registry(store.db, state, batch, deadline)
             elif phase == 8:
-                meter_budget = (time.monotonic() + deadline) / 2 if episode_projection_pending else deadline
-                state["cohort_meter_complete"] = drain_cohorts(store.db, batch, meter_budget)
+                # Both scans need a turn at the beginning of this phase. The
+                # legacy generation collector can take all remaining wall time.
+                projection_first = (
+                    state.pop("episode_projection_first", False) is True and episode_projection_pending
+                )
+                meter_deadline = deadline
                 if episode_projection_pending:
+                    midpoint = (time.monotonic() + deadline) / 2
+                    if projection_first:
+                        episode_cohort_index.advance(store, batch, midpoint)
+                    else:
+                        state["episode_projection_first"] = True
+                        meter_deadline = midpoint
+                if time.monotonic() < meter_deadline:
+                    state["cohort_meter_complete"] = drain_cohorts(store.db, batch, meter_deadline)
+                if episode_projection_pending and not projection_first and time.monotonic() < deadline:
                     episode_cohort_index.advance(store, batch, deadline)
             elif phase == 9 and not state.get("source_transfer_complete"):
                 categories = ("candles", "source_blocks", "source_block_indexes")
