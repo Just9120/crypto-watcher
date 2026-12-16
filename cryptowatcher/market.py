@@ -12,6 +12,9 @@ import httpx
 
 from .config import OwnerSettings
 
+REST_REQUEST_INTERVAL_MS = 200
+REST_RATE_LIMIT_FALLBACK_MS = 60_000
+
 
 class MarketError(RuntimeError):
     pass
@@ -25,6 +28,20 @@ def finite(value: Any, *, positive: bool = False) -> float:
         return number
     except (ValueError, TypeError, OverflowError) as exc:
         raise MarketError("invalid_market_number") from exc
+
+
+def _bybit_reset_delay_ms(headers: httpx.Headers, server_ms: Any) -> int | None:
+    reset = headers.get("X-Bapi-Limit-Reset-Timestamp", "")
+    if (
+        type(server_ms) is not int
+        or not 1_000_000_000_000 <= server_ms <= 9_999_999_999_999
+        or len(reset) != 13
+        or not reset.isascii()
+        or not reset.isdecimal()
+    ):
+        return None
+    delay_ms = int(reset) - server_ms
+    return max(REST_REQUEST_INTERVAL_MS, delay_ms) if delay_ms > 0 else None
 
 
 def evaluate_composite(
@@ -104,7 +121,7 @@ class BybitREST:
         self._next_pool_replacement = 0.0
         self._pool_replacements = 0
         self._pool_cleanup: asyncio.Task[None] | None = None
-        self._last_rest_error: dict[str, int | str] = {}
+        self._last_rest_error: dict[str, bool | int | str] = {}
         self._last_rest_success_ms: int | None = None
 
     @staticmethod
@@ -158,7 +175,7 @@ class BybitREST:
                     await self._finish_pool_cleanup()
                 while (delay := self._next_request - time.monotonic()) > 0:
                     await asyncio.sleep(delay)
-                self._next_request = time.monotonic() + 0.2
+                self._next_request = time.monotonic() + REST_REQUEST_INTERVAL_MS / 1000
                 self._requests_active += 1
                 self._pool_idle.clear()
             try:
@@ -195,10 +212,15 @@ class BybitREST:
             raise MarketError("market_request_failed") from exc
         if not isinstance(data, dict) or data.get("retCode") != 0:
             if isinstance(data, dict) and data.get("retCode") == 10006:
-                self._next_request = max(self._next_request, time.monotonic() + 60)
+                reset_delay = _bybit_reset_delay_ms(response.headers, data.get("time"))
+                backoff_ms = reset_delay if reset_delay is not None else REST_RATE_LIMIT_FALLBACK_MS
+                self._next_request = max(self._next_request, time.monotonic() + backoff_ms / 1000)
                 self._last_rest_error = {
                     "kind": "rate_limited",
                     "bybit_code": 10006,
+                    "endpoint": response.request.url.path,
+                    "backoff_ms": backoff_ms,
+                    "reset_from_header": reset_delay is not None,
                     "at_ms": int(time.time() * 1000),
                 }
                 raise MarketError("rate_limited")
