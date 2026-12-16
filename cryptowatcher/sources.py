@@ -176,6 +176,10 @@ class Sources:
             else:
                 self.store.db.executemany(RUNTIME_UPSERT, writes)
             if after_write is not None:
+                # A matching WebSocket confirmation can reuse an existing REST
+                # candle, leaving the bounded source writer with no SQL writes.
+                if not self.store.db.in_transaction:
+                    self.store.db.execute("BEGIN")
                 candidate = Sources(self.store)
                 candidate.windows[stream] = prospective
                 if next_live is not None:

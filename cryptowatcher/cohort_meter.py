@@ -355,13 +355,17 @@ def drain(db: sqlite3.Connection, batch: int, deadline: float) -> bool:
     ).fetchall()
     cursor = state[1]
     processed = 0
-    commands = modifications("cw_cohort_record(?,?)", 1, "1")
+    projector = Projector(db)
+    commands = [(command, command.count("?")) for command in modifications("?", 1, "1")]
     for identity, key, raw in rows:
         if processed and time.monotonic() >= deadline:
             break
         if raw is not None:
-            for command in commands:
-                db.execute(command, (key, raw) * (command.count("?") // 2))
+            # All counter statements use the same validated frozen metadata.
+            # None of their writes can change the source event or its settings.
+            projected = projector.read(key, raw)
+            for command, parameters in commands:
+                db.execute(command, (projected,) * parameters)
         cursor = identity
         processed += 1
     complete = processed == len(rows) and (len(rows) < batch or cursor >= state[2])
