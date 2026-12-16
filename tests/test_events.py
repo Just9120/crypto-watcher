@@ -506,6 +506,40 @@ async def test_priority_arrival_during_ordinary_timeout_gets_the_next_send(state
     assert retry["state"] == "RETRY" and retry["attempts"][0]["acknowledgement"] == "UNKNOWN"
 
 
+async def test_priority_first_retry_does_not_wait_behind_a_new_ordinary_send(state):
+    engine = EventEngine(state, selected("composite"), watchlist_priority=lambda now: ("spot/PRIORITYUSDT",))
+    clock = [NOW + 29_194]
+    engine.observe("spot/PRIORITYUSDT/1m", window(), 1e6, 0.01, NOW + 18_560, live=True)
+    engine.observe("spot/ORDINARYUSDT/1m", window(), 1e6, 0.01, NOW + 23_121, live=True)
+    sends = []
+
+    async def send(owner, symbol, **options):
+        assert not state.db.in_transaction
+        sends.append((symbol, clock[0] - NOW))
+        if len(sends) == 1:
+            clock[0] = NOW + 42_699
+            raise TimedOut()
+        clock[0] += 7_420 if symbol == "PRIORITYUSDT" else 24_000
+        return SimpleNamespace(message_id=len(sends))
+
+    transport = TelegramDelivery(
+        state, state.owner_id, lambda event, item, now: event["symbol"], lambda e: None
+    )
+    bot = SimpleNamespace(send_message=send)
+    await transport.send_due(bot, clock[0], clock=lambda: clock[0])
+    assert sends == [("PRIORITYUSDT", 29_194)]
+    clock[0] = NOW + 43_000
+    await transport.send_due(bot, clock[0], clock=lambda: clock[0])
+    assert len(sends) == 1
+    clock[0] = NOW + 45_000
+    await transport.send_due(bot, clock[0], clock=lambda: clock[0])
+    assert sends == [("PRIORITYUSDT", 29_194), ("PRIORITYUSDT", 45_000), ("ORDINARYUSDT", 52_420)]
+    (sent,) = (record for _, record in engine.history.items("outbox:telegram:") if record["priority"])
+    assert sent["state"] == "DELIVERED" and sent["completed_ms"] - NOW == 52_420
+    assert [attempt["result"] for attempt in sent["attempts"]] == ["TimedOut", "ACKNOWLEDGED"]
+    assert sent["attempts"][0]["acknowledgement"] == "UNKNOWN"
+
+
 def test_setting_change_cannot_coalesce_old_payload_or_strength_into_new_decision(state):
     engine = EventEngine(state, selected("price", "composite"))
     snapshot = state.snapshot()

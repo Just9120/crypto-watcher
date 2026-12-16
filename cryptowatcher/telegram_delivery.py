@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 AUDIT_QUEUE_SIZE = 20
 SEND_BATCH_SIZE = 20
 NORMAL_SEND_RESERVE = 4
+PRIORITY_RETRY_LOOKAHEAD_MS = 2_000
 
 
 class TelegramDelivery:
@@ -131,15 +132,20 @@ class TelegramDelivery:
                 continue
             if priority_left and not pending.startswith(TELEGRAM_PRIORITY):
                 # A send can wait on the network while new priority alerts
-                # become due. Recheck the index before starting ordinary work.
+                # become due. Leave the short first retry free of a new send.
+                now_ms = clock()
+                due_end = f"{PREFIX}{TELEGRAM_PRIORITY}{now_ms + 1:016d}"
+                approaching = list(self._due_priority(now_ms + PRIORITY_RETRY_LOOKAHEAD_MS))
                 fresh = next(
                     (
                         (key, value)
-                        for key, value in self._due_priority(clock())
-                        if value["delivery_id"] not in started
+                        for key, value in approaching
+                        if key < due_end and value["delivery_id"] not in started
                     ),
                     None,
                 )
+                if fresh is None and approaching:
+                    return  # The next batch handles the retry at its existing due time.
                 if fresh is not None:
                     batch.appendleft((pending, binding))
                     key, binding = fresh
