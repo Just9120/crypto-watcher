@@ -540,6 +540,44 @@ async def test_priority_first_retry_does_not_wait_behind_a_new_ordinary_send(sta
     assert sent["attempts"][0]["acknowledgement"] == "UNKNOWN"
 
 
+async def test_second_priority_timeout_reserves_the_last_attempt_before_the_minute(state):
+    engine = EventEngine(state, selected("composite"), watchlist_priority=lambda now: ("spot/PRIORITYUSDT",))
+    engine.observe("spot/PRIORITYUSDT/1m", window(), 1e6, 0.01, NOW + 20_198, live=True)
+    engine.observe("spot/ORDINARYUSDT/1m", window(), 1e6, 0.01, NOW + 23_000, live=True)
+    clock = [NOW + 26_224]
+    sends = []
+
+    async def send(owner, symbol, **options):
+        assert not state.db.in_transaction
+        sends.append((symbol, clock[0] - NOW))
+        if len(sends) <= 2 and symbol == "PRIORITYUSDT":
+            clock[0] = NOW + (44_000 if len(sends) == 1 else 54_950)
+            raise TimedOut()
+        clock[0] += 1_306 if symbol == "PRIORITYUSDT" else 10_000
+        return SimpleNamespace(message_id=len(sends))
+
+    transport = TelegramDelivery(
+        state, state.owner_id, lambda event, item, now: event["symbol"], lambda e: None
+    )
+    bot = SimpleNamespace(send_message=send)
+    await transport.send_due(bot, clock[0], clock=lambda: clock[0])
+    clock[0] = NOW + 46_129
+    await transport.send_due(bot, clock[0], clock=lambda: clock[0])
+    assert sends == [("PRIORITYUSDT", 26_224), ("PRIORITYUSDT", 46_129)]
+    clock[0] = NOW + 57_000
+    await transport.send_due(bot, clock[0], clock=lambda: clock[0])
+    assert sends == [
+        ("PRIORITYUSDT", 26_224),
+        ("PRIORITYUSDT", 46_129),
+        ("PRIORITYUSDT", 57_000),
+        ("ORDINARYUSDT", 58_306),
+    ]
+    (sent,) = (record for _, record in engine.history.items("outbox:telegram:") if record["priority"])
+    assert sent["completed_ms"] == NOW + 58_306
+    assert [attempt["result"] for attempt in sent["attempts"]] == ["TimedOut", "TimedOut", "ACKNOWLEDGED"]
+    assert [attempt["acknowledgement"] for attempt in sent["attempts"][:2]] == ["UNKNOWN", "UNKNOWN"]
+
+
 def test_setting_change_cannot_coalesce_old_payload_or_strength_into_new_decision(state):
     engine = EventEngine(state, selected("price", "composite"))
     snapshot = state.snapshot()
