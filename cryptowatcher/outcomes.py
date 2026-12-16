@@ -10,11 +10,13 @@ from typing import Any, Callable
 
 from .config import CLOSED_CANDLE_GRACE_MS, OwnerSettings
 from .events import PREFIX, History, identity
+from .queue_health import SLO_MS
 from .sources import Candle, Sources
 from .storage import StateError, Store, encode, json_payload
 
 MINUTE = 60_000
 DAY = 86_400_000
+TAIL_RECHECK_MS = 5000
 METHOD = "2"
 DEFINITION = {
     "version": METHOD,
@@ -489,22 +491,22 @@ class OutcomeWorker:
                 locally_ready = locally_ready and gap_reason is None
                 if gap_reason:
                     reason = gap_reason
-        if (
+        end = result.get("window_end_ms")
+        recent_tail = (
             result["state"] == "INCOMPLETE"
-            and job["state"] == "PENDING"
             and self.request_gap is not None
             and reason in (None, "REFERENCED_RECOVERY_PENDING")
-            and type(end := result.get("window_end_ms")) is int
+            and type(end) is int
             and result["missing_ranges"] == [(end - MINUTE, end)]
-            and 0 <= now_ms - end < CLOSED_CANDLE_GRACE_MS
-        ):
+        )
+        if recent_tail and job["state"] == "PENDING" and 0 <= now_ms - end < CLOSED_CANDLE_GRACE_MS:
             # The source can still arrive within its normal freshness window.
             # Its recovery was queued above. Keep the same admitted job and
             # deadline while waiting briefly for the exact final minute.
             with self.store.db:
                 self.history.delete(job["pending_key"])
                 job["next_attempt_ms"] = (
-                    now_ms if locally_ready else min(now_ms + 5000, end + CLOSED_CANDLE_GRACE_MS)
+                    now_ms if locally_ready else min(now_ms + TAIL_RECHECK_MS, end + CLOSED_CANDLE_GRACE_MS)
                 )
                 job["pending_key"] = pending_key(job["next_attempt_ms"], job["outcome_id"])
                 self.history.put(job["pending_key"], binding)
@@ -542,9 +544,12 @@ class OutcomeWorker:
                 # A readonly calculation can predate a candle already committed
                 # before publication. Re-admit on the existing worker cadence;
                 # do not spend another synchronous full calculation here.
-                job.update(
-                    state=result["state"], next_attempt_ms=now_ms if locally_ready else now_ms + MINUTE
-                )
+                retry_ms = now_ms + MINUTE
+                # Recovery can still be processing other streams when an already
+                # requested final minute arrives inside the outcome deadline.
+                if recent_tail and 0 <= now_ms - end < SLO_MS:
+                    retry_ms = min(now_ms + TAIL_RECHECK_MS, end + SLO_MS)
+                job.update(state=result["state"], next_attempt_ms=now_ms if locally_ready else retry_ms)
                 job["pending_key"] = pending_key(job["next_attempt_ms"], job["outcome_id"])
                 self.history.put(job["pending_key"], binding)
             if self.store.bounded and result["state"] == "COMPLETE":
