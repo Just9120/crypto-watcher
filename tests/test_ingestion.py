@@ -824,6 +824,74 @@ async def test_disconnected_close_is_recovered_once_the_new_socket_is_acknowledg
     assert radar.on_observation.call_args.args[-1] is True
 
 
+@pytest.mark.parametrize("queued", [False, True])
+async def test_verified_current_websocket_window_clears_transient_rest_failure(radar, monkeypatch, queued):
+    stream = "linear/BTCUSDT/15m"
+    close = NOW + 15 * 60_000
+    monkeypatch.setattr(radar, "server_now", lambda: close + 18_000)
+    radar._groups = {"linear:0": (stream,)}
+    readiness = [False]
+    monkeypatch.setattr(radar, "_subscription_ready", lambda _name: readiness[0])
+    radar.accept_message("linear", message("15m"), radar.streams)
+    radar.sources.blocked[stream] = "rest_recovery_failed"
+    radar._get = AsyncMock(side_effect=AssertionError("A current local window must not request REST"))
+    radar.on_observation = Mock()
+    assert not radar._pending
+    assert not radar.restore_current_window(stream)
+    readiness[0] = True
+
+    if queued:
+        assert await radar.repair_missing_close(stream, close)
+    else:
+        radar.queue_missing_closes()
+
+    assert stream not in radar.sources.blocked
+    assert radar.sources.windows[stream][NOW].source == "websocket"
+    assert stream not in radar._pending
+    radar.on_observation.assert_not_called()
+    radar._get.assert_not_awaited()
+
+
+@pytest.mark.parametrize("expired", [False, True])
+async def test_verified_ws_receipt_clears_rest_failure_while_repair_is_in_flight(radar, monkeypatch, expired):
+    stream = "linear/BTCUSDT/15m"
+    step = 15 * 60_000
+    close = NOW + step
+    clock = close + 18_000
+    monkeypatch.setattr(radar, "server_now", lambda: clock)
+    radar._groups = {"linear:0": (stream,)}
+    monkeypatch.setattr(radar, "_subscription_ready", lambda _name: True)
+    radar.sources.blocked[stream] = "rest_recovery_failed"
+    radar.queue_missing_closes()
+    assert radar._close_repairs[stream] == close
+
+    async def rest(*args):
+        nonlocal clock
+        radar.accept_message("linear", message("15m"), radar.streams)
+        if expired:
+            clock = close + step
+        return {"time": clock, "result": {"list": []}}
+
+    radar._get = AsyncMock(side_effect=rest)
+    assert await radar.repair_missing_close(stream, close)
+    assert (stream in radar.sources.blocked) is expired
+    radar._get.assert_awaited_once()
+
+
+async def test_current_close_with_a_real_window_hole_keeps_rest_recovery_required(radar, monkeypatch):
+    stream = "linear/BTCUSDT/15m"
+    close = NOW + 15 * 60_000
+    monkeypatch.setattr(radar, "server_now", lambda: close + 18_000)
+    radar._groups = {"linear:0": (stream,)}
+    monkeypatch.setattr(radar, "_subscription_ready", lambda _name: True)
+    radar.accept_message("linear", message("15m"), radar.streams)
+    radar.sources.windows[stream].pop(NOW - 2 * 15 * 60_000)
+    radar.sources.blocked[stream] = "rest_recovery_failed"
+    assert not await radar.repair_missing_close(stream, close)
+    radar.queue_missing_closes()
+    assert radar.sources.blocked[stream] == "rest_recovery_failed"
+
+
 def test_missing_close_repairs_share_a_bounded_queue_without_retry_fanout(radar, monkeypatch):
     original = radar.sources.windows["spot/BTCUSDT/1m"]
     streams = {f"spot/TEST{i}USDT/1m" for i in range(8)}

@@ -925,6 +925,8 @@ class BybitRadar(BybitREST):
             window = self.sources.windows.get(stream)
             if not window:
                 continue
+            if self.sources.blocked.get(stream) == "rest_recovery_failed":
+                self.restore_current_window(stream)
             step = int(stream.rsplit("/", 1)[1][:-1]) * 60_000
             close = now // step * step
             start = close - step
@@ -943,7 +945,7 @@ class BybitRadar(BybitREST):
         if not close <= self.server_now() < close + step or not self._close_repair_ready(stream):
             return False
         if start in window:
-            return True
+            return stream not in self.sources.blocked or self.restore_current_window(stream)
         if start - step not in window:
             return False
         result = await self._get(
@@ -958,15 +960,16 @@ class BybitRadar(BybitREST):
             },
         )
         current = self.sources.windows.get(stream)
-        if (
-            stream not in self.streams
-            or not self._close_repair_ready(stream)
-            or current is None
-            or start in current
-            or start - step not in current
-            or self._close_repairs.get(stream) != close
-        ):
-            return True  # The normal WS or scope path won the race.
+        if stream not in self.streams or not self._close_repair_ready(stream) or current is None:
+            return True  # Scope changed while the request was in flight.
+        if start in current:
+            return (
+                stream not in self.sources.blocked
+                or not close <= self.server_now() < close + step
+                or self.restore_current_window(stream)
+            )
+        if start - step not in current or self._close_repairs.get(stream) != close:
+            return True  # The original repair is no longer current.
         clock = int(result["time"])
         rows = result["result"]["list"]
         if not rows or not close <= clock < close + step or not close <= self.server_now() < close + step:
@@ -1039,12 +1042,17 @@ class BybitRadar(BybitREST):
         """Reuse a complete closed local window, without producing an observation."""
         self.sources.load(stream)
         blocked = self.sources.blocked.get(stream)
-        if blocked not in (None, "stream_disconnected"):
+        if blocked not in (None, "stream_disconnected", "rest_recovery_failed"):
             return False
         minimum = self._calculation_window_size(self.store.snapshot().settings, stream)
         if not self._current_window(self.sources, stream, minimum):
             return False
-        if blocked == "stream_disconnected":
+        if blocked == "rest_recovery_failed":
+            # Only a current, contiguous subscribed WS window supersedes a failed REST request.
+            window = self.sources.windows[stream]
+            if window[max(window)].source != "websocket" or not self._close_repair_ready(stream):
+                return False
+        if blocked is not None:
             self.sources.blocked.pop(stream)
         return True
 

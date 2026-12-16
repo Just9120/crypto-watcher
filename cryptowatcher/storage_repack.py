@@ -715,9 +715,26 @@ def work(
             "INSERT INTO market_meta VALUES('numeric_price_runtime','1') ON CONFLICT(key) DO NOTHING"
         )
         catalogue_repack.activate(store)
+        projection_turn = False
+        if (
+            episode_projection_pending
+            and state.get("initial_reclaim_complete") is True
+            and not defer_compaction
+        ):
+            remaining_turns = state.get("episode_projection_turns", 0)
+            if type(remaining_turns) is not int or not 0 <= remaining_turns < 4:
+                raise ValueError("Invalid projection maintenance turn; database preserved")
+            state["episode_projection_turns"] = (remaining_turns + 1) % 4
+            projection_turn = remaining_turns == 3 and episode_cohort_index.blocks_cohort_measurement(
+                store.db
+            )
+        if projection_turn and time.monotonic() < deadline:
+            # A mature reader needs the initial archive and a bounded live overlay.
+            # Reserve at most one existing slice in four without moving the other checkpoints.
+            episode_cohort_index.advance(store, batch, deadline)
         # Give the older live inbox the start of every other existing slice.
         # Interleaved slices still advance the durable cursor for other work.
-        if reserve_inbox_turn:
+        if reserve_inbox_turn and time.monotonic() < deadline:
             if context_age > catalogue_age:
                 advance_context()
             else:
@@ -757,13 +774,12 @@ def work(
             elif phase == 7:
                 state["key_registry_complete"] = drain_registry(store.db, state, batch, deadline)
             elif phase == 8:
+                projection_due = episode_projection_pending and not projection_turn
                 # Both scans need a turn at the beginning of this phase. The
                 # legacy generation collector can take all remaining wall time.
-                projection_first = (
-                    state.pop("episode_projection_first", False) is True and episode_projection_pending
-                )
+                projection_first = state.pop("episode_projection_first", False) is True and projection_due
                 meter_deadline = deadline
-                if episode_projection_pending:
+                if projection_due:
                     midpoint = (time.monotonic() + deadline) / 2
                     if projection_first:
                         episode_cohort_index.advance(store, batch, midpoint)
@@ -772,7 +788,7 @@ def work(
                         meter_deadline = midpoint
                 if time.monotonic() < meter_deadline:
                     state["cohort_meter_complete"] = drain_cohorts(store.db, batch, meter_deadline)
-                if episode_projection_pending and not projection_first and time.monotonic() < deadline:
+                if projection_due and not projection_first and time.monotonic() < deadline:
                     episode_cohort_index.advance(store, batch, deadline)
             elif phase == 9 and not state.get("source_transfer_complete"):
                 categories = ("candles", "source_blocks", "source_block_indexes")
