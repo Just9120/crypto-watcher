@@ -420,6 +420,7 @@ def work(
         catalogue_repack,
         context_tile_maintenance,
         context_tiles,
+        episode_cohort_index,
         numeric_frame_work,
         numeric_frames,
         numeric_refs,
@@ -580,6 +581,13 @@ def work(
     quality_frames.install(store.db)
     context_tiles.install(store.db, store.cached_bytes)
     parent_affinity.install(store.db, store.cached_bytes)
+    episode_projection = (
+        store.get_runtime("radar:v1:outcome-method:2") is not None
+        and store.get_runtime("radar:v1:outcome-method:1") is None
+    )
+    if episode_projection:
+        episode_cohort_index.install(store.db)
+    episode_projection_pending = episode_projection and episode_cohort_index.pending(store.db)
     maintenance = catalogue_repack.status(store, now_ms)
     frame_maintenance = quality_frames.status(store.db, now_ms)
     context_maintenance = context_tile_maintenance.status(store.db, now_ms)
@@ -605,6 +613,7 @@ def work(
         and state.get("numeric_frames", {}).get("initial_complete")
         and state.get("numeric_frame_initial_reclaim_complete")
         and not maintenance["pending_work"]
+        and not episode_projection_pending
         and not frame_maintenance["pending_work"]
         and not context_maintenance["pending_work"]
         and not numeric_maintenance["pending_work"]
@@ -630,6 +639,8 @@ def work(
             state = {**state, "context_tile_maintenance": context_maintenance}
         if state.get("numeric_frame_maintenance", {}).get("pending_work"):
             state = {**state, "numeric_frame_maintenance": numeric_maintenance}
+        if state.get("episode_projection_pending"):
+            state = {**state, "episode_projection_pending": False}
         return state
     if state.get("version") == 13:
         # CQ5 needs one fresh finite quality pass. Preserve the original domain
@@ -746,7 +757,10 @@ def work(
             elif phase == 7:
                 state["key_registry_complete"] = drain_registry(store.db, state, batch, deadline)
             elif phase == 8:
-                state["cohort_meter_complete"] = drain_cohorts(store.db, batch, deadline)
+                meter_budget = (time.monotonic() + deadline) / 2 if episode_projection_pending else deadline
+                state["cohort_meter_complete"] = drain_cohorts(store.db, batch, meter_budget)
+                if episode_projection_pending:
+                    episode_cohort_index.advance(store, batch, deadline)
             elif phase == 9 and not state.get("source_transfer_complete"):
                 categories = ("candles", "source_blocks", "source_block_indexes")
 
@@ -939,5 +953,7 @@ def work(
             and not maintenance["pending_work"]
         ):
             state["source_column_initial_reclaim_complete"] = True
+        if episode_projection:
+            state["episode_projection_pending"] = episode_cohort_index.pending(store.db)
         store.put_runtime("storage_repack", state)
     return state
