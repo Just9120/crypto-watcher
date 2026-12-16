@@ -440,3 +440,56 @@ async def test_exact_outcome_tail_after_source_grace_rechecks_until_its_original
             assert history.get(head)["state"] == "INCOMPLETE"
     finally:
         await radar.close()
+
+
+@pytest.mark.parametrize(("per_job", "completed"), [(0.001, 6), (0.007, 4)])
+async def test_ready_outcome_recovery_keeps_active_budget_when_market_tasks_run(
+    store, monkeypatch, per_job, completed
+):
+    from types import SimpleNamespace
+
+    from cryptowatcher import analytics_recovery
+    from cryptowatcher.sources import Candle
+
+    enable(store.db)
+    store.bounded = True
+    radar = BybitRadar(store)
+    active = 40.0
+    now = NOW + 200
+    monkeypatch.setattr(radar, "server_now", lambda: now + int((active - 40.0) * 1000))
+    store.clock_ms = radar.server_now
+    recovery = AnalyticsRecovery(store, radar)
+    streams = [f"linear/SIM{i:03d}USDT/1m" for i in range(6)]
+    start, end = NOW - MINUTE, NOW
+    for stream in streams:
+        with store.db:
+            recovery.history.put("hold:" + stream + ":owner", {"start": start, "end": end})
+        assert recovery.request(stream, start, end) == "REFERENCED_RECOVERY_PENDING"
+        Sources(store).put(
+            stream, [Candle.parse([start, 100, 101, 99, 100, 1, 400], "1m", "websocket", now, now)]
+        )
+
+    async def let_market_work_run(delay):
+        nonlocal active
+        assert delay == 0
+        active += 0.035
+
+    complete_locally = recovery.complete_locally
+
+    def check_local_range(*args):
+        nonlocal active
+        active += per_job
+        return complete_locally(*args)
+
+    monkeypatch.setattr(analytics_recovery, "time", SimpleNamespace(monotonic=lambda: active))
+    monkeypatch.setattr(analytics_recovery, "asyncio", SimpleNamespace(sleep=let_market_work_run))
+    monkeypatch.setattr(recovery, "complete_locally", check_local_range)
+    try:
+        await recovery.retire_satisfied(now)
+        assert recovery.history.count("analytics-gap-pending:") == len(streams) - completed
+        final = [job for _, job in recovery.history.items("analytics-gap:") if job["state"] == "COMPLETE"]
+        assert len(final) == completed
+        assert max(job["completed_ms"] for job in final) > now
+        assert store.get_runtime("analytics_progress:analytics-gap")["completed_total"] == completed
+    finally:
+        await radar.close()

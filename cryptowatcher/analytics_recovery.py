@@ -460,27 +460,32 @@ class AnalyticsRecovery:
             "SELECT key,payload_json FROM runtime WHERE key>? AND key<? ORDER BY key LIMIT ?",
             (cursor or prefix, prefix + "~", batch),
         ).fetchall()
-        deadline = time.monotonic() + 0.025
+        active_seconds = 0.0
         for row in rows:
-            if time.monotonic() >= deadline:
+            if active_seconds >= 0.025:
                 break
+            started = time.monotonic()
+            current = max(now, self.market.server_now())
             binding = json_payload(row[1])
             pending = row[0][len("radar:v1:") :]
             job = self.history.get("analytics-gap:" + binding["id"])
             if job is None or job["state"] in ("COMPLETE", "SUPERSEDED") or job.get("pending_key") != pending:
                 with self.store.db:
                     self.history.delete(pending)
-            elif self.owner_deadline(job["stream"], job["start"], job["end"], now) is None:
-                self.finish_unowned(job, pending, now)
+            elif self.owner_deadline(job["stream"], job["start"], job["end"], current) is None:
+                self.finish_unowned(job, pending, current)
             elif job.get("closed_data_ready") is True or self.complete_locally(
                 job["stream"], job["start"], job["cursor_end"]
             ):
-                self.finish_local(job, pending, now)
+                self.finish_local(job, pending, max(current, self.market.server_now()))
             elif (live := self.market._pending.get(job["stream"])) is not None and live[0] < 20:
                 # An admitted outcome can declare its gap before reconciliation
                 # has put the corresponding live stream into the fetch queue.
-                self.market.prioritize_outcome_candle(job["stream"], job["start"], job["cursor_end"], now)
+                self.market.prioritize_outcome_candle(job["stream"], job["start"], job["cursor_end"], current)
             cursor = row[0]
+            # The slice budgets this worker's own work. Market tasks still get
+            # a turn after each job, without using up the remaining budget.
+            active_seconds += time.monotonic() - started
             await asyncio.sleep(0)
         if len(rows) < batch and (not rows or cursor == rows[-1][0]):
             cursor = ""
