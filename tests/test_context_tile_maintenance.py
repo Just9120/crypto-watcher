@@ -1,6 +1,7 @@
 import copy
 import time
 from contextlib import closing
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -86,6 +87,57 @@ def test_partial_progress_keeps_the_original_live_queue_age_until_the_last_chunk
     assert pending["body_gc_pending"] and pending["pending_work"]
     tick(store, state, now=now + 2)
     assert not maintenance.status(store.db, now + 2)["pending_work"]
+
+
+def test_due_expiry_cannot_consume_every_slice_before_live_packing(store, monkeypatch):
+    setup(store, 0)
+    state = {}
+    assert tick(store, state)
+    with store.db:
+        for instrument in ("spot/AAAUSDT", "spot/BBBUSDT", "spot/CCCUSDT"):
+            keys = [save_context(store.db, "instrument", instrument, values(index)) for index in range(8)]
+            tiles.publish(store.db, keys)
+    assert tick(store, state, now=BASE + DAY)
+
+    now = BASE + 4 * DAY
+    store.clock_ms = lambda: now
+    with store.db:
+        for index in range(64):
+            value = values(index)
+            value["available_at_ms"] += 4 * DAY
+            value["market_observation_ms"] += 4 * DAY
+            save_context(store.db, "instrument", "spot/LIVEUSDT", value)
+    real_expire = tiles.expire
+    elapsed = [0.0]
+
+    def slow_expiry(*args, **kwargs):
+        result = real_expire(*args, **kwargs)
+        elapsed[0] += 0.050
+        return result
+
+    monkeypatch.setattr(maintenance, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+    monkeypatch.setattr(tiles, "expire", slow_expiry)
+    with store.db:
+        store.db.execute("BEGIN IMMEDIATE")
+        maintenance.advance(store.db, state, 64, elapsed[0] + 0.040, now_ms=now)
+    assert state.get("points_moved", 0) == 0
+    assert (
+        store.db.execute("SELECT count(*) FROM market_context_tiles WHERE due<=?", (now,)).fetchone()[0] == 2
+    )
+
+    with closing(Store(store.path, store.owner_id)) as reopened:
+        reopened.clock_ms = lambda: now
+        with reopened.db:
+            reopened.db.execute("BEGIN IMMEDIATE")
+            maintenance.advance(reopened.db, state, 64, elapsed[0] + 0.040, now_ms=now)
+        assert state["points_moved"] == 64
+        assert (
+            reopened.db.execute("SELECT count(*) FROM market_context_tiles WHERE due<=?", (now,)).fetchone()[
+                0
+            ]
+            == 1
+        )
+        assert read_context(reopened.db, "instrument", "spot/LIVEUSDT", now)["available_at_ms"] == now
 
 
 def test_minute_aligned_ticker_streams_become_eligible_at_separate_points(store):

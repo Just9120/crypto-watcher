@@ -49,6 +49,8 @@ def validate(state: dict[str, Any]) -> None:
         raise StateError("Missing context tile initial boundary")
     if state.get("initial_complete") and state["cursor"] != state["upper"]:
         raise StateError("Incomplete context tile initial scan")
+    if type(state.get("pack_first", False)) is not bool:
+        raise StateError("Invalid context tile maintenance turn")
     for field in ("rows_examined", "points_moved", "tiles_created", "fallback_points"):
         if field in state and (type(state[field]) is not int or not 0 <= state[field] < 2**63):
             raise StateError("Invalid context tile progress")
@@ -205,12 +207,29 @@ def advance(
                 "SELECT stream,kind,at FROM market_context ORDER BY stream DESC,kind DESC,at DESC LIMIT 1"
             ).fetchone()
             working.update(version=1, upper=list(upper) if upper else list(SENTINEL), cursor=list(SENTINEL))
-        tiles.expire(db, now_ms, batch=1)
+        competing_work = (
+            working.get("initial_complete") is True
+            and db.execute(
+                "SELECT 1 FROM market_context_tile_pending WHERE eligible_at<=? LIMIT 1", (now_ms,)
+            ).fetchone()
+            is not None
+            and db.execute("SELECT 1 FROM market_context_tiles WHERE due<=? LIMIT 1", (now_ms,)).fetchone()
+            is not None
+        )
+        # One expiration can use the entire shared slice. Give live packing
+        # a first turn on the next slice while both queues have work.
+        packed_first = competing_work and working.get("pack_first", False)
+        if competing_work:
+            working["pack_first"] = not packed_first
+        if packed_first:
+            _step(db, working, batch, now_ms)
+        if not packed_first or time.monotonic() < deadline:
+            tiles.expire(db, now_ms, batch=1)
         garbage = db.execute(
             "SELECT id FROM market_context_bodies WHERE refs=0 LIMIT ?", (min(batch, 64),)
         ).fetchall()
         db.executemany("DELETE FROM market_context_bodies WHERE id=? AND refs=0", garbage)
-        for _ in range(min(batch, 64)):
+        for _ in range(min(batch, 64) - int(packed_first)):
             if time.monotonic() >= deadline or not _step(db, working, batch, now_ms):
                 break
         if time.monotonic() < deadline:
