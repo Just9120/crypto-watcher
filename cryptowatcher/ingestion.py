@@ -50,6 +50,7 @@ ROTATION_CUTOFF_MS = 25_000
 MAX_PREPARED_ROTATION_SOCKETS = 2
 ROTATION_ACK_SECONDS = 6
 ROTATION_WINDOW_SECONDS = 4
+ROTATION_MAX_NEW_WINDOWS = 8
 ObservationCallback = Callable[[str, list[Candle], float, float, int, bool], None]
 
 
@@ -167,6 +168,45 @@ def _rotation_batch(
         if len(component | batch) <= MAX_PREPARED_ROTATION_SOCKETS:
             batch.update(component)
     return batch
+
+
+def _admit_rotation_windows(
+    current: dict[str, tuple[str, ...]],
+    target: dict[str, tuple[str, ...]],
+    priority: tuple[str, ...],
+) -> dict[str, tuple[str, ...]]:
+    """Limit genuinely new windows without dropping retained topic owners."""
+    live = {stream for group in current.values() for stream in group}
+    desired = {stream for group in target.values() for stream in group}
+    incoming = desired - live
+    if len(incoming) <= ROTATION_MAX_NEW_WINDOWS:
+        return target
+    ranks = {instrument: i for i, instrument in enumerate(dict.fromkeys(priority))}
+    admitted = set(
+        sorted(
+            incoming,
+            key=lambda stream: (
+                ranks.get(stream.rsplit("/", 1)[0], len(ranks)),
+                stream,
+            ),
+        )[:ROTATION_MAX_NEW_WINDOWS]
+    )
+    result = {}
+    for name, group in target.items():
+        limited = tuple(stream for stream in group if stream in live or stream in admitted)
+        if len(limited) < len(group):
+            # Keep still-healthy outgoing slots until their replacements are
+            # prepared. Their owners remain untouched across a failed ACK.
+            outgoing = (stream for stream in current.get(name, ()) if stream not in desired)
+            for stream in outgoing:
+                combined = (*limited, stream)
+                if len(limited) >= len(group) or len(json.dumps([topic(s) for s in combined])) > 20_000:
+                    break
+                limited = combined
+        if limited:
+            before = current.get(name, ())
+            result[name] = before if set(limited) == set(before) else limited
+    return result
 
 
 @dataclass
@@ -554,6 +594,14 @@ class BybitRadar(BybitREST):
                 new_streams = {stream for group in new_groups.values() for stream in group}
                 changed_groups = batch
             planned = bool(changed_groups)
+        if planned and self.store.bounded:
+            admitted_groups = _admit_rotation_windows(self._groups, new_groups, (*manual, *automatic_keys))
+            if admitted_groups != new_groups:
+                partial_rotation = True
+                new_groups = admitted_groups
+                changed_groups = _group_changes(self._groups, new_groups)
+                new_streams = {stream for group in new_groups.values() for stream in group}
+                planned = bool(changed_groups)
         rotation_now = self.server_now()
         minute_ms = rotation_now % 60_000
         retiring = self._groups.keys() & changed_groups

@@ -377,6 +377,18 @@ def prospective_episode_cohorts(store: Store, seconds: float) -> dict[str, Any]:
     history = History(store)
     with read_snapshot(store):
         if store.bounded and reading(store.db):
+            from .episode_cohort_index import installed
+            from .episode_cohorts import read_cohorts
+
+            if store.readonly and installed(store.db):
+                indexed = read_cohorts(store, max(0, deadline - time.monotonic()))
+                if indexed.get("reason") != "COHORT_INDEX_BACKFILL":
+                    return indexed
+                (cold_revisions,) = store.db.execute(
+                    "SELECT coalesce(sum(n),0) FROM market_cold_cohort_revisions WHERE revision=1"
+                ).fetchone()
+                if cold_revisions > CATALOGUE_MEMBERSHIPS:
+                    return indexed
             store.db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             try:
                 report = _episode_cohort_report(
@@ -926,6 +938,8 @@ def snapshot(store: Store, *, deep: bool = False, cohorts: bool = False) -> dict
             "stability_blockers": ["UNMETERED_LEGACY_LAYOUT"],
         }
     started = time.monotonic()
+    if cohorts:
+        store.db.execute("PRAGMA temp_store=FILE")
     store.db.execute("BEGIN")
     try:
         storage = report(store)

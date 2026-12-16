@@ -41,6 +41,7 @@ def validate(store: Store, state: dict[str, Any], version: int) -> None:
         "context_tile_initial_reclaim_complete",
         "parent_affinity_initial_reclaim_complete",
         "numeric_frame_initial_reclaim_complete",
+        "episode_projection_pending",
     ):
         if name in state and type(state[name]) is not bool:
             raise StateError("Invalid catalogue repack completion")
@@ -158,4 +159,5 @@ def busy(state: dict[str, Any]) -> bool:
         or state.get("quality_frame_maintenance", {}).get("pending_work")
         or state.get("context_tile_maintenance", {}).get("pending_work")
         or state.get("numeric_frame_maintenance", {}).get("pending_work")
+        or state.get("episode_projection_pending")
     )
