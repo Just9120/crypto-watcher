@@ -10,7 +10,7 @@ from contextlib import suppress
 from typing import Any, Callable
 
 from telegram import MessageEntity
-from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
+from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError, TimedOut
 
 from .detectors import freshness
 from .events import PREFIX, TELEGRAM_PENDING, TELEGRAM_PRIORITY, History, telegram_pending_key
@@ -21,6 +21,7 @@ AUDIT_QUEUE_SIZE = 20
 SEND_BATCH_SIZE = 20
 NORMAL_SEND_RESERVE = 4
 PRIORITY_RETRY_LOOKAHEAD_MS = 2_000
+PRIORITY_ACK_SLO_MS = 60_000
 
 
 class TelegramDelivery:
@@ -235,12 +236,23 @@ class TelegramDelivery:
                             )
                             candidate["state"] = "RETRY"
                         else:
-                            retry = (
-                                float(exc.retry_after)
+                            failed_at = clock()
+                            age_ms = failed_at - event["market_observation_ms"]
+                            attempts = len(candidate["attempts"])
+                            retry_ms = (
+                                int(float(exc.retry_after) * 1000)
                                 if isinstance(exc, RetryAfter)
-                                else min(300, 2 ** min(len(candidate["attempts"]), 8))
+                                else min(300, 2 ** min(attempts, 8)) * 1000
                             )
-                            candidate.update(state="RETRY", next_attempt_ms=clock() + int(retry * 1000))
+                            if (
+                                candidate.get("priority") is True
+                                and attempts == 2
+                                and isinstance(exc, TimedOut)
+                                and 0 <= age_ms < PRIORITY_ACK_SLO_MS - PRIORITY_RETRY_LOOKAHEAD_MS
+                            ):
+                                # Keep the third attempt inside the same reservation as the first retry.
+                                retry_ms = PRIORITY_RETRY_LOOKAHEAD_MS
+                            candidate.update(state="RETRY", next_attempt_ms=failed_at + retry_ms)
                             if not isinstance(exc, RetryAfter):
                                 candidate["attempts"][-1]["acknowledgement"] = "UNKNOWN"
                         self.history.delete(candidate["pending_key"])
