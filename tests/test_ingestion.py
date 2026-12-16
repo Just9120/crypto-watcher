@@ -1702,6 +1702,57 @@ async def test_cancel_at_subscription_ack_completion_is_not_lost(radar):
         await radar.close()
 
 
+@pytest.mark.parametrize("first_market", ["spot", "linear"])
+@pytest.mark.parametrize("existing_scope_change", [False, True])
+async def test_second_market_does_not_use_live_rotation_to_start_its_first_scope(
+    store, monkeypatch, first_market, existing_scope_change
+):
+    from cryptowatcher.market_storage import enable
+
+    enable(store.db)
+    store.bounded = True
+    radar = BybitRadar(store, connector=lambda *args, **kwargs: Socket())
+    radar._started = True
+    monkeypatch.setattr(radar, "server_now", lambda: NOW + 31_000)
+    settings = store.snapshot().settings
+    second = "linear" if first_market == "spot" else "spot"
+
+    def discover_market(market, symbols):
+        for name in symbols:
+            instrument, _ = classify(market, metadata(symbol=name, market=market))
+            assert instrument is not None
+            radar.instruments[instrument.key] = instrument
+            radar.tickers[instrument.key] = {"turnover24h": "2000000", "lastPrice": "100"}
+        radar.metadata_at[market] = radar.tickers_at[market] = ingestion.time.monotonic()
+
+    try:
+        discover_market(first_market, ["EXAMPLEUSDT"])
+        await radar.reconcile(settings)
+        name = f"{first_market}:0"
+        await wait_condition(lambda: radar._subscription_ready(name))
+        original = radar._sessions[name]
+        original_streams = set(radar.streams)
+        radar._get = AsyncMock(side_effect=MarketError("fixture_should_use_the_normal_recovery_workers"))
+        if existing_scope_change:
+            discover_market(first_market, ["EXISTINGCHANGEUSDT"])
+        symbols = [f"DEFER{i}USDT" for i in range(55)]
+        discover_market(second, symbols)
+        expected = {f"{second}/{symbol}/{tf}" for symbol in symbols for tf in ("5m", "15m")}
+        await radar.reconcile(settings)
+        assert radar._sessions[name] is original and not original.done()
+        assert radar.streams == original_streams | expected
+        assert expected <= radar._pending.keys()
+        radar._get.assert_not_awaited()
+        assert radar._scope_deferred is existing_scope_change
+        await wait_condition(lambda: all(radar._subscription_ready(group) for group in radar._groups))
+        if existing_scope_change:
+            await radar.reconcile(settings)
+            assert radar._scope_deferred
+            assert radar._sessions[name] is original and radar.streams == original_streams | expected
+    finally:
+        await radar.close()
+
+
 async def test_wide_linear_shards_ack_independently_before_closed_candle_work(radar, monkeypatch):
     streams = [f"linear/C{i}USDT/{tf}" for i in range(90) for tf in TIMEFRAMES]
     radar.streams = set(streams)

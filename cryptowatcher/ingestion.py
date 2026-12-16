@@ -256,6 +256,7 @@ class BybitRadar(BybitREST):
         self._started = False
         self._scope_revision: int | None = None
         self._scope_deferred = False
+        self._bootstrapped_markets: set[str] = set()
         self.followed_instruments: Callable[[], set[str]] | None = None
         self._scope_followed: frozenset[str] = frozenset()
         self._fast_watchlist_overflow = 0
@@ -384,6 +385,7 @@ class BybitRadar(BybitREST):
         self._sessions.clear()
         self._retiring_sessions.clear()
         self._groups.clear()
+        self._bootstrapped_markets.clear()
         self._started = False
         await super().close()
 
@@ -578,6 +580,20 @@ class BybitRadar(BybitREST):
             and scope_revision == self._scope_revision
         )
         partial_rotation = False
+        if planned:
+            initial_groups = {
+                name: group
+                for name, group in new_groups.items()
+                if name.split(":", 1)[0] not in self._bootstrapped_markets
+            }
+            if initial_groups:
+                # The first discovery of the other market only adds sockets.
+                # Keep all current groups and let normal bounded recovery load its windows.
+                partial_rotation = bool(changed_groups - initial_groups.keys())
+                new_groups = self._groups | initial_groups
+                new_streams = {stream for group in new_groups.values() for stream in group}
+                changed_groups = set(initial_groups)
+                planned = False
         if planned and len(changed_groups) > MAX_PREPARED_ROTATION_SOCKETS:
             batch = _rotation_batch(self._groups, new_groups, changed_groups)
             if not batch:
@@ -760,7 +776,9 @@ class BybitRadar(BybitREST):
                     name="ingestion:ws:" + name,
                 )
         self._groups = new_groups
+        self._bootstrapped_markets.update(name.split(":", 1)[0] for name in new_groups)
         self._scope_followed = followed
+        self._scope_deferred |= partial_rotation
 
     async def _prepare_rotation_windows(self, added: set[str], settings: OwnerSettings) -> Sources | None:
         """Prepare new closed inputs before making a still-healthy scope give up ownership."""
