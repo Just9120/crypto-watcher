@@ -16,6 +16,7 @@ from .history_codec import MARKER, SCHEMA
 from .storage import StateError, Store, encode
 
 DAY_MS = 86_400_000
+PENDING_OVERLAY_LIMIT = 4096
 EVENT, EPISODE = (record_blocks.KINDS.index(name) for name in ("event", "episode"))
 
 
@@ -271,11 +272,26 @@ def advance(store: Store, batch: int, deadline: float) -> bool:
     )
 
 
-def pending(db: sqlite3.Connection) -> bool:
+def backfill_pending(db: sqlite3.Connection) -> bool:
     row = db.execute("SELECT ceiling,cursor FROM market_episode_projection_scan WHERE id=1").fetchone()
     if row is None or not 0 <= row[1] <= row[0]:
         raise StateError("Invalid episode projection checkpoint")
+    return row[1] != row[0]
+
+
+def pending(db: sqlite3.Connection) -> bool:
     return (
-        row[1] != row[0]
+        backfill_pending(db)
         or db.execute("SELECT 1 FROM market_episode_projection_pending LIMIT 1").fetchone() is not None
+    )
+
+
+def blocks_cohort_measurement(db: sqlite3.Connection) -> bool:
+    return (
+        backfill_pending(db)
+        or db.execute(
+            "SELECT 1 FROM market_episode_projection_pending ORDER BY kind,identity LIMIT 1 OFFSET ?",
+            (PENDING_OVERLAY_LIMIT,),
+        ).fetchone()
+        is not None
     )

@@ -448,6 +448,64 @@ def test_aging_catalogue_inbox_and_existing_repack_phases_get_alternating_first_
     assert calls == ["inbox", "bundles", "inbox"]
 
 
+def test_projection_turn_survives_reopen_while_old_catalogue_work_fills_the_budget(store, monkeypatch):
+    from cryptowatcher import catalogue_compaction, episode_cohort_index, storage_repack
+
+    bounded(store)
+    with monkeypatch.context() as setup:
+        setup.setattr(episode_cohort_index, "install", lambda db: None)
+        setup.setattr(episode_cohort_index, "pending", lambda db: False)
+        observe(store, OutcomeWorker(store))
+        mature = complete(store)
+    assert mature["initial_reclaim_complete"]
+    assert not episode_cohort_index.installed(store.db)
+    store.clock_ms = lambda: NOW + 10 * MINUTE
+    observe(store, OutcomeWorker(store), NOW + 10 * MINUTE)
+    assert catalogue_queue.header(store.db)["count"]
+    store.put_runtime("storage_repack", {**mature, "next_phase": 14})
+
+    clock = [0.0]
+    visits = []
+    original_advance = episode_cohort_index.advance
+
+    def exhaust(label):
+        def work(*args):
+            visits.append(label)
+            clock[0] += 1.0
+
+        return work
+
+    def advance(*args):
+        visits.append("projection")
+        result = original_advance(*args)
+        clock[0] += 1.0
+        return result
+
+    monkeypatch.setattr(storage_repack.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(catalogue_repack, "maintenance", exhaust("inbox"))
+    monkeypatch.setattr(catalogue_compaction, "advance", exhaust("bundles"))
+    monkeypatch.setattr(episode_cohort_index, "advance", advance)
+    now = NOW + 11 * MINUTE
+
+    def tick(current, offset):
+        prior = current.get_runtime("storage_repack")
+        current.put_runtime("storage_repack", {**prior, "next_phase": 14})
+        return storage_repack.work(current, now + offset)
+
+    tick(store, 0)
+    tick(store, 1)
+    with closing(Store(store.path, store.owner_id)) as reopened:
+        reopened.clock_ms = store.clock_ms
+        tick(reopened, 2)
+        tick(reopened, 3)
+        assert visits[:4] == ["inbox", "bundles", "inbox", "projection"]
+        assert reopened.db.execute("SELECT cursor FROM market_episode_projection_scan").fetchone()[0] > 0
+        assert reopened.db.execute("SELECT count(*) FROM market_episode_projection_events").fetchone()[0] > 0
+        tick(reopened, 4)
+        tick(reopened, 5)
+        assert visits[-2:] == ["inbox", "bundles"]
+
+
 def test_idle_return_refreshes_a_pre_checkpoint_reclaim_gauge_without_writing_another_checkpoint(store):
     from cryptowatcher.catalogue_repack import busy, status
 

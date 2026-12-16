@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from typing import Any
 
-from .episode_cohort_index import EPISODE, EVENT, Projector
+from .episode_cohort_index import EPISODE, EVENT, PENDING_OVERLAY_LIMIT, Projector
 from .events import PREFIX, History
 from .record_blocks import Coordinate
 from .storage import StateError, Store
@@ -56,9 +56,10 @@ def read_cohorts(store: Store, seconds: float = 60) -> dict[str, Any]:
     if db.execute("SELECT ceiling<>cursor FROM market_episode_projection_scan").fetchone()[0]:
         return {"state": "PARTIAL_BUDGET", "reason": "COHORT_INDEX_BACKFILL"}
     pending = db.execute(
-        "SELECT kind,identity FROM market_episode_projection_pending ORDER BY kind,identity LIMIT 4097"
+        "SELECT kind,identity FROM market_episode_projection_pending ORDER BY kind,identity LIMIT ?",
+        (PENDING_OVERLAY_LIMIT + 1,),
     ).fetchall()
-    if len(pending) > 4096:
+    if len(pending) > PENDING_OVERLAY_LIMIT:
         return {"state": "PARTIAL_BUDGET", "reason": "COHORT_INDEX_PENDING_BUDGET"}
     db.execute("SAVEPOINT projected_episode_snapshot")
     try:
