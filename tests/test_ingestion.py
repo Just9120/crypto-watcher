@@ -2258,6 +2258,40 @@ async def test_rest_bootstrap_history_never_queues_live(radar, infrastructure):
     await radar.close()
 
 
+@pytest.mark.parametrize("radar", ["plain", "normalized", "tiles"], indirect=True)
+async def test_matching_websocket_close_confirms_rest_tail_in_a_producer_transaction(
+    radar, infrastructure, monkeypatch
+):
+    monkeypatch.setattr(radar, "server_now", lambda: radar._server_ms)
+    controller = Controller(infrastructure, radar.store, radar)
+    observed = Mock(wraps=controller.engine.observe)
+    monkeypatch.setattr(controller.engine, "observe", observed)
+    stream = "linear/BTCUSDT/1m"
+    frame = message("1m")
+    candle = frame["data"][0]
+    rest = Candle.parse(
+        [candle[k] for k in ("start", "open", "high", "low", "close", "volume", "turnover")],
+        "1m",
+        "rest",
+        frame["ts"] + 1,
+        frame["ts"],
+    )
+    try:
+        radar.sources.put(stream, [rest], recovery=True)
+        assert stream not in radar.sources.live
+        radar._close_repairs[stream] = rest.end
+        radar.accept_message("linear", frame, radar.streams, received_ms=rest.end + 2)
+        assert radar.sources.live[stream] == rest.start and stream not in radar._close_repairs
+        observed.assert_called_once()
+        assert observed.call_args.kwargs["live"] and observed.call_args.kwargs["commit"] is False
+        assert atomic_source_value(radar.store, stream, rest.start)["source"] == "rest"
+        assert not radar.store.db.in_transaction
+        radar.accept_message("linear", frame, radar.streams, received_ms=rest.end + 3)
+        observed.assert_called_once()
+    finally:
+        await radar.close()
+
+
 def atomic_source_value(store, stream, start):
     if store.bounded:
         from cryptowatcher.market_storage import read

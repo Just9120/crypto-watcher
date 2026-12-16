@@ -404,3 +404,39 @@ async def test_exact_recent_outcome_tail_uses_existing_source_grace(store, arriv
             assert history.get(job_key) is None and history.get(warning_key) is None
     finally:
         await radar.close()
+
+
+@pytest.mark.parametrize("arrival", ["websocket", "missing"])
+async def test_exact_outcome_tail_after_source_grace_rechecks_until_its_original_deadline(store, arrival):
+    _, radar, recovery, worker, job, event = prepare(store)
+    due = job["due_ms"]
+    clock = [due + 36_768]
+    radar.server_now = lambda: clock[0]
+    history = worker.history
+    head = "outcome-head:" + job["outcome_id"]
+    key = "outcome-job:" + job["outcome_id"]
+    try:
+        Sources(store).put(job["stream"], future()[:-1])
+        await worker.async_work(lambda: clock[0])
+        assert history.get(head)["state"] == "INCOMPLETE"
+        assert history.get(key)["next_attempt_ms"] == due + 41_768
+        assert recovery.history.count("analytics-gap-pending:") == 1
+        if arrival == "websocket":
+            clock[0] = due + 37_179
+            Sources(store).put(job["stream"], future()[-1:])
+            clock[0] = due + 45_000
+            await worker.async_work(lambda: clock[0])
+            outcome = history.get(head)
+            assert outcome["state"] == "COMPLETE" and outcome["revision"] == 2
+            assert outcome["available_at_ms"] - due == 45_000
+            assert history.get(key) is None
+        else:
+            clock[0] = due + 59_000
+            await worker.async_work(lambda: clock[0])
+            assert history.get(key)["next_attempt_ms"] == due + 60_000
+            clock[0] = due + 60_000
+            await worker.async_work(lambda: clock[0])
+            assert history.get(key)["next_attempt_ms"] == due + 120_000
+            assert history.get(head)["state"] == "INCOMPLETE"
+    finally:
+        await radar.close()
