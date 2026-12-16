@@ -13,6 +13,28 @@ def state():
     return {"state": "READY_FOR_BASELINE", "stable_samples": 2, "last_sample_blockers": []}
 
 
+@pytest.mark.parametrize("deep", [False, True])
+def test_deep_probe_sets_sqlite_temp_volume_before_python(deep):
+    value = {
+        "source_revision": SOURCE,
+        "backup_space": {"state": "MEASURED"},
+        "runtime_resources": {"state": "MEASURED"},
+        "stability_blockers": [],
+    }
+    completed = subprocess.CompletedProcess([], 0, stdout=json.dumps(value))
+    with (
+        patch.object(observer.subprocess, "run", return_value=completed) as command,
+        patch.object(observer, "host_resources", return_value={"state": "MEASURED"}),
+    ):
+        assert observer.probe(SOURCE, deep=deep)["stability_blockers"] == []
+    prefix = observer.DOCKER + ["exec"]
+    if deep:
+        prefix += ["--env", "SQLITE_TMPDIR=/data/sqlite"]
+    argv = command.call_args.args[0]
+    assert argv[: len(prefix) + 2] == [*prefix, "crypto-watcher", "python"]
+    assert argv[-1] == ("deep" if deep else "quick")
+
+
 def test_rejected_deep_boundary_preserves_real_reason_and_full_snapshot(tmp_path):
     value = {
         "at_ms": 1000,

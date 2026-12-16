@@ -91,8 +91,12 @@ from cryptowatcher.__main__ import main
 sys.argv=['cryptowatcher','capacity'] + (['--capacity-ledger','--capacity-cohorts'] if sys.argv[1]=='deep' else [])
 raise SystemExit(main())
 """
+    docker_exec = DOCKER + ["exec"]
+    if deep:
+        # Set this before Python loads SQLite so spill files use the mounted data volume.
+        docker_exec += ["--env", "SQLITE_TMPDIR=/data/sqlite"]
     result = subprocess.run(
-        DOCKER + ["exec", "crypto-watcher", "python", "-B", "-c", command, "deep" if deep else "quick"],
+        docker_exec + ["crypto-watcher", "python", "-B", "-c", command, "deep" if deep else "quick"],
         capture_output=True,
         text=True,
         check=True,
