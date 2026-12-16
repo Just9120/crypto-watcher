@@ -1706,6 +1706,10 @@ class BybitRadar(BybitREST):
         return RadarResult(quotes, errors, len(requested))
 
     def delivery_ready(self, result: RadarResult) -> bool:
+        # Discovery can expose the requested market before reconcile publishes
+        # the first streams. Their empty bucket set cannot qualify this poll.
+        if result.requested and not result.quotes:
+            return False
         if not self.components_healthy() or {"manager", "configuration"} & self.market_errors.keys():
             return False
         if self._started and (

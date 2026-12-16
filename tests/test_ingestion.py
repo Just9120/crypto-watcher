@@ -1759,6 +1759,41 @@ async def test_delivery_requires_both_metadata_all_ack_and_each_tf(radar):
     assert (await radar.snapshot(OwnerSettings())).errors["linear"] == "rate_limited"
 
 
+async def test_warmup_keeps_polling_when_discovery_precedes_first_subscription(
+    radar, infrastructure, monkeypatch
+):
+    clock = [NOW / 1000]
+    monkeypatch.setattr("cryptowatcher.bot.time.time", lambda: clock[0])
+    controller = Controller(infrastructure, radar.store, radar)
+    radar._started = True
+    radar.streams.clear()
+    now = ingestion.time.monotonic()
+    radar.metadata_at = radar.tickers_at = dict.fromkeys(("spot", "linear"), now)
+    try:
+        # Both discoveries can finish while reconcile has yet to publish its first scope.
+        assert radar.scope_synced()
+        await controller.warmup_poll(None)
+        first = radar.store.get_runtime("last_poll_status")
+        assert (first["state"], first["available"], first["requested"]) == ("WARMING", 0, 8)
+        assert not controller.first_ready_poll
+
+        await radar.reconcile(radar.store.snapshot().settings)
+        await wait_condition(
+            lambda: (
+                bool(radar.connections)
+                and radar.scope_synced()
+                and all(connection["state"] == "CONNECTED" for connection in radar.connections.values())
+            )
+        )
+        clock[0] += 6
+        await controller.warmup_poll(None)
+        current = radar.store.get_runtime("last_poll_status")
+        assert current["state"] == "OK" and current["available"] == current["requested"] == 8
+        assert current["at"] == clock[0] and controller.first_ready_poll
+    finally:
+        await radar.close()
+
+
 async def test_typed_owner_list_validation_restart_and_market_mutes(radar, infrastructure):
     controller = Controller(infrastructure, radar.store, radar)
     await controller.handle(update("/setlist spot/BTC,linear/BTC"), None)
