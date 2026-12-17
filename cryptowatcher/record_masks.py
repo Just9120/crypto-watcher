@@ -222,8 +222,15 @@ def install_functions(db: sqlite3.Connection, cache: Any = None, binary_cache: A
                 if removed & (1 << slot):
                     entry = block_entry(db, packet, slot, cache, binary_cache)
                     if db.execute(
-                        "SELECT 1 FROM market_records WHERE kind=? AND public_uuid=? AND revision=?",
-                        (record_blocks.KINDS.index(entry[0]), uuid.UUID(entry[1]).bytes, entry[2]),
+                        "SELECT 1 FROM market_records WHERE kind=? AND public_uuid=? AND revision=? "
+                        "AND packet=? AND slot=?",
+                        (
+                            record_blocks.KINDS.index(entry[0]),
+                            uuid.UUID(entry[1]).bytes,
+                            entry[2],
+                            packet,
+                            slot,
+                        ),
                     ).fetchone():
                         return 0
             return 1

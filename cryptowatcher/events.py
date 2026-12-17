@@ -33,6 +33,15 @@ def telegram_pending_key(candidate: dict[str, Any]) -> str:
     return f"{prefix}{candidate['next_attempt_ms']:016d}:{candidate['delivery_id']}"
 
 
+def telegram_pending_binding(candidate: dict[str, Any]) -> dict[str, Any]:
+    binding = {"delivery_id": candidate["delivery_id"]}
+    if candidate.get("priority") is True:
+        for field in ("priority_close_ms", "priority_fresh_until_ms"):
+            if type(candidate.get(field)) is int:
+                binding[field] = candidate[field]
+    return binding
+
+
 # SQL summaries use these small fields; public readers dereference the immutable record.
 HEAD_FIELDS = {
     "event": (
@@ -994,7 +1003,14 @@ class EventEngine:
                     self.history.delete(candidate["pending_key"])
                     candidate["priority"] = True
                     candidate["pending_key"] = telegram_pending_key(candidate)
-                    self.history.put(candidate["pending_key"], {"delivery_id": candidate_id})
+                for field, stamp in (
+                    ("priority_close_ms", event["market_observation_ms"]),
+                    ("priority_fresh_until_ms", event["fresh_until_ms"]),
+                ):
+                    previous = candidate.get(field)
+                    candidate[field] = min(previous, stamp) if type(previous) is int else stamp
+                if candidate.get("priority"):
+                    self.history.put(candidate["pending_key"], telegram_pending_binding(candidate))
                 self.history.put("outbox:telegram:" + candidate_id, candidate)
         elif reason != "unchanged_episode":
             episode["notification_sequence"] += 1
@@ -1013,12 +1029,14 @@ class EventEngine:
                 "priority": priority,
                 "state": "PENDING",
                 "created_ms": now_ms,
+                "priority_close_ms": event["market_observation_ms"],
+                "priority_fresh_until_ms": event["fresh_until_ms"],
                 "next_attempt_ms": now_ms + 2000,
                 "attempts": [],
             }
             candidate["pending_key"] = telegram_pending_key(candidate)
             self.history.put("outbox:telegram:" + candidate_id, candidate)
-            self.history.put(candidate["pending_key"], {"delivery_id": candidate_id})
+            self.history.put(candidate["pending_key"], telegram_pending_binding(candidate))
         self.decision(
             decision_id,
             {"event_id": decision_id, "reason": reason, "delivery_id": candidate_id, "at_ms": now_ms},

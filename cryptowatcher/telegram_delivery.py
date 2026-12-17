@@ -13,7 +13,14 @@ from telegram import MessageEntity
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError, TimedOut
 
 from .detectors import freshness
-from .events import PREFIX, TELEGRAM_PENDING, TELEGRAM_PRIORITY, History, telegram_pending_key
+from .events import (
+    PREFIX,
+    TELEGRAM_PENDING,
+    TELEGRAM_PRIORITY,
+    History,
+    telegram_pending_binding,
+    telegram_pending_key,
+)
 from .storage import Store
 
 logger = logging.getLogger(__name__)
@@ -131,27 +138,41 @@ class TelegramDelivery:
             pending, binding = batch.popleft()
             if binding["delivery_id"] in started:
                 continue
-            if priority_left and not pending.startswith(TELEGRAM_PRIORITY):
-                # A send can wait on the network while new priority alerts
-                # become due. Leave the short first retry free of a new send.
+            priority = pending.startswith(TELEGRAM_PRIORITY)
+            if not priority_left and priority:
+                continue  # Dynamically admitted priority work used this slot.
+            if priority_left:
+                # Recheck after network waits, including between priority sends.
                 now_ms = clock()
                 due_end = f"{PREFIX}{TELEGRAM_PRIORITY}{now_ms + 1:016d}"
                 approaching = list(self._due_priority(now_ms + PRIORITY_RETRY_LOOKAHEAD_MS))
-                fresh = next(
+
+                def rank(item: tuple[str, Any]) -> tuple[int, int, int, str]:
+                    key, value = item
+                    due_ms = int(key[len(PREFIX + TELEGRAM_PRIORITY) :].split(":", 1)[0])
+                    close = value.get("priority_close_ms")
+                    until = value.get("priority_fresh_until_ms")
+                    close = close if type(close) is int else due_ms
+                    until = until if type(until) is int else due_ms + PRIORITY_ACK_SLO_MS
+                    return (close + PRIORITY_ACK_SLO_MS < now_ms, close, until, key)
+
+                fresh = min(
                     (
                         (key, value)
                         for key, value in approaching
                         if key < due_end and value["delivery_id"] not in started
                     ),
-                    None,
+                    key=rank,
+                    default=None,
                 )
-                if fresh is None and approaching:
-                    return  # The next batch handles the retry at its existing due time.
-                if fresh is not None:
+                if not priority and fresh is None and approaching:
+                    return  # Keep the reserved retry time ahead of a new normal send.
+                if fresh is not None and fresh[0] != PREFIX + pending:
                     batch.appendleft((pending, binding))
                     key, binding = fresh
                     pending = key[len(PREFIX) :]
-            if pending.startswith(TELEGRAM_PRIORITY):
+                    priority = True
+            if priority:
                 priority_left -= 1
             started.add(binding["delivery_id"])
             yield pending, binding
@@ -246,18 +267,18 @@ class TelegramDelivery:
                             )
                             if (
                                 candidate.get("priority") is True
-                                and attempts == 2
+                                and 2 <= attempts <= 3
                                 and isinstance(exc, TimedOut)
                                 and 0 <= age_ms < PRIORITY_ACK_SLO_MS - PRIORITY_RETRY_LOOKAHEAD_MS
                             ):
-                                # Keep the third attempt inside the same reservation as the first retry.
+                                # Keep the third and fourth attempts inside the same short reservation.
                                 retry_ms = PRIORITY_RETRY_LOOKAHEAD_MS
                             candidate.update(state="RETRY", next_attempt_ms=failed_at + retry_ms)
                             if not isinstance(exc, RetryAfter):
                                 candidate["attempts"][-1]["acknowledgement"] = "UNKNOWN"
                         self.history.delete(candidate["pending_key"])
                         candidate["pending_key"] = telegram_pending_key(candidate)
-                        self.history.put(candidate["pending_key"], {"delivery_id": candidate["delivery_id"]})
+                        self.history.put(candidate["pending_key"], telegram_pending_binding(candidate))
                         self.history.put("outbox:telegram:" + candidate["delivery_id"], candidate)
                     self.store.put_runtime(
                         "telegram_delivery",
