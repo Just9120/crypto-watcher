@@ -462,3 +462,49 @@ def test_density_work_excludes_three_quarter_live_ratio_and_open_append_tails(st
         store.db.execute("BEGIN IMMEDIATE")
         assert catalogue_compaction.evacuate(store) is None
     assert list(store.db.iterdump()) == before
+
+
+@pytest.mark.parametrize("qualified", [False, True])
+def test_live_bundle_checkpoint_can_advance_during_independent_meter_rebuild(store, monkeypatch, qualified):
+    from cryptowatcher import cohort_meter, runtime_meter
+    from cryptowatcher.capacity import stable_reason
+    from cryptowatcher.catalogue_repack import busy
+    from cryptowatcher.storage_repack import work
+    from tests.test_outcomes import NOW
+
+    records = fragmented(store)
+    for _ in range(500):
+        prior = work(store, NOW, batch=7)
+        if prior.get("initial_reclaim_complete") and not busy(prior):
+            break
+    else:
+        pytest.fail("Initial packet layout must qualify")
+
+    with store.db:
+        store.db.execute("BEGIN IMMEDIATE")
+        record_relocation.relocate(store, [record_relocation.capture(store, records[0].coordinate)])
+        # Model a new finite scan on the same runtime table without touching its rowids.
+        store.db.execute("CREATE TABLE fixture_meter_schema_change (id INTEGER)")
+    expected = public(store)
+    expected_refs = references(store)
+    pending = packet_bundles.verify(store.db)["count"]
+    assert pending > 0
+    old_packets = prior["packet_bundles"]["packets_examined"]
+    prior.update(
+        state="IN_PROGRESS", namespace_meter_complete=False, cohort_meter_complete=False, next_phase=14
+    )
+    prior["packet_bundles"]["initial_complete"] = qualified
+    store.put_runtime("storage_repack", prior)
+    monkeypatch.setattr(runtime_meter, "drain", lambda *args, **kwargs: False)
+    monkeypatch.setattr(cohort_meter, "drain", lambda *args, **kwargs: False)
+    for _ in range(12):
+        point = work(store, NOW)
+        if point["packet_bundles"]["packets_examined"] > old_packets:
+            break
+
+    assert (point["packet_bundles"]["packets_examined"] > old_packets) is qualified
+    assert point["state"] == "IN_PROGRESS" and "REPACK" in stable_reason(store)
+    if not qualified:
+        assert packet_bundles.verify(store.db)["count"] == pending
+    assert public(store) == expected and references(store) == expected_refs
+    assert store.db.execute("PRAGMA foreign_key_check").fetchall() == []
