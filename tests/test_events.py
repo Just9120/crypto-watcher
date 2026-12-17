@@ -506,6 +506,43 @@ async def test_priority_arrival_during_ordinary_timeout_gets_the_next_send(state
     assert retry["state"] == "RETRY" and retry["attempts"][0]["acknowledgement"] == "UNKNOWN"
 
 
+async def test_new_priority_minute_close_does_not_expire_behind_longer_priority_windows(state):
+    engine = EventEngine(
+        state,
+        selected("composite"),
+        watchlist_priority=lambda now: (
+            "spot/ENTRYUSDT",
+            "spot/OLDERUSDT",
+            "spot/FASTUSDT",
+        ),
+    )
+    for symbol, ready in (("ENTRYUSDT", 16_561), ("OLDERUSDT", 29_786)):
+        engine.observe(f"spot/{symbol}/15m", window(tf="15m"), 1e6, 0.01, NOW + ready, live=True)
+    clock = [NOW + 32_000]
+    calls = []
+
+    async def send(owner, symbol, **options):
+        calls.append((symbol, clock[0] - NOW))
+        if symbol == "ENTRYUSDT":
+            engine.observe("spot/FASTUSDT/1m", window(), 1e6, 0.01, NOW + 35_554, live=True)
+            clock[0] = NOW + 38_741
+            raise TimedOut()
+        clock[0] += 520 if symbol == "FASTUSDT" else 22_000
+        return SimpleNamespace(message_id=len(calls))
+
+    transport = TelegramDelivery(
+        state, state.owner_id, lambda event, item, now: event["symbol"], lambda e: None
+    )
+    bot = SimpleNamespace(send_message=send)
+    await transport.send_due(bot, clock[0], clock=lambda: clock[0])
+    await transport.send_due(bot, clock[0], clock=lambda: clock[0])
+    assert calls[:3] == [("ENTRYUSDT", 32_000), ("FASTUSDT", 38_741), ("OLDERUSDT", 39_261)]
+    (urgent,) = (
+        value for _, value in engine.history.items("outbox:telegram:") if value.get("text") == "FASTUSDT"
+    )
+    assert urgent["completed_ms"] == NOW + 39_261
+
+
 async def test_priority_first_retry_does_not_wait_behind_a_new_ordinary_send(state):
     engine = EventEngine(state, selected("composite"), watchlist_priority=lambda now: ("spot/PRIORITYUSDT",))
     clock = [NOW + 29_194]
@@ -576,6 +613,40 @@ async def test_second_priority_timeout_reserves_the_last_attempt_before_the_minu
     assert sent["completed_ms"] == NOW + 58_306
     assert [attempt["result"] for attempt in sent["attempts"]] == ["TimedOut", "TimedOut", "ACKNOWLEDGED"]
     assert [attempt["acknowledgement"] for attempt in sent["attempts"][:2]] == ["UNKNOWN", "UNKNOWN"]
+
+
+async def test_third_priority_timeout_reserves_a_fourth_attempt_while_the_minute_is_open(state):
+    engine = EventEngine(state, selected("composite"), watchlist_priority=lambda now: ("spot/PRIORITYUSDT",))
+    engine.observe("spot/PRIORITYUSDT/15m", window(tf="15m"), 1e6, 0.01, NOW + 20_063, live=True)
+    engine.observe("spot/ORDINARYUSDT/1m", window(), 1e6, 0.01, NOW + 21_000, live=True)
+    current = [NOW + 24_129]
+    calls = []
+
+    async def send(owner, symbol, **options):
+        calls.append((symbol, current[0] - NOW))
+        if symbol != "PRIORITYUSDT":
+            current[0] += 12_000
+        elif len(calls) <= 3:
+            current[0] = NOW + (34_002, 44_284, 52_660)[len(calls) - 1]
+            raise TimedOut()
+        else:
+            current[0] += 1_163
+        return SimpleNamespace(message_id=len(calls))
+
+    transport = TelegramDelivery(
+        state, state.owner_id, lambda event, item, now: event["symbol"], lambda e: None
+    )
+    bot = SimpleNamespace(send_message=send)
+    for offset in (24_129, 36_002, 46_284, 55_000):
+        current[0] = NOW + offset
+        await transport.send_due(bot, current[0], clock=lambda: current[0])
+
+    assert calls == [("PRIORITYUSDT", offset) for offset in (24_129, 36_002, 46_284, 55_000)] + [
+        ("ORDINARYUSDT", 56_163)
+    ]
+    (sent,) = (v for _, v in engine.history.items("outbox:telegram:") if v["priority"])
+    assert sent["completed_ms"] == NOW + 56_163
+    assert [a.get("acknowledgement") for a in sent["attempts"][:3]] == ["UNKNOWN"] * 3
 
 
 def test_setting_change_cannot_coalesce_old_payload_or_strength_into_new_decision(state):

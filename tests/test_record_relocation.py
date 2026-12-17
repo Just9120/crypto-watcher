@@ -1,10 +1,11 @@
+import time
 import uuid
 from contextlib import closing
 from dataclasses import replace
 
 import pytest
 
-from cryptowatcher import record_catalog
+from cryptowatcher import episode_cohort_index
 from cryptowatcher import record_relocation as relocation
 from cryptowatcher.events import History
 from cryptowatcher.outcomes import OutcomeWorker
@@ -23,6 +24,7 @@ def fragmented(store):
     Sources(store).put("spot/BTCUSDT/1m", future())
     worker.work(NOW + 61 * MINUTE, batch=200)
     move_events(store, ("event", "outcome"))
+    relocation.install(store)
     return [
         relocation.capture(store, Coordinate(KINDS[kind], str(uuid.UUID(bytes=uid)), revision))
         for kind, uid, revision in store.db.execute(
@@ -71,13 +73,13 @@ def test_late_failure_rolls_back_publication_but_preserves_other_outer_transacti
     store, monkeypatch
 ):
     records = fragmented(store)
-    original = record_catalog.append
+    original = relocation.move_existing
 
     def fail(*args, **kwargs):
         original(*args, **kwargs)
         raise RuntimeError("injected after publication")
 
-    monkeypatch.setattr(record_catalog, "append", fail)
+    monkeypatch.setattr(relocation, "move_existing", fail)
     with store.db:
         store.db.execute("BEGIN IMMEDIATE")
         store.db.execute("INSERT INTO runtime VALUES('unrelated-relocation-owner','{\"kept\":true}')")
@@ -123,3 +125,59 @@ def test_stale_retry_missing_object_and_no_outer_transaction_never_republish(sto
     assert list(store.db.iterdump()) == before
     with pytest.raises(StateError, match="Missing"):
         relocation.capture(store, replace(records[0].coordinate, revision=987))
+
+
+def test_direct_unqualified_binding_change_is_rejected(store):
+    import sqlite3
+
+    records = fragmented(store)
+    old = records[0]
+    before = list(store.db.iterdump())
+    with store.db:
+        with pytest.raises(sqlite3.IntegrityError, match="Unqualified immutable record move"):
+            store.db.execute("UPDATE market_records SET slot=slot WHERE packet=? AND slot=?", old.binding[:2])
+    assert list(store.db.iterdump()) == before
+
+
+def test_physical_move_retains_numeric_dependency_check(store):
+    from cryptowatcher.numeric_pool import metric_ids
+
+    records = fragmented(store)
+    ids = {identity for record in records for identity in metric_ids(record.value)}
+    assert ids
+    store.db.execute("BEGIN IMMEDIATE")
+    try:
+        changed = store.db.execute("UPDATE market_numeric SET detail_refs=0 WHERE id=?", (min(ids),))
+        assert changed.rowcount == 1
+        before = list(store.db.iterdump())
+        with pytest.raises(StateError, match="Missing catalogue numeric lease"):
+            relocation.relocate(store, records)
+        assert list(store.db.iterdump()) == before
+    finally:
+        store.db.rollback()
+
+
+def test_unknown_physical_guard_fails_closed(store):
+    fragmented(store)
+    with store.db:
+        store.db.execute("DROP TRIGGER market_record_move_guard")
+    before = list(store.db.iterdump())
+    with pytest.raises(StateError, match="Unknown physical record relocation layout"):
+        relocation.install(store)
+    assert list(store.db.iterdump()) == before
+
+
+def test_packet_move_without_logical_change_does_not_requeue_prospective_cohorts(store):
+    records = fragmented(store)
+    episode_cohort_index.install(store.db)
+    with store.db:
+        store.db.execute("BEGIN IMMEDIATE")
+        assert episode_cohort_index.advance(store, 256, time.monotonic() + 3)
+    table = "market_episode_projection_events"
+    before = list(store.db.execute("SELECT * FROM " + table + " ORDER BY event"))
+    assert before
+    with store.db:
+        store.db.execute("BEGIN IMMEDIATE")
+        relocation.relocate(store, records)
+    assert list(store.db.execute("SELECT * FROM " + table + " ORDER BY event")) == before
+    assert not episode_cohort_index.pending(store.db)

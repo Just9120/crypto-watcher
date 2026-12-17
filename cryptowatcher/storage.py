@@ -330,6 +330,9 @@ class Store:
         from .record_ownership import install_functions as catalogue_functions
 
         catalogue_functions(self.db, self.cached_text, self.cached_bytes)
+        from .record_relocation import install_functions as relocation_functions
+
+        relocation_functions(self.db)
 
         self.db.create_function(
             "cw_numeric_refs",

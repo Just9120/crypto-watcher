@@ -428,6 +428,7 @@ def work(
         packet_bundles,
         parent_affinity,
         quality_frames,
+        record_relocation,
         source_column_work,
     )
     from .candle_access import installed as source_installed
@@ -574,6 +575,7 @@ def work(
         upgrade_price(store.db)
     numeric_search.install(store.db)
     catalogue_repack.install(store)
+    record_relocation.install(store)
     packet_bundles.install(store.db)
     numeric_refs.install(store.db)
     numeric_frames.install(store.db, store.cached_bytes)
