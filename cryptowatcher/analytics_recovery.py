@@ -409,11 +409,14 @@ class AnalyticsRecovery:
                 or job.get("hold_key") != key[len(PREFIX) :]
                 or type(job.get("due_ms", end)) is not int
                 or job.get("due_ms", end) > now
-                or job.get("next_attempt_ms", now) <= now
             ):
                 continue
             binding = {"outcome_id": outcome_id}
             if self.history.get(job["pending_key"]) != binding:
+                continue
+            if job.get("next_attempt_ms", now) <= now:
+                # Already due owners need a worker turn even without rekeying.
+                self.outcomes_woken = True
                 continue
             self.history.delete(job["pending_key"])
             job["next_attempt_ms"] = now

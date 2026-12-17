@@ -6,6 +6,7 @@ concurrent runtime changes and its checkpoint share the writer transaction.
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 import struct
@@ -30,11 +31,16 @@ FIELDS = (
 )
 GEN = "(SELECT generation FROM market_cohort_scan WHERE id=1)"
 MAX_CACHE = 1024 * 1024
+SETTINGS_CACHE_BYTES = 128 * 1024
 
 
 class Projector:
     def __init__(self, db: sqlite3.Connection) -> None:
+        from .history_codec import Codec
+
         self.db = db
+        self.codec = Codec(db)
+        self.codec.cache_limit_bytes = SETTINGS_CACHE_BYTES
         self.cache: OrderedDict[Any, Any] = OrderedDict()
         self.size = 0
 
@@ -73,7 +79,26 @@ class Projector:
                     raise StateError("Invalid prospective shared fields")
                 reference = storage["fields"].get("settings_snapshot")
                 if reference is not None:
-                    restored = Codec(self.db).field(reference)
+                    if isinstance(reference, dict) and reference.get("mode") == "value2":
+                        if set(reference) != {"mode", "id"} or not isinstance(reference["id"], str):
+                            raise StateError("Invalid compact shared reference")
+                        blob_key = BLOB_PREFIX + reference["id"]
+                        value = self.db.execute(
+                            "SELECT payload_json FROM runtime WHERE key=?", (blob_key,)
+                        ).fetchone()
+                        payload = value[0] if value is not None else None
+                        restored = json.loads(self.codec.validate_raw(reference["id"], payload)[0])
+                        bodies.append((blob_key, payload))
+                    else:
+                        restored = self.codec.field(reference)
+                        for identity in reference.get("ids", []):
+                            body = BLOB_PREFIX + identity
+                            value = self.db.execute(
+                                "SELECT payload_json FROM runtime WHERE key=?", (body,)
+                            ).fetchone()
+                            if value is None:
+                                raise StateError("Missing prospective settings")
+                            bodies.append((body, value[0]))
                     projection = (
                         {k: restored[k] for k in ("profile", "alert_universe_mode") if k in restored}
                         if isinstance(restored, dict)
@@ -83,15 +108,6 @@ class Projector:
                         raise StateError("Conflicting prospective settings projection")
                     settings = restored
                     cacheable = reference.get("mode") in ("value", "value2")
-                    ids = [reference["id"]] if reference.get("mode") == "value2" else reference.get("ids", [])
-                    for identity in ids:
-                        body = BLOB_PREFIX + identity
-                        value = self.db.execute(
-                            "SELECT payload_json FROM runtime WHERE key=?", (body,)
-                        ).fetchone()
-                        if value is None:
-                            raise StateError("Missing prospective settings")
-                        bodies.append((body, value[0]))
             required = {
                 "revision",
                 "event_id",
@@ -172,10 +188,11 @@ class Projector:
             + sum(len(p.encode() if isinstance(p, str) else p) for _, p in bodies)
             + 256
         )
-        if cacheable and charge <= MAX_CACHE:
+        projection_budget = MAX_CACHE - SETTINGS_CACHE_BYTES
+        if cacheable and charge <= projection_budget:
             if token in self.cache:
                 self.size -= self.cache.pop(token)[2]
-            while self.cache and self.size + charge > MAX_CACHE:
+            while self.cache and self.size + charge > projection_budget:
                 self.size -= self.cache.popitem(last=False)[1][2]
             self.cache[token] = (bodies, answer, charge)
             self.size += charge
