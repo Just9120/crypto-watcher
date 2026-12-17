@@ -96,6 +96,63 @@ async def test_rest_adapter_uses_bybit_clock_and_reports_missing_symbol():
         assert all(request.url.host == "api.bybit.com" for request in requests)
 
 
+@pytest.mark.parametrize(
+    ("reset", "server_time", "wait_ms", "from_header"),
+    [
+        (str(NOW + 950), NOW, 950, True),
+        (str(NOW + 1), NOW, 200, True),
+        (str(NOW + 75_000), NOW, 75_000, True),
+        (None, NOW, 60_000, False),
+        ("malformed", NOW, 60_000, False),
+        (str(NOW), NOW, 60_000, False),
+        (str(NOW - 1), NOW, 60_000, False),
+        (str(NOW + 950), True, 60_000, False),
+        (str(NOW + 950), None, 60_000, False),
+    ],
+)
+async def test_rest_rate_limit_uses_provider_clock_and_reset_header(reset, server_time, wait_ms, from_header):
+    def respond(_request):
+        headers = {"X-Bapi-Limit-Reset-Timestamp": reset} if reset is not None else {}
+        return httpx.Response(200, json={"retCode": 10006, "time": server_time}, headers=headers)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        adapter = BybitREST(client)
+        before = time.monotonic()
+        with pytest.raises(MarketError, match="rate_limited"):
+            await adapter._get("/v5/market/kline", {})
+        after = time.monotonic()
+        diagnostics = adapter.rest_diagnostics()
+
+    assert before + wait_ms / 1000 <= adapter._next_request <= after + wait_ms / 1000
+    assert diagnostics["last_error"]["backoff_ms"] == wait_ms
+    assert diagnostics["last_error"]["reset_from_header"] is from_header
+    assert diagnostics["last_error"]["endpoint"] == "/v5/market/kline"
+
+
+@pytest.mark.parametrize(("status", "wait_ms"), [(403, 600_000), (429, 60_000)])
+async def test_rest_rate_limit_preserves_shared_http_cooldown(status, wait_ms):
+    def respond(request):
+        if request.url.path.endswith("tickers"):
+            return httpx.Response(status)
+        return httpx.Response(
+            200,
+            json={"retCode": 10006, "time": NOW},
+            headers={"X-Bapi-Limit-Reset-Timestamp": str(NOW + 750)},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        adapter = BybitREST(client)
+        before = time.monotonic()
+        with pytest.raises(MarketError, match="rate_limited"):
+            await adapter._get("/v5/market/tickers", {})
+        existing = adapter._next_request
+        assert before + wait_ms / 1000 <= existing <= time.monotonic() + wait_ms / 1000
+        # This second response represents a request already in flight before the first error.
+        with pytest.raises(MarketError, match="rate_limited"):
+            await adapter._request("/v5/market/kline", {})
+        assert adapter._next_request == existing
+
+
 async def test_owned_pool_reopens_after_timeout_and_waits_for_active_requests(monkeypatch):
     held_started = asyncio.Event()
     release_held = asyncio.Event()
