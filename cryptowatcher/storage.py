@@ -459,6 +459,10 @@ class Store:
                 from .runtime_meter import install as install_runtime_meter
 
                 install_runtime_meter(self.db)
+                if catalogue is not None:
+                    from .record_catalog import install_packet_index
+
+                    install_packet_index(self.db)
                 from .cohort_meter import align_empty
 
                 align_empty(self.db)

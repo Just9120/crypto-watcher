@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import pytest
 
-from cryptowatcher import episode_cohort_index
+from cryptowatcher import episode_cohort_index, packet_store
 from cryptowatcher import record_relocation as relocation
 from cryptowatcher.events import History
 from cryptowatcher.outcomes import OutcomeWorker
@@ -67,6 +67,45 @@ def test_atomic_relocation_keeps_snapshot_public_heads_leases_references_and_noo
         assert store.db.total_changes == changes
     with closing(Store(store.path, store.owner_id, readonly=True)) as reader:
         assert public(reader) == before_public
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_packet_collection_uses_the_foreign_key_index_on_fresh_and_upgraded_store(store, existing):
+    records = fragmented(store)
+    original = public(store)
+    before_refs = references(store)
+    with store.db:
+        store.db.execute("BEGIN IMMEDIATE")
+        unused = packet_store.append(store.db, "detail_packets", records[0].expires // 86_400_000, b"unused")
+        if existing:
+            store.db.execute("DROP INDEX market_record_packet")
+
+    def plan(db):
+        return [
+            row[3]
+            for row in db.execute("EXPLAIN QUERY PLAN DELETE FROM market_packets WHERE id=?", (unused,))
+        ]
+
+    if existing:
+        with closing(Store(store.path, store.owner_id, readonly=True)) as reader:
+            assert any("SCAN market_records" in step for step in plan(reader.db))
+        assert any("SCAN market_records" in step for step in plan(store.db))
+
+    with closing(Store(store.path, store.owner_id)) as writer:
+        assert writer.db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert any("market_record_packet" in step for step in plan(writer.db))
+        assert not any("SCAN market_records" in step for step in plan(writer.db))
+        with writer.db:
+            writer.db.execute("BEGIN IMMEDIATE")
+            assert packet_store.collect(writer.db) >= 1
+        assert writer.db.execute("SELECT 1 FROM market_packets WHERE id=?", (unused,)).fetchone() is None
+        assert all(relocation.capture(writer, entry.coordinate) == entry for entry in records)
+        assert public(writer) == original
+        assert references(writer) == before_refs
+        assert not writer.db.execute("PRAGMA foreign_key_check").fetchall()
+        after = writer.db.execute("PRAGMA schema_version").fetchone()[0]
+    with closing(Store(store.path, store.owner_id)) as reopened:
+        assert reopened.db.execute("PRAGMA schema_version").fetchone()[0] == after
 
 
 def test_late_failure_rolls_back_publication_but_preserves_other_outer_transaction_changes(
