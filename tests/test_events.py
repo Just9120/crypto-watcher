@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from httpx import ConnectTimeout, PoolTimeout, ReadTimeout, WriteTimeout
 from telegram import MessageEntity
 from telegram.error import Forbidden, NetworkError, RetryAfter, TimedOut
 
@@ -344,6 +345,39 @@ async def test_retry_after_network_permanent_and_success_are_durable(state):
     assert completed["state"] == "DELIVERED" and completed["attempts"][-1]["message_id"] == 7
     assert len(set(call.args[1] for call in bot.send_message.call_args_list)) == 1
     assert len(engine.history.events()) == 1
+
+
+@pytest.mark.parametrize(
+    ("cause", "phase"),
+    [
+        (None, "UNKNOWN"),
+        (PoolTimeout, "POOL"),
+        (ConnectTimeout, "CONNECT"),
+        (WriteTimeout, "WRITE"),
+        (ReadTimeout, "READ"),
+    ],
+)
+async def test_timeout_preserves_only_safe_transport_details(state, monkeypatch, cause, phase):
+    engine = EventEngine(state, selected("composite"))
+    observe(engine)
+    send_times = iter([10_000_000, 15_000_000])
+    monkeypatch.setattr("cryptowatcher.telegram_delivery.time.monotonic_ns", lambda: next(send_times))
+    from telegram.error import TimedOut
+
+    failure = TimedOut("sensitive transport message")
+    if cause is not None:
+        failure.__cause__ = cause("sensitive underlying request")
+    bot = SimpleNamespace(send_message=AsyncMock(side_effect=failure))
+    await delivery(state).send_due(bot, NOW + 2000)
+    current = candidate(engine.history)
+    assert current["state"] == "RETRY" and current["next_attempt_ms"] == NOW + 4000
+    assert current["attempts"][-1] == {
+        "acknowledgement": "UNKNOWN",
+        "at_ms": NOW + 2000,
+        "result": "TimedOut",
+        "timeout_elapsed_ms": 5,
+        "timeout_phase": phase,
+    }
 
 
 async def test_expiry_config_race_and_unknown_ack_on_restart(state):

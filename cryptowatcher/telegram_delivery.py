@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import deque
 from collections.abc import Iterator
 from contextlib import suppress
 from typing import Any, Callable
 
+from httpx import ConnectTimeout, PoolTimeout, ReadTimeout, WriteTimeout
 from telegram import MessageEntity
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError, TimedOut
 
@@ -29,6 +31,12 @@ SEND_BATCH_SIZE = 20
 NORMAL_SEND_RESERVE = 4
 PRIORITY_RETRY_LOOKAHEAD_MS = 2_000
 PRIORITY_ACK_SLO_MS = 60_000
+TIMEOUT_PHASES = (
+    (PoolTimeout, "POOL"),
+    (ConnectTimeout, "CONNECT"),
+    (WriteTimeout, "WRITE"),
+    (ReadTimeout, "READ"),
+)
 
 
 class TelegramDelivery:
@@ -245,11 +253,21 @@ class TelegramDelivery:
                 options: dict[str, Any] = {"reply_markup": self.keyboard(event)}
                 if "text_entities" in candidate:
                     options["entities"] = MessageEntity.de_list(candidate["text_entities"], bot)
+                send_started_ns = time.monotonic_ns()
                 try:
                     message = await bot.send_message(self.chat_id, candidate["text"], **options)
                 except TelegramError as exc:
+                    attempt = candidate["attempts"][-1]
+                    attempt["result"] = type(exc).__name__
+                    if isinstance(exc, TimedOut):
+                        attempt["timeout_elapsed_ms"] = max(
+                            0, (time.monotonic_ns() - send_started_ns) // 1_000_000
+                        )
+                        attempt["timeout_phase"] = next(
+                            (phase for kind, phase in TIMEOUT_PHASES if isinstance(exc.__cause__, kind)),
+                            "UNKNOWN",
+                        )
                     with self.store.db:
-                        candidate["attempts"][-1].update(result=type(exc).__name__)
                         if isinstance(exc, (Forbidden, BadRequest)):
                             self.history.put(
                                 "target:telegram",

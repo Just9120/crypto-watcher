@@ -298,8 +298,11 @@ def checked_projected(
     The caller still reads current packet bytes and SQL bindings. This cache
     owns neither a binding nor a mutable head; selected heads are decoded anew.
     """
-    frame = frames(raw)[0]
+    _validate_projections(raw, frames(raw)[0], cache)
+    return projected(raw, slot, expected, cache)
 
+
+def _validate_projections(raw: bytes, frame: bytes, cache: Any) -> None:
     def validate() -> bytes:
         projections(raw)
         return b"validated"
@@ -307,7 +310,6 @@ def checked_projected(
     result = validate() if cache is None else cache("domain-projections-v1", "", frame, validate)
     if result != b"validated":
         raise ValueError("Invalid pure projection validation result")
-    return projected(raw, slot, expected, cache)
 
 
 def projected(raw: bytes, slot: int, expected: Coordinate, cache: Any = None) -> dict[str, Any] | None:
@@ -356,19 +358,39 @@ def read_slots(
 
 
 def read(raw: bytes, slot: int, expected: Coordinate, cache: Any = None) -> dict[str, Any]:
+    value, _ = _read(raw, slot, expected, cache, checked=False)
+    return value
+
+
+def read_checked(
+    raw: bytes, slot: int, expected: Coordinate, cache: Any = None
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Read the selected body and projection, validating all projection rows."""
+    return _read(raw, slot, expected, cache, checked=True)
+
+
+def _read(
+    raw: bytes, slot: int, expected: Coordinate, cache: Any, *, checked: bool
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
     p, b = frames(raw)
     if raw.startswith((MAGIC, SHARED_MAGIC)):
-        p_offsets, _ = indexed_frame.layout(p)
-        if len(p_offsets) - 1 != _body_count(b):
+        if checked:
+            _validate_projections(raw, p, cache)
+        offsets, decoded = indexed_frame.data(p, cache)
+        if len(offsets) - 1 != _body_count(b):
             raise ValueError("Domain body cardinality mismatch")
-        actual, _ = projection(indexed_frame.select(p, slot, cache))
+        if type(slot) is not int or not 0 <= slot < len(offsets) - 1:
+            raise ValueError("Invalid indexed frame slot")
+        actual, head = projection(
+            typed_unpack(decoded[offsets[slot] : offsets[slot + 1]], indexed_frame.MAX_BYTES)
+        )
         if actual != expected:
             raise ValueError("Domain slot identity mismatch")
-        return expanded(expected, _body_select(b, slot, cache))
+        return expanded(expected, _body_select(b, slot, cache)), head
     values = projections(raw)
     if type(slot) is not int or not 0 <= slot < len(values) or values[slot][0] != expected:
         raise ValueError("Domain slot identity mismatch")
-    bodies = parse(frames(raw)[1])
+    bodies = parse(b)
     if not isinstance(bodies, list) or len(bodies) != len(values):
         raise ValueError("Domain body cardinality mismatch")
-    return expanded(expected, bodies[slot])
+    return expanded(expected, bodies[slot]), values[slot][1]

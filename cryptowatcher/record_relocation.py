@@ -59,8 +59,7 @@ def _capture(
         raise StateError("Missing relocation record; data preserved")
     packet, slot, parent, expires, current = saved
     raw = read_packet(packet)
-    value = record_blocks.read(raw, slot, coordinate, store.cached_bytes)
-    projected = record_blocks.checked_projected(raw, slot, coordinate, store.cached_bytes)
+    value, projected = record_blocks.read_checked(raw, slot, coordinate, store.cached_bytes)
     if parent is not None:
         root = store.db.execute("SELECT expires FROM market_record_parents WHERE id=?", (parent,)).fetchone()
         if root is None:

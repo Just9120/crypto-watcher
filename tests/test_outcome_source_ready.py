@@ -125,7 +125,10 @@ async def test_due_outcome_promotes_queued_source_tail(store, missing_minutes, l
         await radar.close()
 
 
-async def test_live_bootstrap_blocks_only_rest_and_still_wakes_arrived_outcomes(store, infrastructure):
+@pytest.mark.parametrize("recovered_after_ms", [30_000, 62_000])
+async def test_live_bootstrap_blocks_only_rest_and_still_wakes_arrived_outcomes(
+    store, infrastructure, recovered_after_ms
+):
     now, radar, recovery, worker, job, event = prepare(store)
     try:
         controller = Controller(infrastructure, store, radar)
@@ -145,7 +148,7 @@ async def test_live_bootstrap_blocks_only_rest_and_still_wakes_arrived_outcomes(
         worker.apply(job, event, {"outcome_id": job["outcome_id"]}, worker.calculate(store, job, event), now)
         assert recovery.history.count("analytics-gap-pending:") == 1
         radar._get = AsyncMock()
-        later = now + 30_000
+        later = now + recovered_after_ms
         radar.server_now = lambda: later
         assert not controller.maintenance_ready()
         await controller.backfill_job(None)

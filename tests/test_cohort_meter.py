@@ -182,6 +182,9 @@ def test_projection_cache_checks_immutable_settings_body_on_every_reuse(store):
         store.db.execute("DELETE FROM runtime WHERE key=?", ("historyblob:v1:" + reference["id"],))
     with pytest.raises(StateError):
         projector.read("radar:v1:" + key, encoded)
+    unseen = {**raw, "event_id": identity("unseen-with-cached-settings")}
+    with pytest.raises(StateError):
+        projector.read(f"radar:v1:event:{unseen['event_id']}:0000000001", encode(unseen))
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Observer address-space/CPU qualification requires Linux")

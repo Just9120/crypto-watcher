@@ -682,6 +682,10 @@ def work(
     state.setdefault("saved_categories", {})
     deadline = time.monotonic() + seconds
     first = state.get("next_phase", 9)
+    mature_bundles = (
+        state.get("initial_reclaim_complete") is True
+        and state.get("packet_bundles", {}).get("initial_complete") is True
+    )
     catalogue_age = maintenance["oldest_age_ms"] or 0
     context_age = (
         (context_maintenance["oldest_age_ms"] or 0)
@@ -865,7 +869,14 @@ def work(
                         )
             elif (
                 phase == 14
-                and all(state.get(k) for k in (*catalogue_repack.PREREQUISITES, "catalogue_complete"))
+                # An already-qualified writer can regroup physical slots while
+                # the independent accounting counters rebuild. Initial compaction
+                # and capacity qualification still require all checkpoints.
+                and all(
+                    state.get(key)
+                    or (mature_bundles and key in ("namespace_meter_complete", "cohort_meter_complete"))
+                    for key in (*catalogue_repack.PREREQUISITES, "catalogue_complete")
+                )
                 and state.get("parent_affinity", {}).get("initial_complete")
             ):
                 catalogue_compaction.advance(

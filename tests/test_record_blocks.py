@@ -50,7 +50,10 @@ def test_checked_projection_cache_never_shares_mutable_heads_or_skips_current_by
     assert store.reference_cache_bytes <= 1024 * 1024
 
 
-def test_checked_projection_revalidates_changed_nonselected_coordinates_after_cache_hit(store, monkeypatch):
+@pytest.mark.parametrize("read", [blocks.checked_projected, blocks.read_checked])
+def test_checked_projection_revalidates_changed_nonselected_coordinates_after_cache_hit(
+    store, monkeypatch, read
+):
     values = entries()
     raw = blocks.pack(values)
     coordinate = values[0][0]
@@ -63,8 +66,8 @@ def test_checked_projection_revalidates_changed_nonselected_coordinates_after_ca
         return original(packet)
 
     monkeypatch.setattr(blocks, "projections", counted)
-    blocks.checked_projected(raw, 0, coordinate, store.cached_bytes)
-    blocks.checked_projected(raw, 1, values[1][0], store.cached_bytes)
+    read(raw, 0, coordinate, store.cached_bytes)
+    read(raw, 1, values[1][0], store.cached_bytes)
     assert count == 1
     projection, body = blocks.frames(raw)
     rows = blocks.indexed_frame.all_values(projection)
@@ -73,7 +76,7 @@ def test_checked_projection_revalidates_changed_nonselected_coordinates_after_ca
     frames = struct.pack(">I", len(projection)) + projection + body
     changed = blocks.MAGIC + hashlib.sha256(frames).digest() + frames
     with pytest.raises(ValueError, match="Duplicate domain projection"):
-        blocks.checked_projected(changed, 0, coordinate, store.cached_bytes)
+        read(changed, 0, coordinate, store.cached_bytes)
     assert count == 2
 
 
