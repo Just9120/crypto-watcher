@@ -5,8 +5,7 @@
 Текущий implementation contract сохраняет schema `cryptowatcher.market_event.v2`,
 HMAC/raw bytes, event/source/transport revisions, exact ACK и false execution flags.
 Это не activation receiver и не разрешение на live POST. Исторические runtime/CI
-records ниже относятся к указанным датам; поставка LIGHT-RADAR подтверждается
-отдельными records текущей Goal в [плане](../open_issues.md#текущий-implementation-checkpoint).
+records ниже относятся к указанным датам. Последующую поставку подтверждают CI/CD records и readback работающей ревизии по [runbook](delivery.md).
 
 Внутренний episode имеет одну неизменную reference price/time первого observation;
 его outcomes/methodology2/horizons/settings/noise не переносятся на последующий update.
@@ -84,7 +83,7 @@ alerts под ручную торговлю и готовый producer/contract.
 | [Synthetic JSON example](../contracts/cryptowatcher.market_event.v2.example.md) | Один реальный output текущего producer fixture: Spot/3m/price, полный snapshot/hash и episode confirmations; **не рыночное событие** |
 | [Producer regression suite](../../tests/test_agent_delivery.py) | Controlled receiver проверяет подпись/identity/false authority; restart/retry/outage/Telegram isolation/expired historical replay |
 | [History/export contract](../state_contract.md), [CLI navigation](../../README.md#outcomes-digest-и-export) | Frozen event/reference/availability, NDJSON/CSV, causal context и bounded retention |
-| [Primary records](../open_issues.md#evidence-и-baseline) | CW runtime130225d2/image26b64aee…/CI38897051479/CD38897380425; подробные identities и ограничения в плане |
+| Исторические primary records | CW runtime `130225d2`, image `26b64aee…`, CI `38897051479`, CD `38897380425` |
 | Reference consumer | Внешний repo `claude-bybit-trading-agent`, public v2/v1/base blobs и lock snapshot30Oct приведены выше. Прежняя qualification8c207edf/PR949/CD38899376113 остаётся исторической; current runtime/activation перепроверяет принимающая задача |
 
 Example generated при контролируемом времени **2027-01-15**, producer_ref
@@ -134,8 +133,7 @@ Physical state producer сейчас schema2; logical agent preference/event/out
 versions независимы от нее. Действующий backup/recovery определяется
 [bounded-storage процедурой](bounded-storage-reset.md#routine-schema2-backupcd).
 Ни наличие binaries, ни приведенные исторические qualifications не включают
-owner credential/binding; последний activation snapshot и primary records —
-в [плане](../open_issues.md#текущий-implementation-checkpoint).
+owner credential/binding. Фактическое состояние подтверждается при отдельной авторизованной проверке по этой процедуре.
 
 Producer передаёт `cryptowatcher.market_event.v2` в `POST /integrations/cryptowatcher/events`.
 Consumer сохраняет приём v1; v2 поставлен в main67716b3282bf9fefe1a84077dfae7c6c99c6b1f0,

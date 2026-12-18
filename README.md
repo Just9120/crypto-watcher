@@ -2,12 +2,11 @@
 
 CryptoWatcher — радар Bybit Spot USDT и USDT Perpetual для ручного анализа рынка по сигналам в Telegram. Пять детерминированных detectors формируют наблюдения, историю эпизодов и результаты сопровождения. Подключение отдельного trading agent относится к историческому контракту совместимости.
 
-В штатном профиле радар обрабатывает закрытые свечи `5m/15m` по всему допустимому рынку и `1m/3m` по ограниченной группе инструментов. Watchlist даёт приоритет и участвует в формировании быстрой группы. В нём до 10 токенов, включая ручные закрепления. Spot и USDT Perpetual одного токена занимают одно место. Свободные места заполняются по свежим рыночным сигналам. Целевой срок до ACK Telegram для watchlist и значимых обновлений сопровождаемых эпизодов — 60 секунд после закрытия свечи. Пять versioned detectors создают persistent events и episodes; Telegram delivery имеет независимые attempts/retry. Custom thresholds сохранены. Telegram управляет typed watchlist, profiles/manual settings без restart, detectors, market-specific mutes, alerts/digest toggles, историей и outcomes. Статусы поставки и следующих подсистем — в [плане](docs/open_issues.md).
+В штатном профиле радар обрабатывает закрытые свечи `5m/15m` по всему допустимому рынку и `1m/3m` по ограниченной группе инструментов. Watchlist даёт приоритет и участвует в формировании быстрой группы. В нём до 10 токенов, включая ручные закрепления. Spot и USDT Perpetual одного токена занимают одно место. Свободные места заполняются по свежим рыночным сигналам. Целевой срок до ACK Telegram для watchlist и значимых обновлений сопровождаемых эпизодов — 60 секунд после закрытия свечи. Пять versioned detectors создают persistent events и episodes; Telegram delivery имеет независимые attempts/retry. Custom thresholds сохранены. Telegram управляет typed watchlist, profiles/manual settings без restart, detectors, market-specific mutes, alerts/digest toggles, историей и outcomes.
 
 ## Документация
 
 - [Product scope и стабильные AC](docs/product_scope.md)
-- [Current Goal, Validation Plan, findings и checkpoint](docs/open_issues.md)
 - [State ownership, JSON compatibility и SQLite migration](docs/state_contract.md)
 - [Runtime boundaries](docs/architecture.md)
 - [Исторический контракт совместимости с trading agent](docs/runbooks/agent-delivery.md#handoff-принимающему-проекту)
@@ -17,7 +16,25 @@ CryptoWatcher — радар Bybit Spot USDT и USDT Perpetual для ручно
 - [Исторический tooling: compact snapshot](docs/runbooks/delivery.md#read-only-измерение-compact-current-dataset)
 - [Repository procedures](AGENTS.md) и [CI/CD configuration contract](ci-cd-rules.md)
 
-Требования к [хранению](docs/product_scope.md#e13--компактное-хранение-сроки-и-новый-период-истории) задают 72 часа для общих свечей, 30 суток для подробностей episodes и 12 месяцев для описательных агрегатов. Потолок рабочей БД — 35 ГБ с индексами, свободными страницами и журналами. Резерв диска и место для резервного копирования учитываются отдельно. Статус реализации — в плане.
+Требования к [хранению](docs/product_scope.md#e13--компактное-хранение-сроки-и-новый-период-истории) задают 72 часа для общих свечей, 30 суток для подробностей episodes и 12 месяцев для описательных агрегатов. Потолок рабочей БД — 35 ГБ с индексами, свободными страницами и журналами. Резерв диска и место для резервного копирования учитываются отдельно.
+
+## Работа над проектом
+
+Начни с [AGENTS.md](AGENTS.md), действующих [требований и AC](docs/product_scope.md)
+и команд ниже. Установленный `project-workflow` задаёт процедуру работы.
+Для проверок и поставки используй [CI/CD Rules](ci-cd-rules.md) и
+[действующий runbook](docs/runbooks/delivery.md).
+
+Рабочее состояние общих клонов и worktrees хранится по привязке `origin` в
+`~/.codex/project-state/github.com/just9120/crypto-watcher/`. В `active/<goal-id>.md`
+находятся план, Validation Plan и checkpoint текущей задачи. `backlog.md` хранит
+согласованные открытые обязательства. `audits/` содержит отчёты и доказательства.
+Эти данные локальны для машины. При передаче сверь привязку и доступ к нужной записи.
+
+В чистом клоне без локального состояния восстанови доступные факты по этому README,
+спецификации, коду, Git и первичным PR/CI/CD records. Для новой задачи этого достаточно.
+Для незавершённой локальной работы потребуется её checkpoint и доступ к ветке либо
+переданному артефакту. Перед изменениями проверь свежий `origin/main` и текущий scope.
 
 ## Stack и установка
 
@@ -189,8 +206,13 @@ Workflow `CI` (`ci.yml`) на PR использует `scripts/impact.py` для
 или полного PR-профиля с совместной numeric/storage qualification, проверкой
 образа и пакета. Влияющие на runtime изменения в `main` проходят `Deploy`
 (`release.yml`) на точном SHA через штатную проверку `all` и production gates.
-Документационные изменения проходят selector без сборки и поставки.
-Merge gate — `ci-required` на актуальной PR test merge revision.
+Для diff только в корневых `.md` и `.md` под `docs/` `scripts/impact.py`
+выбирает документационный профиль. В PR выполняются `select`, `documentation`
+и обязательный `ci-required` на актуальном test merge, а `validation` и
+`storage-boundary` пропускаются по selector. При push в `main` workflow `Deploy`
+проверяет diff, а сборка и `production` пропускаются для этого профиля. Ручной
+`workflow_dispatch` у `Deploy` выбирает сборку и поставку, поэтому для проверки
+документов применяется `python scripts/checks.py docs`.
 
 После native build и quality Linux PR CI выполняет `python scripts/qualify_numeric_boundary.py`:
 конечная временная SQLite с129572frames/8292608owners/313564240metrics,
@@ -272,7 +294,7 @@ Metadata refresh10min, liquidity refresh5min, REST budget5req/s/concurrency4, he
 
 Native closed candles сохраняются в общей SQLite, memory window≤256 на active stream. Schema2 bootstrap получает нужные detector lookbacks (default22), максимум256 closed bars; gaps приоритетно восстанавливают текущий window, затем older missing history постранично без live alerts. Cursor переживает restart; optional historical work не опережает current recovery. Initial bootstrap progressive: status показывает actual available/requested и причины ограничений. CLI diagnostics включает metadata counts/quarantine/acks/TF/buffers/pending/gaps. Новые subscribers проверяются только по validated metadata/liquidity.
 
-Подробные events/revisions/episodes/outcomes хранятся30d, small-TF candles35d плюс ограниченные зависимости сохраняемых расчетов. До удаления подробностей сохраняются quality summaries12mo с provenance/N/limitations; служебные зависимости имеют конечный срок. Истекшие подробности недоступны и не подменяются агрегатом. Coarse context90/180d применим только при его фактическом использовании; текущие detector/comparator/enrichment paths используют small-TF inputs и snapshots, отдельного coarse source нет.
+Значимые events и updates, подробности episodes и outcomes хранятся 30 дней. Общее окно свечей составляет 72 часа. Дольше хранятся только входные данные, которые использованы в доступных подробностях. До их истечения сохраняются описательные агрегаты на 12 месяцев с provenance, N и охватом. У служебных зависимостей конечный срок. Раздельное покрытие сводных данных и подробной истории видно при чтении и выгрузке.
 
 ## Компактный market layout v2
 
@@ -322,4 +344,4 @@ backup/temp reserve из synthetic fixture не выводятся. Состав
 заглушены, используется production ingestion/admission/outcome/delivery code.
 Logical market time ускорен, wall/CPU измеряются отдельно. Это finite regression
 и сравнение одинакового входа, не доказательство broad-Universe ёмкости VPS.
-Подробные limits и текущие gates — в [плане](docs/open_issues.md).
+Требования к объёму и устойчивости описаны в [Project Spec](docs/product_scope.md#e13--компактное-хранение-сроки-и-новый-период-истории). Операционные gates определяет [процедура хранения](docs/runbooks/bounded-storage-reset.md#routine-schema2-backupcd).
