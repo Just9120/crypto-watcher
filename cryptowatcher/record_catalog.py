@@ -13,7 +13,26 @@ from typing import Any, Iterable
 
 from . import domain_packets, packet_store, record_blocks, record_masks
 from .record_blocks import Coordinate
-from .storage import encode
+from .storage import StateError, encode
+
+_PACKET_INDEX = "CREATE INDEX market_record_packet ON market_records(packet)"
+
+
+def install_packet_index(db: sqlite3.Connection) -> None:
+    """Qualify packet foreign-key checks before existing writers start collecting."""
+    index_sql = "SELECT sql FROM sqlite_master WHERE type='index' AND name='market_record_packet'"
+    found = db.execute(index_sql).fetchone()
+    if found is None:
+        if db.in_transaction:
+            raise StateError("Packet index installation requires an outer boundary")
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            found = db.execute(index_sql).fetchone()
+            if found is None:
+                db.execute(_PACKET_INDEX)
+                return
+    if not isinstance(found[0], str) or " ".join(found[0].split()) != _PACKET_INDEX:
+        raise StateError("Unknown record packet index layout; database preserved")
 
 
 def install(db: sqlite3.Connection, cache: Any = None, binary_cache: Any = None) -> None:
@@ -66,6 +85,9 @@ def install(db: sqlite3.Connection, cache: Any = None, binary_cache: Any = None)
                 expires INTEGER CHECK(expires IS NULL OR typeof(expires)='integer'),
                 PRIMARY KEY(kind,public_uuid,revision)) WITHOUT ROWID;
             CREATE INDEX market_record_service_due ON market_records(expires) WHERE expires IS NOT NULL;
+            """
+            + _PACKET_INDEX
+            + """;
             CREATE TABLE market_record_members(
                 episode BLOB NOT NULL CHECK(typeof(episode)='blob' AND length(episode)=16),
                 observed INTEGER NOT NULL CHECK(typeof(observed)='integer'),
