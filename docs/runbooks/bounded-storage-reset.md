@@ -1,11 +1,11 @@
 # Ограниченное хранение и разовый reset market history
 
-## Текущий переход LIGHT-RADAR (30Oct2026)
+## Выполненный переход LIGHT-RADAR (30Oct2026)
 
 Владелец разрешил в Goal1 один переход с прежней тестовой market history без
 архива/конвертации. Общая policy:72h candles,30d details,12month numeric summaries;
 рабочий набор≤35GB и отдельный physical backup/temp reserve. Нормативный scope —
-[product scope](../product_scope.md), текущие gates — [план](../open_issues.md).
+[Project Spec](../product_scope.md). Действующие gates для обычной поставки определяет [процедура schema2](#routine-schema2-backupcd).
 
 Используется существующий receiver/reset flow, не отдельный reset после обычного
 CD. После required checks exact PR head installer запускается сначала read-only
@@ -54,7 +54,7 @@ checks и runtime delivery evidence.
 
 ## Основание и границы
 
-Поручение владельца2026-10-16 разрешает удалить старую тестовую рыночную историю CryptoWatcher после исправлений и проверок. Это EXPLICITLY_GATED операция, не startup migration. Старый full-history conversion отменен. Правила хранения заданы в [D22](../product_scope.md#d22--новое-накопление-и-bounded-retention-2026-10-16).
+Поручение владельца от 16 октября относилось к выполненному разовому переходу со старой тестовой истории. При обычном старте и поставке валидная история сохраняется. Действующие правила хранения задаёт [E13](../product_scope.md#e13--компактное-хранение-сроки-и-новый-период-истории).
 
 Target: Contabo167.86.68.98, `/opt/crypto_watcher`, Compose project/service `crypto_watcher`, container `crypto-watcher`. Другие проекты не затрагиваются. Все Docker операции используют локальный daemon socket; SSH host verification и existing deploy lock сохраняются.
 
@@ -264,7 +264,7 @@ path, schema1 — RAM path с cap3GiB. Бот не получает новых r
 
 Эта операция относится к CAPACITY25 и не повторяет reset. До production нужны
 qualification текущего source/image, retention/public equality, capacity и
-обязательные CI/review/CD gates из [плана](../open_issues.md). Новый формат сам
+обязательные gates из [CI/CD Rules](../../ci-cd-rules.md) и [процедуры поставки](delivery.md). Новый формат сам
 не устанавливается при открытии Store или обычном startup. Сроки хранения,
 generation/config/private state, прежние archives и файлы замеров сохраняются.
 
@@ -554,8 +554,9 @@ in-flight attempt как INTERRUPTED и безопасно возвращает�
 exception body/command/stderr/env не публикуются. Ранее потерянные причины нельзя
 восстановить по пустому last_blockers: такой исторический пробел явно отмечается.
 
-Rehearsal моделирует62 weekly epochs, settings changes, restart, partial horizons,
-all markets/families/TF и весь30d/35d/calendar12mo lifecycle. Numeric/comparator facts
+Исторический rehearsal моделирует 62 weekly epochs, settings changes, restart,
+partial horizons, all markets/families/TF и прежний срок свечей 35 дней.
+Действующие сроки определяет [Project Spec](../product_scope.md#e13--компактное-хранение-сроки-и-новый-период-истории). Numeric/comparator facts
 сравниваются как точные multiset; private settings сохраняются. Это структурное
 доказательство finite retention, не имитация непрерывного universe или load/SLO.
 Отдельный regression case проверяет20 comparator windows и несколько methods.

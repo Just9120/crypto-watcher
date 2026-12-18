@@ -74,7 +74,7 @@ Live catalogue inbox обслуживает тела revisions и deferred heads
 
 CPU/active-wall stage counters исключают вложенные measured stages из parent,
 поэтому source и observation work не суммируются дважды. Фактическая устойчивость
-и ресурсный бюджет подтверждаются отдельно по [плану](open_issues.md).
+и ресурсный бюджет подтверждает [штатное наблюдение](runbooks/bounded-storage-reset.md).
 
 Retirement прежних WS tasks ограничен15s: при timeout ownership/groups сохраняются,
 replacement не запускается до их завершения. Manager и configuration loop повторяют
@@ -98,7 +98,7 @@ CMC и reset-baseline сценарии устарели по согласова�
 
 Outcomes/cohorts/export/digest и независимый signed agent outbox реализованы.
 Наличие receiver/producer не означает активацию: owner credential/binding и signed
-runtime smoke остаются отдельной зависимостью в [плане](open_issues.md).
+runtime smoke определяются [процедурой совместимости](runbooks/agent-delivery.md).
 
 Текущий market layout — physical schema2: normalized candle/context revisions,
 shared settings и compact immutable revisions/identity-checked heads.

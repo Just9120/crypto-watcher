@@ -34,7 +34,7 @@ Source market history не архивируется/конвертируется
 
 ## Новая policy хранения и разовый reset (D22)
 
-Updated S01/owner request2026-10-16 отменяют raw90d и бессрочное хранение event/outcome/comparator inputs. Актуальные сроки/AC: [E13](product_scope.md#e13--компактное-хранение-сроки-и-новый-период-истории). Implementation state и gates: [Current Goal](open_issues.md). Полная конвертация прежней тестовой market history больше не задача. Описания прежних converter/qualification tools относятся к историческому tooling и не являются precondition нового reset.
+Актуальные сроки и критерии хранения определены в [E13](product_scope.md#e13--компактное-хранение-сроки-и-новый-период-истории). Операционные gates определяет [процедура хранения](runbooks/bounded-storage-reset.md). Полная конвертация прежней тестовой market history больше не задача. Описания прежних converter/qualification tools относятся к историческому tooling и не являются precondition нового reset.
 
 Bounded Telegram decision head содержит только `_cw_decision_revision`; неизменная
 revision хранит полный результат. Reader проверяет ключ/event identity/revision и
@@ -95,7 +95,7 @@ frozen. Canonical JSON bytes, SHA256, signed outbox body и source revision link
 диагностируются, а не удаляются. Metadata references собираются bounded GC и после
 окончания repack. Большие quality blocks используют rowid table, чтобы не создавать
 почти пустую overflow page для каждого промежуточного1–2KiB блока.
-Подробные правила и ограничения — [D24](product_scope.md#d24--lossless-storage-growth-correction-grow-2026-10-16).
+Операционные ограничения уплотнения описаны в [процедуре хранения](runbooks/bounded-storage-reset.md#storage-extension3-routine-delivery-без-reset).
 
 ### Market layout v2: новый период
 
@@ -391,13 +391,12 @@ hot с явным blocker baseline. Observer различает future tails, ov
 samples/event-frequency и учитывает cold/queue bytes и новые native indexes.
 Совместимость native validators опирается на прежний OW1 CHECK UDF; новые UDF
 применяются в SQL triggers, не добавляя обязательного native CHECK API.
-Production upgrade, native/resource SLO и mature whole25GB proof ещё необходимы;
-component equality/physical saving этих gates не заменяет. Recovery после
+Mature whole25GB proof относится к прежней CAPACITY25. Действующую устойчивость подтверждает штатный замер на точной production-ревизии. Recovery после
 выбора writer требует compatible reader/forward-fix.
 
 Capacity context нельзя механически считать как OHLCV prior28d плюс detail30d.
 Штатный producer выбирает latest context по server cutoff, а dependency anchor
-фиксирует market observation event. При raw35d/detail30d это даёт raw window
+фиксирует market observation event. В прежнем варианте raw35d/detail30d это давало raw window
 и максимум одного старого predecessor на stream/kind после gap. Это условная
 оценка для этого пути, а не сокращение retention. Explicit older references,
 frozen leases прежних policies и прочие exceptions сохраняются по прежнему MAX
@@ -721,7 +720,7 @@ Compatibility и operational flow — в [agent procedure](runbooks/agent-delive
 
 ## Владение и precedence
 
-Product requirements задаёт [spec](product_scope.md); текущие задачи/Evidence — [план](open_issues.md). Этот контракт уточняет persistence и compatibility, operational gate — [runbook](runbooks/delivery.md).
+Действующие требования задаёт [Project Spec](product_scope.md). Этот контракт уточняет persistence и compatibility. Операционные проверки определяет [runbook поставки](runbooks/delivery.md).
 
 Один владелец и его private delivery chat. Infrastructure secrets, owner/bot binding и пути — environment/host `.env`. Env процесса выше `.env` (`load_dotenv(override=False)`). Owner settings уже в DB выше initial defaults; Telegram изменение создаёт новую revision без restart. Invalid values не заменяют сохранённые данные и не выводятся в error text. Invalid infrastructure или corrupt owner record блокирует startup с field/class diagnostic.
 
@@ -790,7 +789,7 @@ python -m cryptowatcher backup --database PATH_TO_DB --destination PATH_TO_NEW_B
 
 ## Recovery и retention
 
-D22 заменяет прежнюю indefinite policy: details30d, small-TF35d плюс ограниченные used dependencies сохраняемых расчетов, quality summaries12mo. Сначала агрегаты, затем automatic bounded cleanup. Settings/methodology provenance summaries сохраняется без raw arrays. Legacy private source/archived chats и backups не входят в market retention/reset; их удаление требует отдельного точного перечня. Backup names уникальны.
+Действующие сроки определяет [E13](product_scope.md#e13--компактное-хранение-сроки-и-новый-период-истории): общий ряд свечей 72 часа, подробности 30 дней и описательные агрегаты 12 месяцев. Для доступных подробностей сохраняются только использованные зависимости. Агрегаты сохраняются до bounded cleanup вместе с методикой и параметрами. Private state и backups имеют собственные правила хранения. Имена копий уникальны.
 
 До new-runtime write можно восстановить прежний application с сохранённым JSON по approved sequence. После write legacy JSON отстаёт от SQLite: blind rollback приложения теряет новые settings/runtime. Для legacy schema1 нужен verified compatible reader либо forward-fix; для current schema2 schema1 binary запрещен и допустим только verified schema2 reader/forward-fix; DB restore поверх live данных требует отдельного scoped approval и writer quiescence. Наличие файла `.bak` само по себе не подтверждает пригодность восстановления.
 
@@ -807,7 +806,7 @@ D22 заменяет прежнюю indefinite policy: details30d, small-TF35d �
 | ingestion | Actual source/market errors, subscription acknowledgements, TF, pending/buffer diagnostics |
 | retention_worker | Singleton priority/regular expiry state, actual expired count/slices/timing; sanitized failure blocks clean baseline, not an additional annual history stream |
 
-Native свечи закрыты по confirm=true либо REST exchange time. Historical/bootstrap/recovered записи сохраняются, но live eligibility — process-local и после restart пуста. Cached window≤256; остальные rows остаются в DB. Online backup schema1 включает все source namespaces. Raw retention35d и используемые snapshots до окончания срока подробных расчетов определены D22; owner/import/backup data не входят в market cleanup.
+Native свечи закрыты по confirm=true либо REST exchange time. Historical/bootstrap/recovered записи сохраняются, но live eligibility — process-local и после restart пуста. Cached window≤256; остальные rows остаются в DB. Online backup schema1 включает все source namespaces. Сроки общего ряда и фактически использованных snapshots определяет [действующая политика E13](product_scope.md#e13--компактное-хранение-сроки-и-новый-период-истории). Owner/import/backup data хранятся независимо от market cleanup.
 
 Settings дополняются typed `watchlist` и `watchlist_multiplier` (default0.75). Отсутствующие fields старой schema1 принимают defaults без переписывания сохранённого owner record; legacy custom_pairs остаются исходным migration evidence и fallback выбранного рынка. Новый список содержит spot/symbol либо linear/symbol; explicit clear очищает оба representations, empty list не получает seed. Legacy JSON watchlist остаётся untyped alias при import, не интерпретируется как новый field. Saved numeric thresholds не заменяются preset. Typed mutes имеют market/symbol; сохранённые legacy symbol mutes действуют только на selected legacy category.
 
