@@ -145,12 +145,27 @@ python -m cryptowatcher health
 
 ## Checks
 
+### Локальные проверки перед push
+
+Для изменений Markdown выполни проверку документации.
+
 ```bash
-python scripts/checks.py quality
-python scripts/checks.py test
-python scripts/checks.py all
-python -m ruff format .
+python scripts/checks.py docs
 ```
+
+При изменении поведения добавь или обнови тесты с учётом риска. Запусти минимальный
+набор для затронутых сценариев и зависимостей в среде с зафиксированными
+dev-зависимостями. Например, при правке CI/CD selector можно выбрать сценарий
+`python -m pytest -q tests/test_delivery.py::test_unknown_and_mixed_impact_require_code_checks`.
+Для автоформатирования Python передай затронутые файлы в `python -m ruff format`.
+На точном кандидате выполни отдельные REQUIRED из Validation Plan.
+Сначала прочитай сводку. При сбое открой относящийся к нему фрагмент лога.
+Успешную проверку повторяй при изменении входов, обязательном повторе или другой
+обоснованной причине.
+
+Для обычного PR готовность общего LocalCI не проверяется и профиль не запускается.
+Общий LocalCI используется по явному поручению на конкретный прогон полной
+регрессии или специальную диагностику.
 
 ### Полная регрессия exact main без поставки
 
@@ -199,11 +214,13 @@ Telegram/agent и30min/24h observation: для них нужны свои усл
 ОбычныеPR required jobs и post-merge release/CD сохраняют действующие gates;
 полный manual профиль их не запускает и не выдаёт себя за поставку.
 
+### Штатные проверки GitHub Actions
 
-`quality` проверяет ссылки и блоки документации, Ruff lint/format и mypy.
-`test` запускает регрессионные тесты. `all` объединяет оба этапа.
+`python scripts/checks.py quality` проверяет ссылки и блоки документации, Ruff
+lint/format и mypy. `python scripts/checks.py test` запускает всю обнаруженную
+pytest-серию. `python scripts/checks.py all` объединяет эти стадии.
 Workflow `CI` (`ci.yml`) на PR использует `scripts/impact.py` для выбора docs
-или полного PR-профиля с совместной numeric/storage qualification, проверкой
+или профиля с `quality`, `test`, совместной numeric/storage qualification, проверкой
 образа и пакета. Влияющие на runtime изменения в `main` проходят `Deploy`
 (`release.yml`) на точном SHA через штатную проверку `all` и production gates.
 Для diff только в корневых `.md` и `.md` под `docs/` `scripts/impact.py`
