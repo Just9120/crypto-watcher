@@ -10,6 +10,37 @@ from pathlib import Path
 OWNER = "233382575"
 
 
+PACKET_INDEX_FIXTURE = """
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import os
+import sqlite3
+
+from cryptowatcher.record_catalog import install_packet_index
+
+directory = Path('/data/sqlite')
+assert os.environ.get('SQLITE_TMPDIR') == str(directory)
+directory.mkdir(exist_ok=True)
+with TemporaryDirectory(dir=directory) as workspace:
+    with closing(sqlite3.connect(Path(workspace) / 'catalogue.db')) as db:
+        db.execute('PRAGMA temp_store=FILE')
+        db.execute('PRAGMA cache_size=-256')
+        db.execute('''CREATE TABLE market_records (
+            kind INTEGER NOT NULL, public_uuid BLOB NOT NULL, revision INTEGER NOT NULL,
+            packet INTEGER NOT NULL, PRIMARY KEY (kind, public_uuid, revision)
+        ) WITHOUT ROWID''')
+        db.execute('''WITH RECURSIVE numbers(n) AS (
+            SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < 200000
+        ) INSERT INTO market_records
+        SELECT 1, CAST(printf('%032x', n) AS BLOB), 1, n * 65537 % 199999 FROM numbers''')
+        db.commit()
+        install_packet_index(db)
+        index = db.execute("SELECT name FROM pragma_index_info('market_record_packet')").fetchall()
+        assert index == [('packet',)]
+"""
+
+
 LIGHT_TRANSITION_FIXTURE = """
 import json
 from contextlib import closing
@@ -132,6 +163,7 @@ def main() -> None:
         version = json.loads(run(args.image, directory, "-m", "cryptowatcher", "--version"))
         assert version["source_revision"] == args.revision
         assert run(args.image, directory, "-c", "import os; print(os.getuid())").strip() == "10001"
+        run(args.image, directory, "-c", PACKET_INDEX_FIXTURE, temporary_size="1m")
         expected_installers = {
             line.split("==", 1)[0]: line.split("==", 1)[1].split()[0]
             for line in Path("requirements-bootstrap.txt").read_text().splitlines()

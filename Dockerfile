@@ -21,6 +21,8 @@ ARG BUILD_RUN=UNSET
 LABEL org.opencontainers.image.revision=$SOURCE_REVISION \
       io.cryptowatcher.build-run=$BUILD_RUN
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 SOURCE_REVISION=$SOURCE_REVISION
+# Existing catalogues can spill an index sort beyond the container's 16 MiB /tmp.
+ENV SQLITE_TMPDIR=/data/sqlite
 WORKDIR /app
 COPY requirements.txt requirements-bootstrap.txt ./
 RUN python -m pip install --no-cache-dir --upgrade --require-hashes --only-binary=:all: -r requirements-bootstrap.txt \
