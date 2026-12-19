@@ -513,6 +513,8 @@ Input открывается только mode=ro/query_only; source DB и runti
 
 Routine post-check failure: дальнейшее продвижение остановлено, primary failed record сохраняется; inspect expected/running artifact, health, DB и sanitized diagnostics. Не выполнять `compose down`, volume delete, broad clean/reset/prune. Ошибка SSH/auth/host identity не устраняется отключением проверки. Новый stateful class либо DB version требует новой reviewed migration procedure, не через routine receiver.
 
+При первом открытии существующего каталога SQLite строит `market_record_packet`. Если сортировка требует временных файлов, образ направляет их через `SQLITE_TMPDIR=/data/sqlite` на том базы. `/tmp` контейнера остаётся 16 МиБ. Ошибка `SQLITE_FULL` на этом этапе возможна и при свободном месте на томе базы, если временный каталог оказался на `/tmp`. Для диагностики проверь образ и повтори открытие на изолированной копии проверенного бэкапа.
+
 ## Automatic CD — подтверждённая G1 поставка и G2A условия
 
 2026-10-10T21:24:37Z: run38087285142, source40882eb8b555991ce1f22c87fe95b3951507d74c, deployment artifact11682629335, PASS. OCI manifest38d238a6c5e2e51efc4a8a63a9286291f74fb5ff0285519b7c1285b614fd431a, image config7666f3230744c47c7857c9b8443318a61d3e5754a833d866b423033152ef5068; online backup pre-40882eb8b555991ce1f22c87fe95b3951507d74c-1791667365.sqlite3. Actual primary record в release40882eb…-d5c977a0003450bc/deployment.json. Source/image/health/persistence/market100/100 PASS. Production DEPLOY_ENABLED=true, dedicated key/strict host verification и forced receiver operation проверены; существующие SSH keys сохранены.
