@@ -740,11 +740,14 @@ def work(
             episode_cohort_index.advance(store, batch, deadline)
         # Give the older live inbox the start of every other existing slice.
         # Interleaved slices still advance the durable cursor for other work.
+        # A context reservation does not use the regular catalogue turn.
+        ran_catalogue_first = False
         if reserve_inbox_turn and time.monotonic() < deadline:
             if context_age > catalogue_age:
                 advance_context()
             else:
                 catalogue_repack.maintenance(store, state, now_ms, batch, deadline)
+                ran_catalogue_first = True
             state["reserved_inbox_turn"] = True
         # One shared deadline, with a durable rotating first phase. A slow SQL
         # read/commit may overrun a slice, but cannot always starve the same tail.
@@ -841,7 +844,7 @@ def work(
                         )
             elif phase == 11:
                 catalogue_repack.initial(store, state, batch, deadline)
-            elif phase == 12 and not reserve_inbox_turn:
+            elif phase == 12 and not ran_catalogue_first:
                 catalogue_repack.maintenance(store, state, now_ms, batch, deadline)
             elif phase == 13 and state.get("numeric_transfer_complete"):
                 search_categories = ("numeric_details", "quality_numeric")
