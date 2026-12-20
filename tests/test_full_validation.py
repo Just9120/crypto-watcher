@@ -9,8 +9,29 @@ import pytest
 import yaml
 
 from scripts import full_validation as full
+from scripts.impact import code_required, deploy_required
 
 SHA = "a" * 40
+
+
+def test_regression_profile_changes_require_ci_and_preserve_production_gates():
+    profile = [
+        "README.md",
+        ".github/workflows/full-validation.yml",
+        ".github/workflows/full-regression.yml",
+        "tests/test_full_validation.py",
+        "scripts/impact.py",
+    ]
+    assert code_required(profile)
+    assert not deploy_required(profile)
+    assert deploy_required([])
+    for path in (
+        "cryptowatcher/bot.py",
+        ".github/workflows/release.yml",
+        "scripts/deploy_receiver.py",
+        "unknown",
+    ):
+        assert deploy_required([*profile, path])
 
 
 def ready(tmp_path, monkeypatch):
@@ -71,11 +92,14 @@ def test_full_profile_never_reuses_reports_or_writes_outside_owned_cache(tmp_pat
 
 def test_full_inventory_and_manual_workflow_have_no_delivery_schedule_or_credentials():
     root = Path(__file__).resolve().parents[1]
-    text = (root / ".github/workflows/full-validation.yml").read_text()
+    text = (root / ".github/workflows/full-regression.yml").read_text()
     workflow = yaml.load(text, Loader=yaml.BaseLoader)
     assert workflow["name"] == "Full regression"
     assert set(workflow["on"]) == {"workflow_dispatch"}
-    assert set(workflow["on"]["workflow_dispatch"]["inputs"]) == {"revision"}
+    inputs = workflow["on"]["workflow_dispatch"]["inputs"]
+    assert set(inputs) == {"expected_sha"}
+    assert inputs["expected_sha"]["required"] == "true"
+    assert workflow["jobs"]["full"]["env"]["EXPECTED_REVISION"] == "${{ inputs.expected_sha }}"
     assert set(workflow["jobs"]) == {"full"}
     assert "github.ref == 'refs/heads/main'" in workflow["jobs"]["full"]["if"]
     assert workflow["permissions"] == {"contents": "read"}

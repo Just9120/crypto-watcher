@@ -1,7 +1,16 @@
 """Conservative CI selector; unknown paths require full validation."""
 
 import argparse
+import os
 import subprocess
+
+# These files control validation only. CI still exercises changes to them.
+VALIDATION_ONLY = {
+    ".github/workflows/full-validation.yml",  # old path in the migration diff
+    ".github/workflows/full-regression.yml",
+    "scripts/impact.py",
+    "tests/test_full_validation.py",
+}
 
 
 def code_required(paths: list[str]) -> bool:
@@ -10,15 +19,23 @@ def code_required(paths: list[str]) -> bool:
     )
 
 
+def deploy_required(paths: list[str]) -> bool:
+    if not paths:
+        return True
+    return any(path not in VALIDATION_ONLY and code_required([path]) for path in paths)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("base")
     parser.add_argument("head")
     args = parser.parse_args()
     paths = subprocess.check_output(
-        ["git", "diff", "--name-only", args.base, args.head], text=True
+        ["git", "diff", "--no-renames", "--name-only", args.base, args.head], text=True
     ).splitlines()
-    print(f"code={'true' if code_required(paths) else 'false'}")
+    deploy_push = os.getenv("GITHUB_EVENT_NAME") == "push" and os.getenv("GITHUB_WORKFLOW") == "Deploy"
+    required = deploy_required(paths) if deploy_push else code_required(paths)
+    print(f"code={'true' if required else 'false'}")
 
 
 if __name__ == "__main__":

@@ -171,8 +171,8 @@ dev-зависимостями. Например, при правке CI/CD sele
 
 Canonical entrypoint: `python scripts/checks.py full`; inventory без выполнения:
 `python scripts/checks.py full --plan`. Полный запуск — отдельное поручение владельца,
-поэтому обычный CI его не запускает. Workflow `Full regression` (`full-validation.yml`)
-выполняется по ручному запросу с точным SHA `main`, без production credentials.
+поэтому обычный CI его не запускает. Workflow `Full regression` (`full-regression.yml`)
+при ручном запуске требует вход `expected_sha` с точным SHA `main`, без production credentials.
 Прицельный двухволновой сценарий запускается отдельно через `Tiered radar diagnostic`
 (`tiered-radar-validation.yml`) на указанном SHA кандидата. Он использует тестовый
 Telegram, изолированный контейнер и сохраняет отчёт при провале порогов.
@@ -223,6 +223,12 @@ Workflow `CI` (`ci.yml`) на PR использует `scripts/impact.py` для
 или профиля с `quality`, `test`, совместной numeric/storage qualification, проверкой
 образа и пакета. Влияющие на runtime изменения в `main` проходят `Deploy`
 (`release.yml`) на точном SHA через штатную проверку `all` и production gates.
+Путь `release.yml` — проектное исключение: production receiver сверяет его
+с записью GitHub при проверке происхождения артефакта. Имена environment
+и SSH credentials сохраняются до согласованной миграции receiver.
+Изменения только в профиле полной регрессии, его тесте, selector и документации
+проходят PR CI по обычным правилам. При push в `main` для такого набора
+`Deploy` завершает работу после `select`; ручная поставка сохраняет полный путь.
 Для diff только в корневых `.md` и `.md` под `docs/` `scripts/impact.py`
 выбирает документационный профиль. В PR выполняются `select`, `documentation`
 и обязательный `ci-required` на актуальном test merge, а `validation` и
