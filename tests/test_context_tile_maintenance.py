@@ -17,6 +17,7 @@ from cryptowatcher.storage_meter import report
 from cryptowatcher.storage_repack import VERSION, async_work, work
 from tests.test_catalogue_repack import complete
 from tests.test_context_tiles import BASE, setup, values
+from tests.test_outcomes import MINUTE, OutcomeWorker, observe
 
 
 def tick(store, state, *, batch=64, now=BASE):
@@ -372,6 +373,52 @@ def test_aged_live_context_gets_alternating_first_turns_without_resetting_phase(
         assert work(reopened, now + 1)["next_phase"] == 15
         assert work(reopened, now + 2)["next_phase"] == 15
     assert calls == ["context", "bundle", "context"]
+
+
+def test_context_expiry_leaves_the_catalogue_its_regular_turn(store, monkeypatch):
+    from cryptowatcher import catalogue_queue, storage_repack
+
+    setup(store, 0)
+    with store.db:
+        keys = [save_context(store.db, "instrument", "spot/AAAUSDT", values(i)) for i in range(8)]
+        tiles.publish(store.db, keys)
+    settled = complete(store, BASE)
+    now = BASE + 4 * DAY
+    store.clock_ms = lambda: now - 5 * MINUTE
+    observe(store, OutcomeWorker(store), store.clock_ms())
+    pending = catalogue_queue.header(store.db)
+    context = maintenance.status(store.db, now)
+    assert pending["count"] > 0
+    assert now - context["oldest_ms"] > now - pending["oldest_ms"] > 60_000
+    store.clock_ms = lambda: now
+    store.put_runtime("storage_repack", {**settled, "next_phase": 12})
+
+    elapsed = [0.0]
+    calls = []
+    real_context = maintenance.advance
+    real_catalogue = catalogue_repack.maintenance
+
+    def context_work(*args, **kwargs):
+        calls.append("context")
+        result = real_context(*args, **kwargs)
+        elapsed[0] += 0.015
+        return result
+
+    def catalogue_work(*args):
+        calls.append("catalogue")
+        real_catalogue(*args)
+        elapsed[0] += 0.030
+
+    monkeypatch.setattr(storage_repack.time, "monotonic", lambda: elapsed[0])
+    monkeypatch.setattr(catalogue_repack, "maintenance", catalogue_work)
+    monkeypatch.setattr(maintenance, "advance", context_work)
+    work(store, now)
+
+    assert calls == ["context", "catalogue"]
+    assert (
+        store.db.execute("SELECT 1 FROM market_context_tiles WHERE due<=? LIMIT 1", (now,)).fetchone() is None
+    )
+    assert catalogue_queue.header(store.db)["count"] < pending["count"]
 
 
 def test_unknown_context_layout_is_rejected_before_installing_other_extensions(store):
