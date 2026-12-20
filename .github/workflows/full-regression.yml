@@ -2,7 +2,7 @@ name: Full regression
 on:
   workflow_dispatch:
     inputs:
-      revision:
+      expected_sha:
         description: Exact source SHA (current main for full regression)
         required: true
         type: string
@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
-      EXPECTED_REVISION: ${{ inputs.revision }}
+      EXPECTED_REVISION: ${{ inputs.expected_sha }}
       VALIDATION_REPORT: .cache-g1/full-validation-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
