@@ -370,7 +370,9 @@ class Controller:
         queued = max(0.0, time.time() - received.timestamp()) if isinstance(received, datetime) else None
         try:
             if update.callback_query:
-                self.ui.cancel()
+                parts = str(update.callback_query.data or "").split(":", 2)
+                if parts[:2] not in (["ui", "cancel"], ["ui", "input"]):
+                    self.ui.cancel(update)
                 await self.callback(update, context)
             elif update.effective_message and update.effective_message.text:
                 text = update.effective_message.text.strip()
@@ -378,11 +380,11 @@ class Controller:
                     parts = text.split(maxsplit=1)
                     command = parts[0][1:].split("@", 1)[0].lower()
                     raw = parts[1] if len(parts) > 1 else ""
-                    if command != "input":
-                        self.ui.cancel()
+                    if command not in ("input", "cancel"):
+                        self.ui.cancel(update)
                 elif text in MENU_ACTIONS:
                     command, raw = MENU_ACTIONS[text], ""
-                    self.ui.cancel()
+                    self.ui.cancel(update)
                 else:
                     if await self.ui.input(update, text):
                         return
@@ -402,6 +404,8 @@ class Controller:
             outcome = type(exc).__name__
             logger.warning("Telegram UI reply failed command=%s error_class=%s", action, outcome)
         finally:
+            if isinstance(self.market, BybitRadar):
+                self.market.request_scope_refresh()
             logger.info(
                 "Telegram UI finished command=%s outcome=%s elapsed_seconds=%.3f",
                 action,
@@ -413,27 +417,20 @@ class Controller:
         if await self.ui.command(update, command, raw):
             return
         snapshot = self.store.snapshot()
-        if command in ("setlist", "input"):
-            action = "set" if command == "setlist" else self.store.get_runtime("pending_action", "")
-            if action not in ("add", "remove", "set"):
+        if command == "input":
+            if not await self.ui.input(update, raw):
                 await self.send(update, "Откройте действие в меню или /help", menu())
-                return
+        elif command == "setlist":
             parts = [part for part in raw.replace("\n", ",").replace(" ", ",").split(",") if part]
             if not parts:
                 raise ConfigError("Invalid custom list")
             pairs = tuple(
                 dict.fromkeys(instrument_key(part, snapshot.settings.bybit_category) for part in parts)
             )
-            if action != "remove" and isinstance(self.market, BybitRadar):
+            if isinstance(self.market, BybitRadar):
                 await self.market.validate_instruments(pairs)
             current_pairs = snapshot.settings.instruments()
-            next_pairs = (
-                pairs
-                if action == "set"
-                else tuple(dict.fromkeys((*current_pairs, *pairs)))
-                if action == "add"
-                else tuple(pair for pair in current_pairs if pair not in pairs)
-            )
+            next_pairs = pairs
             if isinstance(self.market, BybitRadar):
                 self.market.watchlist.validate_change(current_pairs, next_pairs, self.market.instruments)
             values: dict[str, Any] = {
@@ -446,11 +443,10 @@ class Controller:
                     )
                 ),
             }
-            if action == "set" and not isinstance(self.market, BybitRadar):
+            if not isinstance(self.market, BybitRadar):
                 values["alert_universe_mode"] = "custom"
             self.store.update(snapshot.revision, snapshot.settings.changed(**values))
             self.store.put_runtime("last_poll_ts", 0)
-            self.store.put_runtime("pending_action", "")
             await self.send(update, "Список сохранён:\n" + (", ".join(next_pairs) or "Список пуст"))
         elif command == "set":
             parts = raw.split()
@@ -607,16 +603,20 @@ class Controller:
             await self.ui.callback(update, parts[1:])
         elif parts[0] == "deck" and len(parts) == 2 and parts[1] in ("profiles", "detectors"):
             await self.command(update, parts[1])
-        elif parts[0] in ("profile", "event", "outcomes", "derivatives", "recompare") and len(parts) == 2:
+        elif parts[0] == "profile" and len(parts) == 2:
+            await self.ui.callback(update, ["profile", parts[1]])
+        elif parts[0] in ("event", "outcomes", "derivatives", "recompare") and len(parts) == 2:
             await self.command(update, parts[0], parts[1])
         elif parts[0] == "enrichment" and len(parts) == 2 and parts[1] in ("on", "off", "status"):
             await self.command(update, "enrichment", "" if parts[1] == "status" else parts[1])
         elif parts[0] == "digest" and len(parts) == 2 and parts[1] in ("on", "off", "status"):
             await self.command(update, "digest", "" if parts[1] == "status" else parts[1])
-        elif parts[0] == "detector" and len(parts) == 3:
+        elif parts[0] == "detector":
+            snapshot = self.store.snapshot()
+            if len(parts) != 4 or parts[3] != str(snapshot.revision):
+                raise RevisionConflict("Кнопка уведомлений устарела. Откройте семейства уведомлений заново")
             if parts[1] not in FAMILIES or parts[2] not in ("on", "off"):
                 raise ConfigError("Invalid detector selection")
-            snapshot = self.store.snapshot()
             selected = set(snapshot.settings.alert_detectors)
             selected.add(parts[1]) if parts[2] == "on" else selected.discard(parts[1])
             self.store.update(
@@ -648,8 +648,8 @@ class Controller:
                 "lq": "liquidity_floor_24h",
             }
             if action in fields and len(parts) == 3:
-                self.change(**{fields[action]: parts[2]})
-            elif action != "refresh":
+                raise RevisionConflict("Кнопка настройки устарела. Откройте текущие настройки заново")
+            if action != "refresh":
                 raise ConfigError("Unknown settings action")
             snapshot = self.store.snapshot()
             try:
@@ -842,8 +842,8 @@ class Controller:
                     # The same range can become ready through WebSocket while
                     # the independent backfill worker waits for an HTTP response.
                     await self.recovery.retire_satisfied(now)
-                if self.episode_pool is not None:
-                    self.episode_pool.advance(now)
+                if self.episode_pool is not None and self.episode_pool.advance(now):
+                    self.market.request_scope_refresh()
                 self.recovery.outcomes_woken = False
                 processed_outcomes = await self.outcomes.async_work(self.market.server_now)
                 # Legacy comparison records stay readable until their normal

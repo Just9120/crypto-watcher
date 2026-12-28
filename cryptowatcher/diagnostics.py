@@ -76,6 +76,7 @@ def snapshot(store: Store, seconds: float = 3) -> dict[str, Any]:
         "digest": {
             "preferences": history.get("digest-preferences", {"enabled": False}),
             "pending": bounded(lambda: history.count("digest-pending:")),
+            "last_unknown": history.get("digest-ack:last-unknown"),
             "target": history.get("target:telegram", {"state": "READY"}),
         },
     }

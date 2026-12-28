@@ -156,11 +156,30 @@ class Digest:
             else:
                 self.cancel_pending("DIGEST_DISABLED", now)
 
+    @staticmethod
+    def acknowledgement_unknown(candidate: dict[str, Any]) -> bool:
+        return candidate["state"] == "IN_FLIGHT" or any(
+            attempt.get("acknowledgement") == "UNKNOWN" for attempt in candidate["attempts"]
+        )
+
+    def finish_unknown(self, key: str, candidate: dict[str, Any], now: int, reason: str) -> None:
+        candidate.update(state="UNKNOWN", completed_ms=now, reason=reason)
+        candidate["attempts"][-1]["acknowledgement"] = "UNKNOWN"
+        self.history.put("digest-outbox:" + candidate["delivery_id"], candidate)
+        self.history.put(
+            "digest-ack:last-unknown",
+            {"state": "UNKNOWN", "delivery_id": candidate["delivery_id"], "at_ms": now, "reason": reason},
+        )
+        self.history.delete(key)
+
     def cancel_pending(self, reason: str, now: int) -> None:
         for key, binding in self.history.items("digest-pending:", 1):
             candidate = self.history.get("digest-outbox:" + binding["delivery_id"])
             if candidate is None:
                 self.history.delete(key)
+                continue
+            if self.acknowledgement_unknown(candidate) and not self.lock.locked():
+                self.finish_unknown(key, candidate, now, "PREVIOUS_ACK_UNKNOWN")
                 continue
             candidate.update(state=reason, completed_ms=now)
             self.history.put("digest-outbox:" + candidate["delivery_id"], candidate)
@@ -219,14 +238,16 @@ class Digest:
                     with self.store.db:
                         self.history.delete(key)
                     continue
+                if self.acknowledgement_unknown(candidate):
+                    with self.store.db:
+                        self.finish_unknown(key, candidate, now, "PREVIOUS_ACK_UNKNOWN")
+                    continue
                 if (
                     candidate["next_attempt_ms"] > now
                     or self.history.get("target:telegram", {}).get("state") == "BLOCKED"
                 ):
                     return
                 with self.store.db:
-                    if candidate["state"] == "IN_FLIGHT":
-                        candidate["attempts"][-1]["result"] = "AMBIGUOUS_AFTER_RESTART"
                     candidate["state"] = "IN_FLIGHT"
                     candidate["attempts"].append({"at_ms": now, "result": "IN_FLIGHT"})
                     self.history.put("digest-outbox:" + candidate["delivery_id"], candidate)
@@ -234,23 +255,19 @@ class Digest:
                     message = await bot.send_message(self.chat_id, candidate["text"])
                 except TelegramError as exc:
                     candidate["attempts"][-1]["result"] = type(exc).__name__
-                    candidate["state"] = "RETRY"
                     with self.store.db:
+                        if not isinstance(exc, (Forbidden, BadRequest, RetryAfter)):
+                            self.finish_unknown(key, candidate, now, type(exc).__name__)
+                            continue
+                        candidate["state"] = "RETRY"
                         if isinstance(exc, (Forbidden, BadRequest)):
                             self.history.put(
                                 "target:telegram",
                                 {"state": "BLOCKED", "reason": type(exc).__name__, "at_ms": now},
                             )
                         else:
-                            retry = (
-                                float(exc.retry_after)
-                                if isinstance(exc, RetryAfter)
-                                else min(300, 2 ** min(len(candidate["attempts"]), 8))
-                            )
-                            candidate["next_attempt_ms"] = now + int(retry * 1000)
-                            candidate["attempts"][-1]["acknowledgement"] = (
-                                "UNKNOWN" if not isinstance(exc, RetryAfter) else "REJECTED_RATE_LIMIT"
-                            )
+                            candidate["next_attempt_ms"] = now + int(float(exc.retry_after) * 1000)
+                            candidate["attempts"][-1]["acknowledgement"] = "REJECTED_RATE_LIMIT"
                         current = self.preference()
                         if (
                             not current["enabled"]
@@ -276,5 +293,6 @@ class Digest:
         return {
             "preferences": self.preference(),
             "pending": self.history.count("digest-pending:"),
+            "last_unknown": self.history.get("digest-ack:last-unknown"),
             "target": self.history.get("target:telegram", {"state": "READY"}),
         }

@@ -61,6 +61,28 @@ async def test_full_linear_pagination_spot_no_cursor_and_more_than_100():
     assert "limit" not in adapter._get.call_args_list[2].args[1]
 
 
+async def test_discovery_checks_response_category_on_every_page_and_rejects_spot_contracts():
+    adapter = AsyncMock()
+    adapter._get.side_effect = [
+        {"result": {"category": "linear", "list": [metadata(market="linear")], "nextPageCursor": "next"}},
+        {"result": {"category": "spot", "list": [metadata("ETHUSDT")]}},
+    ]
+    with pytest.raises(MarketError, match="response_category_mismatch"):
+        await discover(adapter, "linear")
+    adapter._get.side_effect = None
+    adapter._get.return_value = {
+        "result": {
+            "list": [metadata(market="linear"), metadata("ETHUSDT", category="linear"), metadata("LTCUSDT")]
+        }
+    }
+    spot, rejected = await discover(adapter, "spot")
+    assert set(spot) == {"spot/LTCUSDT"}
+    assert rejected == {
+        "spot/BTCUSDT": "not_spot_instrument",
+        "spot/ETHUSDT": "metadata_category_mismatch",
+    }
+
+
 async def test_cursor_loop_or_duplicate_metadata_rejects_partial_universe():
     adapter = AsyncMock()
     adapter._get.side_effect = [{"result": {"list": [], "nextPageCursor": "loop"}}] * 2

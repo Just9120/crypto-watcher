@@ -58,7 +58,7 @@ def detectors_keyboard(snapshot: Snapshot) -> InlineKeyboardMarkup:
                 (
                     ("Включены: " if family in snapshot.settings.alert_detectors else "Выключены: ")
                     + FAMILY[family],
-                    f"detector:{family}:{'off' if family in snapshot.settings.alert_detectors else 'on'}",
+                    f"detector:{family}:{'off' if family in snapshot.settings.alert_detectors else 'on'}:{snapshot.revision}",
                 )
             ]
             for family in FAMILIES
@@ -299,7 +299,10 @@ def breakout_scenario(event: dict[str, Any]) -> str | None:
     trigger = boundary + sign * buffer
     inputs = event.get("source_inputs", ())
     candle = inputs[-1] if inputs else {}
-    closed = candle.get("close") if candle.get("end") == event["market_observation_ms"] else None
+    start = candle.get("start")
+    step = candle.get("step")
+    candle_end = start + step if type(start) is int and type(step) is int else candle.get("end")
+    closed = candle.get("close") if candle_end == event["market_observation_ms"] else None
     if closed is None:
         closed = boundary + sign * distance
     if (

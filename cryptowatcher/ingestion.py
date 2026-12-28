@@ -31,7 +31,7 @@ from .market import BybitREST, MarketError, RadarResult, evaluate_composite, fin
 from .source_context import save
 from .sources import WINDOW_SIZE, Candle, Sources
 from .storage import RUNTIME_UPSERT, Store, encode
-from .universe import CLASSIFICATION_VERSION, Instrument, active_instruments, discover
+from .universe import CLASSIFICATION_VERSION, Instrument, active_instruments, discover, market_result
 from .watchlist import Watchlist
 
 SUBSCRIPTION_BUFFER_MESSAGES = 128
@@ -48,6 +48,8 @@ CLOSE_REPAIR_LIMIT = 4
 ROTATION_CLOSE_GRACE_MS = 8_000
 ROTATION_CUTOFF_MS = 25_000
 MAX_PREPARED_ROTATION_SOCKETS = 2
+MAX_FAST_SOCKETS = 4
+FAST_HANDOFF_OVERLAP_SECONDS = 0.250
 ROTATION_ACK_SECONDS = 6
 ROTATION_WINDOW_SECONDS = 4
 ROTATION_MAX_NEW_WINDOWS = 8
@@ -117,6 +119,58 @@ def _subscription_groups(
     return groups
 
 
+def _fast_group_change(
+    previous: dict[str, tuple[str, ...]], desired: set[str]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Plan one bounded handoff. Keep one socket free for the next replacement."""
+    owned = {stream for group in previous.values() for stream in group}
+    by_market = {
+        market: {name: group for name, group in previous.items() if name.startswith(market + ":")}
+        for market in ("spot", "linear")
+    }
+    if len(previous) < MAX_FAST_SOCKETS - 1:
+        # A new market gets the first free slot before another shard for a live market.
+        for market in sorted(by_market, key=lambda item: bool(by_market[item])):
+            if len(by_market[market]) >= 2:
+                continue
+            missing = [stream for stream in desired - owned if stream.startswith(market + "/")]
+            batches = shards(missing)
+            if batches:
+                return (), tuple(batches[0])
+    changes: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+    for market, groups in by_market.items():
+        target = {stream for stream in desired if stream.startswith(market + "/")}
+        packed = shards(list(target))
+        if len(packed) <= 1:
+            complete = tuple(packed[0]) if packed else ()
+            kept = next((name for name, group in groups.items() if set(group) == target), None)
+            retire = tuple(name for name in groups if name != kept)
+            if retire or complete and kept is None:
+                changes.append((retire, () if kept else complete))
+            continue
+        missing = sorted(target - owned)
+        for name, group in groups.items():
+            retained = [stream for stream in group if stream in target]
+            for stream in missing:
+                if len(shards([*retained, stream])) != 1:
+                    break
+                retained.append(stream)
+            missing = missing[len(retained) - sum(stream in target for stream in group) :]
+            if set(retained) != set(group):
+                changes.append(((name,), tuple(retained)))
+        if missing and len(groups) < 2 and len(previous) < MAX_FAST_SOCKETS - 1:
+            changes.append(((), tuple(shards(missing)[0])))
+    # Reclaim slots first. With a separate spare, replacement never stops
+    # a working owner before its prepared socket acknowledges every topic.
+    viable = [
+        (retire, replacement)
+        for retire, replacement in changes
+        if len(previous) - len(retire) + bool(replacement) < MAX_FAST_SOCKETS
+        and len(previous) + bool(replacement) <= MAX_FAST_SOCKETS
+    ]
+    return min(viable, key=lambda change: bool(change[1]) - len(change[0]), default=((), ()))
+
+
 def _group_changes(previous: dict[str, tuple[str, ...]], target: dict[str, tuple[str, ...]]) -> set[str]:
     return {name for name in previous.keys() | target.keys() if previous.get(name) != target.get(name)}
 
@@ -147,8 +201,10 @@ def _rotation_batch(
     previous: dict[str, tuple[str, ...]],
     target: dict[str, tuple[str, ...]],
     changed: set[str],
+    *,
+    limit: int = MAX_PREPARED_ROTATION_SOCKETS,
 ) -> set[str]:
-    """Move a topic's old and new owners together, with at most two standby sockets."""
+    """Move a topic's old and new owners together, with bounded standby sockets."""
     old_owners = {stream: name for name in changed for stream in previous.get(name, ())}
     links: dict[str, set[str]] = {name: set() for name in changed}
     for name in changed:
@@ -165,7 +221,10 @@ def _rotation_batch(
             neighbors = links[todo.pop()] - component
             component.update(neighbors)
             todo.extend(neighbors)
-        if len(component | batch) <= MAX_PREPARED_ROTATION_SOCKETS:
+        if (
+            len(component | batch) <= MAX_PREPARED_ROTATION_SOCKETS
+            and len((component | batch) & target.keys()) <= limit
+        ):
             batch.update(component)
     return batch
 
@@ -247,6 +306,7 @@ class BybitRadar(BybitREST):
         self._work_ready = asyncio.Event()
         self._pending: dict[str, tuple[int, int]] = {}
         self._close_repairs: dict[str, int] = {}
+        self._fast_bootstrap: set[str] = set()
         self._working: set[str] = set()
         self._history: dict[str, dict[str, Any]] = {}
         self._history_errors: dict[str, str] = {}
@@ -261,6 +321,9 @@ class BybitRadar(BybitREST):
         self._scope_followed: frozenset[str] = frozenset()
         self._fast_watchlist_overflow = 0
         self._scope_lock = asyncio.Lock()
+        self._scope_wake = asyncio.Event()
+        self._fast_scope_state = "PENDING"
+        self._fast_requested: set[str] = set()
         self.watchlist = Watchlist(store)
         self._manager_failures: dict[str, Any] = {"count": 0}
         self._diagnostic_failures: dict[str, Any] = {"count": 0}
@@ -387,6 +450,10 @@ class BybitRadar(BybitREST):
         self._retiring_sessions.clear()
         self._groups.clear()
         self._bootstrapped_markets.clear()
+        self._scope_wake.clear()
+        self._fast_scope_state = "PENDING"
+        self._fast_requested.clear()
+        self._fast_bootstrap.clear()
         self._started = False
         await super().close()
 
@@ -464,9 +531,13 @@ class BybitRadar(BybitREST):
             if time.monotonic() - self.tickers_at.get(market, float("-inf")) < max_age:
                 return
             result = await self._get("/v5/market/tickers", {"category": market})
-            rows = result["result"]["list"]
+            rows = market_result(result, market, "invalid_ticker_response")["list"]
             tickers = {}
             for row in rows:
+                if not isinstance(row, dict) or not isinstance(row.get("symbol"), str):
+                    raise MarketError("invalid_ticker_record")
+                if row.get("category", market) != market:
+                    raise MarketError("ticker_category_mismatch")
                 key = f"{market}/{row['symbol']}"
                 if key in tickers:
                     raise MarketError("duplicate_ticker")
@@ -519,8 +590,8 @@ class BybitRadar(BybitREST):
     ) -> tuple[set[str], set[str]]:
         eligible = {instrument.key for instrument in active}
         majors = (f"{market}/{symbol}" for market in ("spot", "linear") for symbol in MAJOR_SYMBOLS)
-        pinned = tuple(dict.fromkeys((*majors, *(settings.instruments() if manual is None else manual))))
-        watched = (*watchlist_auto, *(manual or ()))
+        pinned = tuple(majors)
+        watched = (*(settings.instruments() if manual is None else manual), *watchlist_auto)
         fast = {
             key: settings.fast_timeframes(key)
             for key in eligible.intersection((*pinned, *followed, *watched))
@@ -553,6 +624,7 @@ class BybitRadar(BybitREST):
             row.instrument for row in self.watchlist.automatic(settings, self.instruments, now)
         )
         base, automatic = self._scope_layers(active, settings, followed, manual, automatic_keys)
+        self._fast_requested = automatic
         new_streams = base | automatic
         self._fast_watchlist_overflow = sum(
             f"{key}/5m" in base
@@ -562,6 +634,20 @@ class BybitRadar(BybitREST):
         )
         current = self.store.snapshot()
         scope_revision = current.revision if settings == current.settings else None
+        current_base = {
+            stream for name, group in self._groups.items() if ":auto:" not in name for stream in group
+        }
+        old_fast = self.streams - current_base
+        separate_fast = not (automatic & current_base or old_fast & base)
+        if (
+            self._started
+            and self._groups
+            and separate_fast
+            and current_base == base
+            and scope_revision is not None
+        ):
+            await self._reconcile_fast(automatic, scope_revision, followed)
+            return
         new_groups: dict[str, tuple[str, ...]] = {}
         for market in ("spot", "linear"):
             # Auto rotation owns separate sockets and leaves the base sessions intact.
@@ -569,9 +655,16 @@ class BybitRadar(BybitREST):
                 previous = {
                     key: group for key, group in self._groups.items() if key.rsplit(":", 1)[0] == label
                 }
-                new_groups.update(
-                    _subscription_groups(label, {s for s in layer if s.startswith(market + "/")}, previous)
-                )
+                if self._started and self._groups and separate_fast and label.endswith(":auto"):
+                    new_groups.update(previous)
+                else:
+                    new_groups.update(
+                        _subscription_groups(
+                            label, {s for s in layer if s.startswith(market + "/")}, previous
+                        )
+                    )
+        new_streams = {stream for group in new_groups.values() for stream in group}
+        fast_deferred = new_streams != base | automatic
         changed_groups = _group_changes(self._groups, new_groups)
         planned = bool(
             self._started
@@ -595,14 +688,17 @@ class BybitRadar(BybitREST):
                 new_streams = {stream for group in new_groups.values() for stream in group}
                 changed_groups = set(initial_groups)
                 planned = False
-        if planned and len(changed_groups) > MAX_PREPARED_ROTATION_SOCKETS:
-            batch = _rotation_batch(self._groups, new_groups, changed_groups)
+        standby_limit = min(
+            MAX_PREPARED_ROTATION_SOCKETS, MAX_FAST_SOCKETS - sum(":auto:" in name for name in self._groups)
+        )
+        if planned and len(changed_groups & new_groups.keys()) > standby_limit:
+            batch = _rotation_batch(self._groups, new_groups, changed_groups, limit=standby_limit)
             if not batch:
                 # Socket compaction is optional. Keep the desired coverage changes
                 # while avoiding a stop-first replacement of mutually dependent groups.
                 new_groups = _rotation_membership(self._groups, new_groups)
                 changed_groups = _group_changes(self._groups, new_groups)
-                batch = _rotation_batch(self._groups, new_groups, changed_groups)
+                batch = _rotation_batch(self._groups, new_groups, changed_groups, limit=standby_limit)
             if batch != changed_groups:
                 partial_rotation = True
                 new_groups = {name: group for name, group in self._groups.items() if name not in batch} | {
@@ -679,7 +775,7 @@ class BybitRadar(BybitREST):
         rotation_windows = None
         if planned and changed_groups:
             if (
-                len(changed_groups) > MAX_PREPARED_ROTATION_SOCKETS
+                len(changed_groups & new_groups.keys()) > standby_limit
                 or scope_revision is None
                 or scope_revision != self._scope_revision
                 or not self.scope_synced()
@@ -707,6 +803,7 @@ class BybitRadar(BybitREST):
         self._recovered_buckets.intersection_update(self.recovery_bucket(stream) for stream in new_streams)
         for stream in removed:
             self.sources.remove_window(stream)
+            self._fast_bootstrap.discard(stream)
             self._close_repairs.pop(stream, None)
             self._pending.pop(stream, None)
             self._history.pop(stream, None)
@@ -749,7 +846,7 @@ class BybitRadar(BybitREST):
                 socket.activate.set()
             self._groups = new_groups
             self._scope_followed = followed
-            self._scope_deferred = partial_rotation
+            self._scope_deferred = partial_rotation or fast_deferred
             for task in old_sessions:
                 self._retiring_sessions.add(task)
                 task.add_done_callback(self._retiring_sessions.discard)
@@ -779,7 +876,127 @@ class BybitRadar(BybitREST):
         self._groups = new_groups
         self._bootstrapped_markets.update(name.split(":", 1)[0] for name in new_groups)
         self._scope_followed = followed
-        self._scope_deferred |= partial_rotation
+        self._scope_deferred |= partial_rotation or fast_deferred
+
+    def request_scope_refresh(self) -> None:
+        self._scope_wake.set()
+
+    async def _reconcile_fast(self, desired: set[str], revision: int, followed: frozenset[str]) -> None:
+        self._scope_deferred = True
+        if self._retiring_sessions or not self.scope_synced():
+            self._fast_scope_state = "REPAIRING_CONNECTIONS"
+            # Keep the present membership; restore dead tasks in place.
+            for name, group in self._groups.items():
+                task = self._sessions.get(name)
+                if task is None or task.done():
+                    if task is not None and not task.cancelled():
+                        task.exception()
+                    self._sessions[name] = asyncio.create_task(
+                        self._session(name, name.split(":", 1)[0], list(group)),
+                        name="ingestion:ws:" + name,
+                    )
+            return
+        for _ in range(MAX_FAST_SOCKETS):
+            current = {name: group for name, group in self._groups.items() if ":auto:" in name}
+            retire, replacement = _fast_group_change(current, desired)
+            if not retire and not replacement:
+                known = {stream for group in current.values() for stream in group}
+                self._scope_deferred = known != desired
+                self._fast_scope_state = "SOCKET_LIMIT" if self._scope_deferred else "APPLIED"
+                if not self._scope_deferred:
+                    self._scope_revision = revision
+                    self._scope_followed = followed
+                return
+            if not await self._switch_fast_groups(retire, replacement, revision):
+                return
+            self._fast_scope_state = "APPLYING"
+
+    async def _switch_fast_groups(
+        self, retire: tuple[str, ...], replacement: tuple[str, ...], revision: int
+    ) -> bool:
+        socket = None
+        standby = None
+        name = ""
+        if replacement:
+            market = replacement[0].split("/", 1)[0]
+            index = next(i for i in range(MAX_FAST_SOCKETS) if f"{market}:auto:{i}" not in self._groups)
+            name = f"{market}:auto:{index}"
+            socket = _RotationSocket()
+            standby = asyncio.create_task(
+                self._session(name, market, list(replacement), rotation=socket), name="ingestion:ws:" + name
+            )
+        try:
+            if socket is not None and standby is not None:
+                self._fast_scope_state = "AWAITING_SUBSCRIBE_ACK"
+                try:
+                    await asyncio.wait_for(socket.ready.wait(), ROTATION_ACK_SECONDS)
+                except TimeoutError:
+                    self._fast_scope_state = "SUBSCRIBE_ACK_TIMEOUT"
+                    return False
+                if standby.done() or (
+                    socket.diagnostics.get("state") != "CONNECTED"
+                    or socket.diagnostics.get("acknowledged") != len(replacement)
+                ):
+                    self._fast_scope_state = "SUBSCRIBE_ACK_FAILED"
+                    return False
+            if self.store.snapshot().revision != revision:
+                self._fast_scope_state = "STALE_CONFIGURATION"
+                return False
+
+            groups = {label: group for label, group in self._groups.items() if label not in retire}
+            if replacement:
+                groups[name] = replacement
+            streams = {stream for group in groups.values() for stream in group}
+            added = sorted(streams - self.streams)
+            gaps = {stream: self.store.get_runtime(f"source:v1:gap:{stream}", {}) for stream in added}
+            # Read persistent recovery state before publishing any ownership changes.
+            old = [self._sessions.pop(label) for label in retire]
+            for label in retire:
+                self.connections.pop(label, None)
+            if socket is not None and standby is not None:
+                self._sessions[name] = standby
+                self.connections[name] = socket.diagnostics
+            self._groups = groups
+            before, self.streams = self.streams, streams
+            for stream in before - streams:
+                self.sources.remove_window(stream)
+                self._fast_bootstrap.discard(stream)
+                self._close_repairs.pop(stream, None)
+                self._pending.pop(stream, None)
+                self._history.pop(stream, None)
+                self._history_errors.pop(stream, None)
+            self._fast_bootstrap.update(added)
+            for stream, gap in gaps.items():
+                if gap.get("state") == "PENDING":
+                    self._history[stream] = gap
+                # The physical route is ready now. Recover older missing inputs
+                # on the existing priority queue without holding up recv().
+                self.request_recovery(stream, 0)
+            if socket is not None:
+                socket.activate.set()
+            self._recovered_buckets.intersection_update(
+                self.recovery_bucket(stream) for stream in self.streams
+            )
+            for task in old:
+                self._retiring_sessions.add(task)
+                task.add_done_callback(self._retiring_sessions.discard)
+            if old:
+                try:
+                    await asyncio.sleep(FAST_HANDOFF_OVERLAP_SECONDS)
+                finally:
+                    for task in old:
+                        task.cancel()
+                    _, pending = await asyncio.wait(old, timeout=SESSION_SHUTDOWN_SECONDS)
+                if pending:
+                    self._fast_scope_state = "RETIRING_CONNECTIONS"
+                    return False
+            return True
+        finally:
+            if socket is not None and standby is not None and not socket.activate.is_set():
+                self._retiring_sessions.add(standby)
+                standby.add_done_callback(self._retiring_sessions.discard)
+                standby.cancel()
+                await asyncio.wait((standby,), timeout=SESSION_SHUTDOWN_SECONDS)
 
     async def _prepare_rotation_windows(self, added: set[str], settings: OwnerSettings) -> Sources | None:
         """Prepare new closed inputs before making a still-healthy scope give up ownership."""
@@ -978,7 +1195,7 @@ class BybitRadar(BybitREST):
         if start - step not in current or self._close_repairs.get(stream) != close:
             return True  # The original repair is no longer current.
         clock = int(result["time"])
-        rows = result["result"]["list"]
+        rows = self.recovery_rows(result, market, symbol)
         if not rows or not close <= clock < close + step or not close <= self.server_now() < close + step:
             return True  # The next diagnostic pass may try again while this close is current.
         if len(rows) != 1:
@@ -1002,6 +1219,7 @@ class BybitRadar(BybitREST):
         # A REST request/backoff must not delay an explicit owner scope change.
         # Metadata/ticker refresh remains owned by the manager, with the same policy.
         while True:
+            self._scope_wake.clear()
             snapshot = self.store.snapshot()
             followed = frozenset(self.followed_instruments()) if self.followed_instruments else frozenset()
             if (
@@ -1017,7 +1235,10 @@ class BybitRadar(BybitREST):
                 except MarketError as exc:
                     self.market_errors["configuration"] = str(exc)
                 self.persist_diagnostics()
-            await asyncio.sleep(MANAGER_INTERVAL_SECONDS)
+            try:
+                await asyncio.wait_for(self._scope_wake.wait(), MANAGER_INTERVAL_SECONDS)
+            except TimeoutError:
+                pass
 
     def request_recovery(self, stream: str, priority: int = 0) -> None:
         if stream not in self.streams or stream in self._working:
@@ -1061,6 +1282,20 @@ class BybitRadar(BybitREST):
                 return False
         if blocked is not None:
             self.sources.blocked.pop(stream)
+        self.reserve_fast_close(stream)
+        return True
+
+    def reserve_fast_close(self, stream: str) -> bool:
+        if stream not in self._fast_bootstrap or stream in self.sources.blocked:
+            return False
+        window = self.sources.windows[stream]
+        if not window:
+            return False
+        self._fast_bootstrap.discard(stream)
+        latest = window[max(window)]
+        if latest.source != "rest" or latest.end != self.server_now() // latest.step * latest.step:
+            return False
+        self._close_repairs[stream] = latest.end
         return True
 
     @staticmethod
@@ -1084,6 +1319,16 @@ class BybitRadar(BybitREST):
             and window[ordered[-1]].end == self.server_now() // step * step
             and not any(b - a != step for a, b in zip(ordered, ordered[1:]))
         )
+
+    @staticmethod
+    def recovery_rows(result: dict[str, Any], market: str, symbol: str) -> list[list[Any]]:
+        payload = market_result(result, market, "invalid_recovery_history")
+        if payload.get("symbol", symbol) != symbol:
+            raise MarketError("recovery_symbol_mismatch")
+        rows = payload["list"]
+        if any(not isinstance(row, list) or len(row) != 7 for row in rows):
+            raise MarketError("invalid_recovery_history")
+        return list(rows)
 
     async def _read_recovery_window(
         self, source: Sources, stream: str, settings: OwnerSettings
@@ -1116,11 +1361,7 @@ class BybitRadar(BybitREST):
             },
         )
         clock = int(result["time"])
-        raw_rows = result["result"]["list"]
-        if not isinstance(raw_rows, list) or any(
-            not isinstance(row, list) or len(row) != 7 for row in raw_rows
-        ):
-            raise MarketError("invalid_recovery_history")
+        raw_rows = self.recovery_rows(result, market, symbol)
         candles = [
             Candle.parse(row, tf, "rest", int(time.time() * 1000), clock)
             for row in raw_rows
@@ -1141,7 +1382,8 @@ class BybitRadar(BybitREST):
         if previous_end and previous_end < oldest:
             self.record_gap(stream, previous_end, oldest - 1)
         self._measure("recovery_source", lambda: self.sources.put(stream, candles, recovery=True))
-        self.publish_observation(stream, live=False)
+        if not self.reserve_fast_close(stream):
+            self.publish_observation(stream, live=False)
         if stream in self._history:
             gap = self._history[stream]
             gap["end"] = min(gap["end"], oldest - 1)
@@ -1186,9 +1428,7 @@ class BybitRadar(BybitREST):
         )
         if stream not in self.streams:
             return
-        rows = result["result"]["list"]
-        if not isinstance(rows, list) or any(not isinstance(row, list) or len(row) != 7 for row in rows):
-            raise MarketError("invalid_historical_page")
+        rows = self.recovery_rows(result, market, symbol)
         candles = sorted(
             [
                 Candle.parse(row, tf, "rest-history", int(time.time() * 1000), int(result["time"]))
@@ -1400,6 +1640,8 @@ class BybitRadar(BybitREST):
                 advanced = self._measure("closed_ws_source", write_source)
                 if (previous is None or confirm_rest) and not handled:
                     self.publish_observation(stream, live=advanced, through=candle.start)
+                if advanced:
+                    self._fast_bootstrap.discard(stream)
                 if self._close_repairs.get(stream) == candle.end:
                     self._close_repairs.pop(stream)
                 if (
@@ -1422,6 +1664,15 @@ class BybitRadar(BybitREST):
         finally:
             await websocket.close()
 
+    def drain_handoff_frames(
+        self, market: str, allowed: set[str], frames: list[tuple[dict[str, Any], int]]
+    ) -> None:
+        if asyncio.current_task() in self._retiring_sessions:
+            # A replacement socket cannot replay frames that the previous
+            # owner had already read before the overlap began.
+            for frame, received_ms in frames:
+                self.accept_message(market, frame, allowed, received_ms=received_ms)
+
     async def _receive_messages(
         self,
         websocket: Any,
@@ -1440,7 +1691,11 @@ class BybitRadar(BybitREST):
             buffered_bytes = len(raw.encode("utf-8")) if isinstance(raw, str) else len(raw)
             # Use one child task for the batch. The expected read-ahead timeout
             # must not cancel the owning subscription even transiently.
-            receive_error = await asyncio.create_task(self._read_ahead(websocket, batch, buffered_bytes))
+            try:
+                receive_error = await asyncio.create_task(self._read_ahead(websocket, batch, buffered_bytes))
+            except asyncio.CancelledError:
+                self.drain_handoff_frames(market, allowed, batch)
+                raise
 
             if len(batch) > 1:
                 followed = self.followed_instruments() if self.followed_instruments is not None else set()
@@ -1459,13 +1714,17 @@ class BybitRadar(BybitREST):
                 # The stable sort preserves order within each stream.
                 batch.sort(key=rank)
             last_accepted_ms = 0
-            for frame, at_ms in batch:
+            for index, (frame, at_ms) in enumerate(batch):
                 self.accept_message(market, frame, allowed, received_ms=at_ms)
                 last_accepted_ms = max(last_accepted_ms, at_ms)
                 connection["last_received_ms"] = last_accepted_ms
                 processed += 1
                 if processed >= 16 or time.monotonic() - started >= 0.005:
-                    await asyncio.sleep(0)
+                    try:
+                        await asyncio.sleep(0)
+                    except asyncio.CancelledError:
+                        self.drain_handoff_frames(market, allowed, batch[index + 1 :])
+                        raise
                     started, processed = time.monotonic(), 0
             if receive_error is not None:
                 raise receive_error
@@ -1605,9 +1864,13 @@ class BybitRadar(BybitREST):
                             await rotation.activate.wait()
                         connection["phase"] = "DEFERRED"
                         backoff = 1.0
-                        for message, received_ms in deferred:
+                        for index, (message, received_ms) in enumerate(deferred):
                             self.accept_message(market, message, allowed, received_ms=received_ms)
-                            await asyncio.sleep(0)
+                            try:
+                                await asyncio.sleep(0)
+                            except asyncio.CancelledError:
+                                self.drain_handoff_frames(market, allowed, deferred[index + 1 :])
+                                raise
                         deferred.clear()
                         connection["phase"] = "RECEIVE"
                         await self._receive_messages(websocket, name, market, allowed, connection)
@@ -1898,6 +2161,20 @@ class BybitRadar(BybitREST):
                 },
                 "scope_synced": self.scope_synced(),
                 "scope_deferred": self._scope_deferred,
+                "fast_scope": {
+                    "state": self._fast_scope_state,
+                    "active_sockets": sum(":auto:" in name for name in self._groups),
+                    "pending_topics": len(
+                        self._fast_requested
+                        - {
+                            stream
+                            for name, group in self._groups.items()
+                            if ":auto:" in name and self._subscription_ready(name)
+                            for stream in group
+                        }
+                    ),
+                    "socket_limit_including_handoff": MAX_FAST_SOCKETS,
+                },
                 "subscriptions": {
                     name: {
                         **value,

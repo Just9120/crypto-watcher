@@ -321,6 +321,56 @@ def test_alert_toggle_mute_preserve_all_history(state, muted):
     assert engine.history.events() and not engine.history.items("pending:")
 
 
+@pytest.mark.parametrize(
+    ("market", "price", "direction", "side", "invalidated", "url"),
+    [
+        ("spot", 106, "UP", "лонга", "ниже", "https://www.bybit.com/trade/spot/BTC/USDT"),
+        ("linear", 94, "DOWN", "шорта", "выше", "https://www.bybit.com/trade/usdt/BTCUSDT"),
+    ],
+)
+async def test_real_breakout_alert_invalidation_and_frozen_retry(
+    state, market, price, direction, side, invalidated, url
+):
+    from cryptowatcher.render import breakout_scenario, notification_entities
+
+    snapshot = state.snapshot()
+    state.update(
+        snapshot.revision,
+        snapshot.settings.changed(active_detectors=("breakout",), alert_detectors=("breakout",)),
+    )
+    engine = EventEngine(state)
+    observe(engine, close=price, market=market)
+    item = candidate(engine.history)
+    event = engine.history.events()[0]
+    assert event["detector_id"] == "breakout" and event["direction"] == direction
+    assert f"по {price} USDT" in breakout_scenario(event)
+    boundary = event["metrics"]["range_high" if direction == "UP" else "range_low"]
+    invalid = {
+        **event,
+        "source_inputs": [*event["source_inputs"][:-1], {**event["source_inputs"][-1], "close": boundary}],
+    }
+    assert breakout_scenario(invalid) is None
+    transport = TelegramDelivery(
+        state, state.owner_id, notification_text, event_keyboard, emphasis=notification_entities
+    )
+    bot = SimpleNamespace(send_message=AsyncMock(side_effect=NetworkError("unknown receipt")))
+    await transport.send_due(bot, NOW + 2000)
+    first = bot.send_message.await_args
+    text = first.args[1]
+    assert f"Сценарий для {side}" in text and f"или {invalidated}" in text
+    assert len(text.encode("utf-16-le")) // 2 < 4096
+    assert first.kwargs["entities"]
+    assert url in {b.url for row in first.kwargs["reply_markup"].inline_keyboard for b in row}
+    bot.send_message.side_effect = None
+    bot.send_message.return_value = SimpleNamespace(message_id=7)
+    await transport.send_due(bot, NOW + 4000)
+    assert bot.send_message.await_args.args[1] == text
+    assert [entity.to_dict() for entity in bot.send_message.await_args.kwargs["entities"]] == [
+        entity.to_dict() for entity in first.kwargs["entities"]
+    ]
+    assert engine.history.get("outbox:telegram:" + item["delivery_id"])["state"] == "DELIVERED"
+
+
 async def test_retry_after_network_permanent_and_success_are_durable(state):
     engine = EventEngine(state, selected("composite"))
     observe(engine)

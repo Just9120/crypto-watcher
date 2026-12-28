@@ -259,12 +259,11 @@ def event_summary(event: dict[str, Any], now_ms: int) -> str:
 
 
 def source_summary(snapshot: Snapshot, ingestion: dict[str, Any], now: float) -> str:
-    s = snapshot.settings
     age = now - ingestion.get("at", 0)
     fresh = 0 <= age <= 30
     result = ["Базовый охват: весь подходящий рынок на 5m/15m."]
-    if not s.instruments():
-        result.append("Список пуст. Можно добавить инструменты для приоритетного наблюдения.")
+    if not snapshot.settings.instruments():
+        result.append("Ручных закреплений нет.")
     if not ingestion or "active_streams" not in ingestion:
         result.append("Состояние источников пока неизвестно.")
     else:
@@ -286,6 +285,9 @@ def source_summary(snapshot: Snapshot, ingestion: dict[str, Any], now: float) ->
             f"восстановление — ожидают: {amount(ingestion.get('recovery_pending'))}, "
             f"в работе: {amount(ingestion.get('recovery_working'))}."
         )
+    fast = ingestion.get("fast_scope", {})
+    if fast.get("pending_topics"):
+        result.append(f"Быстрые подписки ещё подтверждаются: {amount(fast['pending_topics'])} тем.")
     if ingestion.get("configuration_revision") != snapshot.revision:
         result.append("Применение текущего охвата к источнику еще не подтверждено этой сводкой.")
     discovery = ingestion.get("discovery")

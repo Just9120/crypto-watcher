@@ -7,7 +7,7 @@ from cryptowatcher.events import EventEngine, telegram_pending_key
 from cryptowatcher.sources import Candle
 from cryptowatcher.telegram_delivery import TelegramDelivery
 from cryptowatcher.universe import classify
-from cryptowatcher.watchlist import HOLD_MS, SELECTION_DELAY_MS, Watchlist
+from cryptowatcher.watchlist import HOLD_MS, RUNTIME_KEY, SELECTION_DELAY_MS, Watchlist
 
 from .test_universe import metadata
 
@@ -74,6 +74,41 @@ def test_autofill_ranks_fresh_liquid_pairs_and_persists_ten_tokens(store):
     assert Watchlist(store).automatic(snapshot.settings, instruments, now) == automatic
     assert store.snapshot() == snapshot
     assert Watchlist(store).automatic(snapshot.settings, instruments, CLOSE + HOLD_MS) == ()
+
+
+def test_legacy_watchlist_releases_expired_5m_slot_and_fills_after_selection_delay(store):
+    from dataclasses import asdict
+
+    keys = tuple(f"spot/COIN{i}USDT" for i in range(11))
+    pinned = keys[0]
+    alternatives = keys[1:]
+    snapshot = store.snapshot()
+    settings = store.update(snapshot.revision, snapshot.settings.changed(watchlist=(pinned,))).settings
+    instruments = populate(keys)
+    watch = Watchlist(store)
+    engine = EventEngine(store, on_watch_candidate=watch.offer)
+    for key in alternatives[:-1]:
+        engine.observe(key + "/5m", candles(CLOSE), 2_000_000, 0.01, CLOSE, live=True)
+    watch.refresh(settings, instruments, instruments, CLOSE + SELECTION_DELAY_MS)
+    assert len(watch.selected) == 9
+    store.put_runtime(
+        RUNTIME_KEY,
+        [
+            {**asdict(row), "expires_ms": CLOSE + HOLD_MS, "fresh_until_ms": CLOSE + STEP}
+            for row in watch.selected
+        ],
+    )
+    watch = Watchlist(store)
+    engine.on_watch_candidate = watch.offer
+    expiry = CLOSE + 2 * STEP
+    assert len(watch.automatic(settings, instruments, expiry)) == 9
+    assert watch.automatic(settings, instruments, expiry + 1) == ()
+    engine.observe(alternatives[-1] + "/5m", candles(expiry), 2_000_000, 0.01, expiry, live=True)
+    watch.refresh(settings, instruments, instruments, expiry + 1)
+    assert watch.selected == ()
+    watch.refresh(settings, instruments, instruments, expiry + SELECTION_DELAY_MS)
+    assert [row.instrument for row in watch.selected] == [alternatives[-1]]
+    assert watch.manual(settings, instruments) == (pinned,)
 
 
 def test_new_pin_replaces_an_automatic_slot_without_changing_owner_settings(store):
