@@ -39,7 +39,8 @@ def main() -> None:
         if hashlib.sha256((vendor / name).read_bytes()).hexdigest() != metadata["files"][name]:
             raise RuntimeError("Native upstream content differs from pinned source")
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    build_vfs(args.compiler, args.output.with_name("compressed_vfs.so"))
+    compressed_vfs = args.output.with_name("compressed_vfs.so")
+    build_vfs(args.compiler, compressed_vfs)
     numeric = args.output.with_name("numeric_frame.so")
     subprocess.run(
         ["bash", str(ROOT / "native/build_numeric.sh"), str(numeric.resolve()), args.compiler],
@@ -89,6 +90,7 @@ def main() -> None:
                 "native_build": "PASS",
                 "upstream": metadata["revision"],
                 "artifact_sha256": hashlib.sha256(args.output.read_bytes()).hexdigest(),
+                "compressed_vfs_sha256": hashlib.sha256(compressed_vfs.read_bytes()).hexdigest(),
                 "numeric_frame_sha256": hashlib.sha256(numeric.read_bytes()).hexdigest(),
                 "source_guard_sha256": hashlib.sha256(source_guard.read_bytes()).hexdigest(),
                 "frozen_codec_sha256": hashlib.sha256(frozen.read_bytes()).hexdigest(),

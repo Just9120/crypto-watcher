@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -90,7 +91,23 @@ def test_full_profile_never_reuses_reports_or_writes_outside_owned_cache(tmp_pat
         assert not directory.exists()
 
 
-def test_full_inventory_and_manual_workflow_have_no_delivery_schedule_or_credentials():
+LOCAL_COMMANDS = {
+    "native": [sys.executable, "scripts/build_native.py"],
+    "quality": [sys.executable, "scripts/checks.py", "quality"],
+    "tests": [sys.executable, "scripts/checks.py", "test"],
+    "image_build": ["docker", "build"],
+    "image_checks": [sys.executable, "scripts/image_checks.py"],
+    "package_round_trip": [sys.executable, "scripts/package_release.py"],
+    "storage_boundary": [sys.executable, "scripts/qualify_numeric_boundary.py"],
+}
+
+
+def assert_local_command(stage, command):
+    expected = LOCAL_COMMANDS[stage]
+    assert command[: len(expected)] == expected
+
+
+def test_manual_workflow_has_no_delivery_schedule_or_credentials():
     root = Path(__file__).resolve().parents[1]
     text = (root / ".github/workflows/full-regression.yml").read_text()
     workflow = yaml.load(text, Loader=yaml.BaseLoader)
@@ -106,13 +123,31 @@ def test_full_inventory_and_manual_workflow_have_no_delivery_schedule_or_credent
     assert "secrets." not in text and "environment:" not in text
     assert "schedule:" not in text and "release.yml" not in text
     assert "scripts/checks.py full" in text and '"$EXPECTED_REVISION"' in text
-    commands = full.commands(SHA, root / ".cache-g1/fixture", f"cryptowatcher:{SHA}", "123")
+
+
+@pytest.mark.parametrize("report_name", ["fixture", "cw-audit-delivery", "push", "ssh"])
+def test_full_inventory_has_only_local_commands(tmp_path, report_name):
+    directory = tmp_path / report_name / ".cache-g1" / "reports"
+    commands = full.commands(SHA, directory, f"cryptowatcher:{SHA}", "123")
+    assert [name for name, _ in commands] == list(LOCAL_COMMANDS)
     assert [name for name, _ in commands] == [name for name, _ in full.INVENTORY]
-    assert not any(
-        "deliver" in word or "push" == word or "ssh" == word for _, cmd in commands for word in cmd
-    )
-    assert any("scripts/image_checks.py" in cmd for _, cmd in commands)
-    assert any("scripts/qualify_numeric_boundary.py" in cmd for _, cmd in commands)
+    for name, command in commands:
+        assert_local_command(name, command)
+
+
+@pytest.mark.parametrize(
+    ("stage", "command"),
+    [
+        ("package_round_trip", [sys.executable, "scripts/deliver_release.py"]),
+        ("image_build", ["docker", "push", "example"]),
+        ("tests", [sys.executable, "scripts/checks.py", "full"]),
+        ("tests", ["git", "push"]),
+        ("image_checks", ["ssh", "example"]),
+    ],
+)
+def test_full_inventory_rejects_other_entrypoints(stage, command):
+    with pytest.raises(AssertionError):
+        assert_local_command(stage, command)
 
 
 def test_specialized_radar_workflow_is_manual_and_isolated_from_delivery():
