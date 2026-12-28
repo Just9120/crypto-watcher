@@ -582,6 +582,10 @@ def full_check(db: apsw.Connection, deadline: float) -> None:
         budget(deadline)
         if integrity != [("ok",)]:
             raise QualificationError("DATABASE_CORRUPT")
+        orphan = next(iter(db.execute("PRAGMA foreign_key_check")), None)
+        budget(deadline)
+        if orphan is not None:
+            raise QualificationError("DATABASE_CORRUPT")
         from .record_catalog import valid_heads
 
         heads_valid = valid_heads(db)

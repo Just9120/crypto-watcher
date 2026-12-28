@@ -987,6 +987,7 @@ def snapshot(store: Store, *, deep: bool = False, cohorts: bool = False) -> dict
                 for key, val in store.get_runtime("telegram_delivery", {"state": "PENDING"}).items()
                 if key in ("at", "state")
             },
+            "telegram_ack_slo": store.get_runtime("telegram_ack_slo", {}),
             "stability_blockers": blockers,
             "ingestion": store.get_runtime("ingestion"),
             "repack": store.get_runtime("storage_repack"),

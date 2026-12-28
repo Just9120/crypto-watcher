@@ -263,6 +263,7 @@ class BybitRadar(BybitREST):
         self._scope_lock = asyncio.Lock()
         self.watchlist = Watchlist(store)
         self._manager_failures: dict[str, Any] = {"count": 0}
+        self._diagnostic_failures: dict[str, Any] = {"count": 0}
         self._work_timing = {
             name: {"calls": 0, "failures": 0, "active_seconds": 0.0, "cpu_seconds": 0.0}
             for name in (
@@ -892,8 +893,14 @@ class BybitRadar(BybitREST):
     async def _diagnostic_loop(self) -> None:
         # REST discovery/backoff must not freeze the persisted WS/recovery snapshot.
         while True:
-            self.queue_missing_closes()
-            self.persist_diagnostics()
+            try:
+                self.queue_missing_closes()
+            except Exception as exc:
+                self._diagnostic_failed("CLOSE_REPAIR_FAILED", exc)
+            else:
+                if self.market_errors.get("diagnostics") == "CLOSE_REPAIR_FAILED":
+                    self.market_errors.pop("diagnostics")
+                self.persist_diagnostics()
             await asyncio.sleep(MANAGER_INTERVAL_SECONDS)
 
     def _close_repair_ready(self, stream: str) -> bool:
@@ -1729,6 +1736,8 @@ class BybitRadar(BybitREST):
             errors["manager"] = self.market_errors["manager"]
         if "configuration" in self.market_errors:
             errors["configuration"] = self.market_errors["configuration"]
+        if "diagnostics" in self.market_errors:
+            errors["diagnostics"] = self.market_errors["diagnostics"]
         return RadarResult(quotes, errors, len(requested))
 
     def delivery_ready(self, result: RadarResult) -> bool:
@@ -1736,7 +1745,10 @@ class BybitRadar(BybitREST):
         # the first streams. Their empty bucket set cannot qualify this poll.
         if result.requested and not result.quotes:
             return False
-        if not self.components_healthy() or {"manager", "configuration"} & self.market_errors.keys():
+        if (
+            not self.components_healthy()
+            or {"manager", "configuration", "diagnostics"} & self.market_errors.keys()
+        ):
             return False
         if self._started and (
             not self.scope_synced() or not all(self.discovery_fresh(m) for m in ("spot", "linear"))
@@ -1830,8 +1842,24 @@ class BybitRadar(BybitREST):
             "samples_truncated": late > len(samples),
         }
 
+    def _diagnostic_failed(self, code: str, exc: Exception) -> None:
+        self.market_errors["diagnostics"] = code
+        self._diagnostic_failures = {
+            "count": self._diagnostic_failures["count"] + 1,
+            "last_error_class": type(exc).__name__,
+            "last_failure_ms": int(time.time() * 1000),
+            "last_failure_code": code,
+        }
+
     def persist_diagnostics(self) -> None:
-        self._measure("diagnostics", self._persist_diagnostics)
+        # An ancillary write failure cannot terminate ingestion workers or their retry loop.
+        current = self.market_errors.get("diagnostics")
+        if current == "SNAPSHOT_WRITE_FAILED":
+            self.market_errors.pop("diagnostics")
+        try:
+            self._measure("diagnostics", self._persist_diagnostics)
+        except Exception as exc:
+            self._diagnostic_failed("SNAPSHOT_WRITE_FAILED", exc)
 
     def _persist_diagnostics(self) -> None:
         self.store.put_runtime(
@@ -1862,6 +1890,7 @@ class BybitRadar(BybitREST):
                 "components_healthy": self.components_healthy(),
                 "components": [self.task_diagnostic(task) for task in self._tasks],
                 "manager_failures": dict(self._manager_failures),
+                "diagnostic_failures": dict(self._diagnostic_failures),
                 "work_timing": {
                     "schema": "cryptowatcher.ingestion-work.v1",
                     "basis": "process-lifetime exclusive thread CPU and synchronous active wall; nested stages are subtracted from parents; includes source/observation/recovery writes, referenced response, repack/retention, ticker/metadata persistence including commit, status snapshot and diagnostics; excludes wire parsing, discovery requests/processing outside persistence, REST/async waits, recovery selection/retirement and shared readonly preparation; current diagnostic call completes after its counter snapshot",

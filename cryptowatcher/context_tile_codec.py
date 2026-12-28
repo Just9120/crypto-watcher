@@ -16,7 +16,7 @@ from typing import Any
 from . import indexed_frame, owner_slots
 from . import numeric_block_codec as nc
 from .compact_json import unpack as typed_unpack
-from .market_storage import DAY
+from .market_storage import DAY, detail_source_retained
 from .storage import encode
 
 MAX_EXPANDED = 1024 * 1024
@@ -354,7 +354,9 @@ def freeze(tile: Tile, slot: int, expected: bytes) -> Tile:
     return replace(tile, frozen=frozen, seal=owner_slots.signature(tile.stream, tile.identity, frozen))
 
 
-def expire(tile: Tile, now: int, *, candle_days: int, detail_days: int) -> Tile | None:
+def expire(
+    tile: Tile, now: int, *, candle_days: int, detail_days: int, detail_cutoff: int | None = None
+) -> Tile | None:
     number(now)
     if any(type(days) is not int or not 0 < days < 2**31 for days in (candle_days, detail_days)):
         raise ValueError("Invalid context tile retention policy")
@@ -365,6 +367,8 @@ def expire(tile: Tile, now: int, *, candle_days: int, detail_days: int) -> Tile 
         number(due)
         if due > now:
             retained.append(replace(point, purge=due))
+        elif detail_cutoff is not None and detail_source_retained(point.anchor, detail_days, detail_cutoff):
+            retained.append(point)
     if not retained:
         return None
     return tile if signature(retained) == signature(original) else pack(tile.identity, retained)

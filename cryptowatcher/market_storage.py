@@ -9,6 +9,7 @@ import hashlib
 import json
 import sqlite3
 import zlib
+from collections.abc import Generator
 from typing import Any
 
 DAY = 86_400_000
@@ -25,6 +26,54 @@ FIELDS = (
     "received_ms",
     "server_ms",
 )
+
+
+def detail_source_retained(anchor: int, detail_days: int, cutoff: int) -> bool:
+    return anchor > 0 and anchor + detail_days * DAY > cutoff
+
+
+def due_source_rows(
+    db: sqlite3.Connection,
+    table: str,
+    order: tuple[str, ...],
+    fields: str,
+    now: int,
+    batch: int,
+    *,
+    protected: bool,
+) -> Generator[Any, None, None]:
+    """Page past retained inputs without extending their stored expiry timestamps."""
+    marker = "retention_source_cursor:" + table
+    columns = ",".join(order)
+    query = f"SELECT {columns},{fields} FROM {table} WHERE {order[0]}<=?"
+    tail = f" ORDER BY {columns} LIMIT ?"
+    saved = db.execute("SELECT value FROM market_meta WHERE key=?", (marker,)).fetchone()
+    rows = []
+    if saved is not None and protected:
+        after = json.loads(saved[0])
+        if not isinstance(after, list) or len(after) != len(order):
+            raise ValueError("Invalid source retention cursor")
+        placeholders = ",".join("?" for _ in order)
+        rows = db.execute(
+            query + f" AND ({columns})>({placeholders})" + tail, (now, *after, batch)
+        ).fetchall()
+    if not rows:
+        rows = db.execute(query + tail, (now, batch)).fetchall()
+    last = None
+    completed = False
+    try:
+        for row in rows:
+            yield row[len(order) :]
+            last = tuple(row[: len(order)])
+        completed = True
+    finally:
+        if protected and last is not None and (not completed or len(rows) == batch):
+            db.execute(
+                "INSERT INTO market_meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (marker, json.dumps(last, separators=(",", ":"))),
+            )
+        elif saved is not None and (completed or not protected):
+            db.execute("DELETE FROM market_meta WHERE key=?", (marker,))
 
 
 def candle_deadline(

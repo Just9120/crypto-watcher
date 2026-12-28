@@ -64,6 +64,25 @@ def due_events(store: Store, now: int, cutoff: int, batch: int) -> EventBatch:
     return EventBatch(selected, next_cursor)
 
 
+def source_gc_cutoff(store: Store, now: int, detail_ms: int) -> int:
+    """Keep source leases valid until the oldest readable detail is archived."""
+    prefix = PREFIX + "history:"
+    hot = store.db.execute(
+        "SELECT key FROM runtime WHERE key>=? AND key<? ORDER BY key LIMIT 1",
+        (prefix, prefix + "~"),
+    ).fetchone()
+    if hot is not None:
+        observed = int(hot[0][len(prefix) :].split(":", 1)[0])
+        now = min(now, observed + detail_ms - 1)
+    if catalogue_lifecycle.active(store.db):
+        cold = store.db.execute(
+            "SELECT observed FROM market_record_parents WHERE history_published=1 ORDER BY observed,public_uuid LIMIT 1"
+        ).fetchone()
+        if cold is not None:
+            now = min(now, cold[0] + detail_ms - 1)
+    return max(0, now)
+
+
 def archive_candidates(
     store: Store, seed: dict[str, Any], now: int, cutoff: int, deadline: float
 ) -> Iterator[tuple[str, dict[str, Any]]]:

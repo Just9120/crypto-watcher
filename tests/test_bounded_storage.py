@@ -679,7 +679,6 @@ def test_split_retention_batches_keep_pending_versions_and_do_not_expand_expired
     from cryptowatcher.events import identity
     from cryptowatcher.outcomes import DAY, Retention
     from cryptowatcher.sources import Candle
-    from cryptowatcher.storage import StateError
 
     bounded(store)
     worker = OutcomeWorker(store)
@@ -733,10 +732,8 @@ def test_split_retention_batches_keep_pending_versions_and_do_not_expand_expired
     before = list(cohort_rows(store))
     Retention(store).work(NOW + 31 * DAY, batch=1)
     assert h.get("outcome-job:original-method") is not None
-    # Ordinary readers still validate raw source availability. Retention needs
-    # only already persisted metrics and provenance from the expired detail.
-    with pytest.raises(StateError):
-        h.get("comparison-head:" + cid)
+    # The first slice leaves this detail and must leave its exact sources.
+    assert h.get("comparison-head:" + cid)["samples"][0]["source_inputs"] == [asdict(c) for c in old]
     assert "source_inputs" not in h.metadata("comparison-head:" + cid)["samples"][0]
     for _ in range(20):
         Retention(store).work(NOW + 31 * DAY, batch=1)

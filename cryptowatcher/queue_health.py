@@ -106,6 +106,7 @@ def completed_batch(
     slowest: dict[str, Any] | None = None,
 ) -> None:
     budget_lags = lags if service_lags is None else service_lags
+    violations = sum(lag > SLO_MS for lag in budget_lags)
     key = "analytics_progress:" + name
     previous = store.get_runtime(key, {})
     value = {
@@ -121,14 +122,18 @@ def completed_batch(
         + max(0.0, elapsed - (read_seconds or 0.0)),
         "read_calculate_seconds": read_seconds,
         "apply_seconds": max(0, elapsed - read_seconds) if read_seconds is not None else None,
-        "last_slo_violation_ms": now_ms
-        if any(v > SLO_MS for v in budget_lags)
-        else previous.get("last_slo_violation_ms", 0),
+        "last_slo_violation_ms": now_ms if violations else previous.get("last_slo_violation_ms", 0),
+        "batch_slo_violations": violations,
+        "slo_violations_total": previous.get("slo_violations_total", 0) + violations,
         "max_completed_due_lag_ms": max([previous.get("max_completed_due_lag_ms", 0), *lags]),
         "max_completed_service_lag_ms": max([previous.get("max_completed_service_lag_ms", 0), *budget_lags]),
     }
-    if slowest is not None and slowest["lag_ms"] >= previous.get("max_completed_due_lag_ms", 0):
+    if slowest is not None and slowest["service_lag_ms"] >= previous.get("max_completed_service_lag_ms", 0):
         value["slowest_completion"] = slowest
+    elif (
+        previous.get("slowest_completion", {}).get("service_lag_ms") != value["max_completed_service_lag_ms"]
+    ):
+        value.pop("slowest_completion", None)
     if timing is not None and timing.read_cpu_seconds is not None:
         measured = {
             "read_cpu_seconds": timing.read_cpu_seconds,

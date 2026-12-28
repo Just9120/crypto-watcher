@@ -26,6 +26,14 @@ HEAD_SCHEMA = "cryptowatcher.history-head.v1"
 DECISION_HEAD = "_cw_decision_revision"
 TELEGRAM_PENDING = "pending:telegram:"
 TELEGRAM_PRIORITY = TELEGRAM_PENDING + "!:"
+TELEGRAM_ACK_SLO_KEY = "telegram_ack_slo"
+
+
+def track_priority_admission(store: Store, candidate: dict[str, Any]) -> None:
+    totals = store.get_runtime(TELEGRAM_ACK_SLO_KEY, {})
+    totals["admitted_priority_alerts"] = totals.get("admitted_priority_alerts", 0) + 1
+    store.db.execute(RUNTIME_UPSERT, (TELEGRAM_ACK_SLO_KEY, encode(totals)))
+    candidate["priority_admission_tracked"] = True
 
 
 def telegram_pending_key(candidate: dict[str, Any]) -> str:
@@ -445,6 +453,7 @@ class History:
             "active_episodes": self.count("active:"),
             "telegram_pending": self.count("pending:telegram:"),
             "detector_errors": {key: value for key, value in self.items("diagnostic:", 50)},
+            "context_errors": dict(self.items("context-diagnostic:", 50)),
             "telegram_target": self.get("target:telegram", {"state": "READY"}),
             "schema": "cryptowatcher.radar.v1",
             "detector_metadata": [v for _, v in self.items("detector-metadata:")],
@@ -999,16 +1008,21 @@ class EventEngine:
                 candidate["event_ids"] = sorted(set((*candidate["event_ids"], event["event_id"])))
                 candidate["event_revisions"][event["event_id"]] = event["revision"]
                 candidate["notification_state"] = notification_state
-                if priority and not candidate.get("priority"):
+                was_priority = candidate.get("priority") is True
+                if priority and not was_priority:
                     self.history.delete(candidate["pending_key"])
                     candidate["priority"] = True
                     candidate["pending_key"] = telegram_pending_key(candidate)
-                for field, stamp in (
-                    ("priority_close_ms", event["market_observation_ms"]),
-                    ("priority_fresh_until_ms", event["fresh_until_ms"]),
-                ):
-                    previous = candidate.get(field)
-                    candidate[field] = min(previous, stamp) if type(previous) is int else stamp
+                    track_priority_admission(self.store, candidate)
+                if priority:
+                    for field, stamp in (
+                        ("priority_close_ms", event["market_observation_ms"]),
+                        ("priority_fresh_until_ms", event["fresh_until_ms"]),
+                    ):
+                        previous = candidate.get(field)
+                        candidate[field] = (
+                            min(previous, stamp) if was_priority and type(previous) is int else stamp
+                        )
                 if candidate.get("priority"):
                     self.history.put(candidate["pending_key"], telegram_pending_binding(candidate))
                 self.history.put("outbox:telegram:" + candidate_id, candidate)
@@ -1034,6 +1048,8 @@ class EventEngine:
                 "next_attempt_ms": now_ms + 2000,
                 "attempts": [],
             }
+            if priority:
+                track_priority_admission(self.store, candidate)
             candidate["pending_key"] = telegram_pending_key(candidate)
             self.history.put("outbox:telegram:" + candidate_id, candidate)
             self.history.put(candidate["pending_key"], telegram_pending_binding(candidate))

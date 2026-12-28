@@ -1,5 +1,7 @@
 """Any meaningful confirmation reads/exports/replays the same frozen episode result."""
 
+import csv
+import io
 import json
 from contextlib import closing
 from types import SimpleNamespace
@@ -9,9 +11,10 @@ import httpx
 import pytest
 
 from cryptowatcher.agent_delivery import AgentConfig, AgentDelivery
+from cryptowatcher.analytics import cohort_rows
 from cryptowatcher.bot import Controller
 from cryptowatcher.events import EventEngine
-from cryptowatcher.export import Selection, ndjson
+from cryptowatcher.export import Selection, csv_summary, ndjson
 from cryptowatcher.market_storage import enable
 from cryptowatcher.outcomes import MINUTE, episode_results
 from cryptowatcher.sources import Candle, Sources
@@ -42,6 +45,11 @@ async def test_later_confirmation_uses_origin_horizons_in_ui_export_and_signed_r
     later = next(e for e in engine.history.events() if e["event_id"] != origin["event_id"])
     assert later["settings_snapshot"]["outcome_horizons"] == [1, 2]
     end = NOW + 60 * MINUTE
+    with closing(Store(store.path, store.owner_id, readonly=True)) as reader:
+        pending_window = Selection(NOW, NOW + 1)
+        (metadata,) = csv.DictReader(io.StringIO("".join(csv_summary(reader, pending_window))))
+        assert metadata["coverage_status"] == "NO_COMPLETE_COHORT_SAMPLES"
+        assert metadata["selected_events"] == "1" and metadata["sample_size"] == "0"
     Sources(store).put(
         "spot/BTCUSDT/1m",
         [
@@ -64,7 +72,27 @@ async def test_later_confirmation_uses_origin_horizons_in_ui_export_and_signed_r
     assert "5 мин · готово" in body and "60 мин · готово" in body and "1 мин ·" not in body
 
     with closing(Store(store.path, store.owner_id, readonly=True)) as reader:
-        records = [json.loads(line) for line in ndjson(reader, Selection(NOW + MINUTE, NOW + 4 * MINUTE))]
+        late_window = Selection(NOW + 1, NOW + 4 * MINUTE)
+        records = [json.loads(line) for line in ndjson(reader, late_window)]
+        (metadata,) = csv.DictReader(io.StringIO("".join(csv_summary(reader, late_window))))
+        assert metadata["record_type"] == "metadata"
+        assert metadata["coverage_status"] == "EPISODE_ORIGIN_OUTSIDE_WINDOW"
+        assert metadata["requested_start_ms"] == str(late_window.start_ms)
+        assert metadata["selected_events"] == "1"
+        assert (
+            metadata["first_observation_ms"]
+            == metadata["last_observation_ms"]
+            == str(later["market_observation_ms"])
+        )
+        for offset, has_samples in ((-1, True), (0, True), (1, False)):
+            start = NOW + offset
+            window = Selection(start, NOW + 4 * MINUTE)
+            rows = list(cohort_rows(reader, start_ms=window.start_ms, end_ms=window.end_ms))
+            report = list(csv.DictReader(io.StringIO("".join(csv_summary(reader, window)))))
+            assert bool(rows) is has_samples
+            assert sum(r["sample_size"] for r in rows) == sum(int(r["sample_size"]) for r in report)
+            sample_events = [json.loads(line) for line in ndjson(reader, window)]
+            assert sample_events[0]["detail_coverage"]["selected_events"] == (2 if has_samples else 1)
         assert reader.db.total_changes == 0
     manifest = records[0]
     assert manifest["selected_events"] == 1
@@ -72,7 +100,9 @@ async def test_later_confirmation_uses_origin_horizons_in_ui_export_and_signed_r
     exported = [r["record"] for r in records if r["type"] == "outcome"]
     assert {x["outcome_id"] for x in exported} == {x["outcome_id"] for x in results}
     episodes = [r["record"] for r in records if r["type"] == "episode"]
-    assert episodes and all(x["outcome_origin"] == origin for x in episodes)
+    assert episodes and all(
+        x["outcome_origin"] == origin and x["outcome_origin_status"] == "AVAILABLE" for x in episodes
+    )
     assert {r["record"]["event_id"] for r in records if r["type"] == "event"} == {later["event_id"]}
 
     calls = []
@@ -85,7 +115,7 @@ async def test_later_confirmation_uses_origin_horizons_in_ui_export_and_signed_r
         agent.enable(True)
         agent.replay(later["event_id"], end)
         await agent.work(end)
-    assert len(calls) == 1
+    assert len(calls) == 1, agent.diagnostics()
     assert calls[0]["schema_version"] == "cryptowatcher.market_event.v2"
     assert calls[0]["event_id"] == origin["event_id"]
     assert calls[0]["reference_price"] == origin["reference_price"]

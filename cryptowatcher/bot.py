@@ -7,6 +7,7 @@ import logging
 import time
 import traceback
 import uuid
+import zlib
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -232,16 +233,7 @@ class Controller:
                     tick,
                     now,
                     live=live,
-                    context_provider=lambda: (
-                        public_context(store, stream.rsplit("/", 1)[0], now),
-                        self.enrichment_context(stream.rsplit("/", 1)[0], candles[-1].end)
-                        if self.episode_pool is None or self.episode_pool.follows(stream.rsplit("/", 1)[0])
-                        else {
-                            "state": "UNAVAILABLE",
-                            "reason": "OUTSIDE_EPISODE_POOL",
-                            "detector_input": False,
-                        },
-                    ),
+                    context_provider=lambda: self.observation_context(stream, now, candles[-1].end),
                     condition_independent_callbacks=True,
                     commit=commit,
                 )
@@ -260,12 +252,37 @@ class Controller:
             self.episode_pool.offer(event)
         self.agent.admit(event)
 
+    def observation_context(
+        self, stream: str, available_ms: int, close_ms: int
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        instrument = stream.rsplit("/", 1)[0]
+        errors: dict[str, str] = {}
+
+        def failed(kind: str, exc: Exception) -> None:
+            errors[kind] = type(exc).__name__
+
+        public = public_context(self.store, instrument, available_ms, on_error=failed)
+        derivatives = (
+            self.enrichment_context(instrument, close_ms)
+            if self.episode_pool is None or self.episode_pool.follows(instrument)
+            else {"state": "UNAVAILABLE", "reason": "OUTSIDE_EPISODE_POOL", "detector_input": False}
+        )
+        if derivatives.get("state") == "INVALID":
+            reason = derivatives.get("reason")
+            errors["derivatives"] = reason if isinstance(reason, str) else "INVALID_CONTEXT_PAYLOAD"
+        key = "context-diagnostic:" + stream
+        if errors:
+            self.history.put(key, {"state": "DEGRADED", "components": errors, "at_ms": available_ms})
+        elif self.history.get(key) is not None:
+            self.history.delete(key)
+        return public, derivatives
+
     def enrichment_context(self, key: str, cutoff: int) -> dict[str, Any]:
         if self.enrichment is None:
             return {"state": "N/A", "reason": "REALTIME_RADAR_REQUIRED", "detector_input": False}
         try:
             return self.enrichment.context(key, cutoff)
-        except Exception as exc:
+        except (ValueError, TypeError, KeyError, zlib.error) as exc:
             return {"state": "INVALID", "reason": type(exc).__name__, "detector_input": False}
 
     async def send(self, update: Update, text: str, markup: Any = None) -> None:
@@ -320,6 +337,8 @@ class Controller:
             "telegram_detector_families": list(self.store.snapshot().settings.alert_detectors),
             "last_poll": self.store.get_runtime("last_poll_status", {"state": "PENDING"}),
             "telegram_delivery": self.store.get_runtime("telegram_delivery", {"state": "PENDING"}),
+            "telegram_ack_slo": self.store.get_runtime("telegram_ack_slo", {}),
+            "outcome_progress": self.store.get_runtime("analytics_progress:outcome", {}),
             "ingestion": self.store.get_runtime("ingestion", {"state": "PENDING"}),
             "radar": self.history.diagnostics(),
             "outcomes": self.outcomes.diagnostics(),

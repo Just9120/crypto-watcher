@@ -9,10 +9,11 @@ import time
 from dataclasses import dataclass
 from typing import Any, Iterator
 
-from .analytics import cohort_rows
+from .analytics import COHORT_WINDOW_BASIS, cohort_rows
 from .catalogue_sql import source
 from .events import PREFIX, History
 from .history_codec import MARKER
+from .quality_summary import period_metadata
 from .storage import Store, encode, json_payload
 
 SCHEMA = "cryptowatcher.export.v1"
@@ -60,6 +61,27 @@ def event_selection(selection: Selection, store: Store | None = None) -> tuple[s
     ) + ") ", args
 
 
+def detail_coverage(store: Store, cte: str, args: list[Any], selection: Selection) -> dict[str, Any]:
+    head = "cw_record_json(h.payload_json)"
+    observed = f"json_extract({head},'$.market_observation_ms')"
+    unit = "json_extract(cw_record_json(v.value),'$.outcome_unit')"
+    reference = "json_extract(cw_record_json(v.value),'$.reference_time_ms')"
+    total, first, last, outside = store.db.execute(
+        cte
+        + f"SELECT COUNT(*), MIN({observed}), MAX({observed}), "
+        + f"COUNT(CASE WHEN {unit}='EPISODE' AND ({reference}<? OR {reference}>=?) THEN 1 END) "
+        + "FROM selected h JOIN json_each(json_array(cw_runtime_payload(? || "
+        + f"json_extract({head},'$.event_id') || ':0000000001'))) v",
+        [*args, selection.start_ms, selection.end_ms, PREFIX + "event:"],
+    ).fetchone()
+    return {
+        "selected_events": total,
+        "first_observation_ms": first,
+        "last_observation_ms": last,
+        "selected_events_with_episode_origin_outside_window": outside,
+    }
+
+
 def paged(cursor: Any) -> Iterator[Any]:
     while rows := cursor.fetchmany(100):
         yield from rows
@@ -74,10 +96,9 @@ def ndjson(store: Store, selection: Selection) -> Iterator[str]:
     try:
         cte, args = event_selection(selection, store)
         # First read pins the WAL snapshot before any output; later writes cannot enter this export.
-        total = store.db.execute(cte + "SELECT COUNT(*) FROM selected", args).fetchone()[0]
-        from .quality_summary import period_metadata
-
-        period = period_metadata(selection.start_ms, selection.end_ms) if store.bounded else {}
+        coverage = detail_coverage(store, cte, args, selection)
+        total = coverage["selected_events"]
+        period = period_metadata(selection.start_ms, selection.end_ms, archived=store.bounded)
         yield (
             encode(
                 {
@@ -87,6 +108,10 @@ def ndjson(store: Store, selection: Selection) -> Iterator[str]:
                     "selected_events": total,
                     "outcome_units_by_method": {"1": "EVENT_REFERENCE", "2": "EPISODE_ORIGIN"},
                     "episode_origin_included": True,
+                    "episode_origin_policy": "INCLUDE_WHEN_RETAINED",
+                    "selection_basis": "MARKET_OBSERVATION_MS",
+                    "cohort_window_basis": COHORT_WINDOW_BASIS,
+                    "detail_coverage": coverage,
                     "filters": selection.__dict__,
                     "period": "[start,end)",
                     "transport_state_included": False,
@@ -127,9 +152,11 @@ def ndjson(store: Store, selection: Selection) -> Iterator[str]:
                 if kind == "episode" and record.get("origin_event_id"):
                     # Export the causal reference too when a filter selects a later confirmation.
                     # This is a projection only; storage keeps the shared immutable reference.
+                    origin = history.get(f"event:{record['origin_event_id']}:0000000001")
                     record = {
                         **record,
-                        "outcome_origin": history.get(f"event:{record['origin_event_id']}:0000000001"),
+                        "outcome_origin": origin,
+                        "outcome_origin_status": "AVAILABLE" if origin is not None else "DETAIL_UNAVAILABLE",
                     }
                 counts[kind] = counts.get(kind, 0) + 1
                 item = {"schema": SCHEMA, "type": kind, "record": record}
@@ -232,10 +259,15 @@ def csv_summary(store: Store, selection: Selection = Selection()) -> Iterator[st
         raise ValueError("Summary requires a separate read-only connection")
     store.db.execute("BEGIN")
     try:
-        selection.validate()
-        from .quality_summary import period_metadata
-
-        period = period_metadata(selection.start_ms, selection.end_ms) if store.bounded else {}
+        cte, args = event_selection(selection, store)
+        coverage = detail_coverage(store, cte, args, selection)
+        period = period_metadata(selection.start_ms, selection.end_ms, archived=store.bounded)
+        metadata = {
+            **period,
+            **coverage,
+            "event_reference_window_basis": COHORT_WINDOW_BASIS["event_reference"],
+            "episode_window_basis": COHORT_WINDOW_BASIS["episode"],
+        }
         records = cohort_rows(
             store,
             start_ms=selection.start_ms,
@@ -246,6 +278,8 @@ def csv_summary(store: Store, selection: Selection = Selection()) -> Iterator[st
         )
         output = io.StringIO(newline="")
         columns = [
+            "record_type",
+            "coverage_status",
             "group",
             "sample_size",
             "return_unit",
@@ -261,20 +295,40 @@ def csv_summary(store: Store, selection: Selection = Selection()) -> Iterator[st
             "noise_min_pct",
             "noise_max_pct",
             "noise_sample_size",
-            *period,
+            *metadata,
         ]
         writer = csv.DictWriter(output, fieldnames=columns)
         writer.writeheader()
         yield output.getvalue()
-        for record in records:
+        output.seek(0)
+        output.truncate()
+        first = next(records, None)
+        if first is None:
+            selected = coverage["selected_events"]
+            if not selected:
+                status = "NO_MATCHING_DETAIL_OR_COHORT_SAMPLES"
+            elif selected == coverage["selected_events_with_episode_origin_outside_window"]:
+                status = "EPISODE_ORIGIN_OUTSIDE_WINDOW"
+            else:
+                status = "NO_COMPLETE_COHORT_SAMPLES"
+            writer.writerow(
+                {**metadata, "record_type": "metadata", "coverage_status": status, "sample_size": 0}
+            )
+            yield output.getvalue()
+            return
+        from itertools import chain
+
+        for record in chain((first,), records):
             output.seek(0)
             output.truncate()
             writer.writerow(
                 {
                     **record,
+                    "record_type": "cohort",
+                    "coverage_status": "COHORT_SAMPLES_AVAILABLE",
                     "group": encode(record["group"]),
                     "classifications": encode(record["classifications"]),
-                    **period,
+                    **metadata,
                 }
             )
             yield output.getvalue()

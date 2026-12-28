@@ -311,6 +311,26 @@ def diagnostic_summary(data: dict[str, Any]) -> str:
         f"Потоки: {amount(ingestion.get('active_streams'))}; пробелы: {amount(ingestion.get('historical_gaps_pending'))}",
         f"Последний цикл аналитики: {STATE.get(analytics.get('state'), 'неизвестно')}; {when(analytics.get('at_ms'))}",
     ]
+    priority_acks = data.get("telegram_ack_slo", {})
+    last_ack = priority_acks.get("last_ack", {})
+    if last_ack:
+        late = priority_acks.get("last_late_ack")
+        text = "срок нарушен" if last_ack["state"] == "LATE" else "в срок"
+        lines.append(
+            f"Telegram · последний приоритетный ACK: {text}, {amount(last_ack['lag_ms'] / 1000)} с. "
+            f"Просрочено {amount(priority_acks.get('late_acks'))} из "
+            f"{amount(priority_acks.get('measured_acks'))} измеренных ACK."
+        )
+        if late:
+            lines.append(
+                f"Последняя просрочка Telegram: ACK {when(late['ack_ms'])}, срок {when(late['deadline_ms'])}."
+            )
+    diagnostic_failures = ingestion.get("diagnostic_failures", {})
+    if diagnostic_failures.get("count"):
+        lines.append(
+            f"Сбои диагностики источников: {amount(diagnostic_failures['count'])}. "
+            f"Последний: {diagnostic_failures['last_error_class']}."
+        )
     if storage.get("working_bytes") is not None:
         lines.append(
             f"База + журналы сейчас: {amount(round(storage['working_bytes'] / 1e9, 2))} ГБ / "
@@ -327,6 +347,8 @@ def diagnostic_summary(data: dict[str, Any]) -> str:
         lines.append(
             "Есть сообщения о недоступных расчётах детекторов; это не обязательно сбой подключения. См. полный отчёт."
         )
+    if data.get("radar", {}).get("context_errors"):
+        lines.append("Часть дополнительного контекста недоступна. Подробности в полном отчёте.")
     lines += [
         "",
         "Контекст деривативов (необязательно): " + toggle_state(data.get("enrichment", {}).get("enabled")),
@@ -393,6 +415,14 @@ def diagnostic_section(data: dict[str, Any], section: str) -> str:
     if section == "queues":
         outcomes = data.get("outcomes", {})
         analytics = data.get("analytics", {})
+        outcome_progress = data.get("outcome_progress", {})
+        slowest = outcome_progress.get("slowest_completion", {})
+        outcome_slo = (
+            f"\nСамый долгий outcome: {amount(slowest['service_lag_ms'] / 1000)} с от начала обслуживания."
+            if "service_lag_ms" in slowest
+            and slowest["service_lag_ms"] == outcome_progress.get("max_completed_service_lag_ms")
+            else ""
+        )
         return (
             "Очереди — снимок "
             + when(data.get("at_ms"))
@@ -401,6 +431,7 @@ def diagnostic_section(data: dict[str, Any], section: str) -> str:
             + f"\nВосстановление данных: {amount(data.get('analytics_recovery', {}).get('pending'))}"
             + f"\nРабочий цикл: {STATE.get(analytics.get('state'), 'неизвестно')}; {when(analytics.get('at_ms'))}"
             + f"\nЗа этот цикл: результатов {amount(analytics.get('processed_outcomes'))}, сравнений {amount(analytics.get('processed_comparisons'))}."
+            + outcome_slo
             + "\nОжидание включает будущие сроки. Просрочено и возраст самой старой задачи: не измерены этим снимком. Неполный результат не подменяется нулём."
         )
     value = data.get("ingestion", {})

@@ -82,6 +82,12 @@ def check_integrity(database: sqlite3.Connection, *, deadline: float) -> None:
         if previous_mmap is not None:
             database.execute(f"PRAGMA mmap_size={VALIDATION_MMAP_BYTES}")
         rows = database.execute("PRAGMA integrity_check").fetchall()
+        if (
+            len(rows) == 1
+            and rows[0][0] == "ok"
+            and database.execute("PRAGMA foreign_key_check").fetchone() is not None
+        ):
+            rows = [("Foreign key violation",)]
         from .record_catalog import valid_heads
 
         if len(rows) == 1 and rows[0][0] == "ok" and not valid_heads(database):
