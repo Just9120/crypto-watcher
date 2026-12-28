@@ -19,6 +19,50 @@ def writer(store):
         store.db.execute("INSERT INTO market_meta VALUES('candle_block_runtime','1')")
 
 
+@pytest.mark.parametrize("mutation", ["delete", "renew"])
+def test_source_expiry_cursor_keeps_equal_due_order_through_mutation_reopen_and_wrap(store, mutation):
+    bounded(store)
+    at, slots = fixture()
+    source = "spot/BTCUSDT/1m"
+    values = [codec.public(at, 60_000, i, slots[0][0][3]) for i in range(6)]
+    starts = [candle["start"] for candle in values]
+    due = at + 86_400_000 * 10
+    cursor = "retention_source_cursor:market_candles"
+
+    def page(store, batch, *, protected=True):
+        with store.db:
+            return [
+                row[0]
+                for row in market.due_source_rows(
+                    store.db,
+                    "market_candles",
+                    ("purge_after", "stream", "start", "revision"),
+                    "start",
+                    due,
+                    batch,
+                    protected=protected,
+                )
+            ]
+
+    with store.db:
+        market.admit_many(store.db, source, values)
+        store.db.execute("UPDATE market_candles SET purge_after=?", (due,))
+    assert page(store, 2) == starts[:2]
+    with store.db:
+        if mutation == "delete":
+            store.db.execute("DELETE FROM market_candles WHERE start=?", (starts[1],))
+        else:
+            store.db.execute("UPDATE market_candles SET purge_after=? WHERE start=?", (due + 1, starts[1]))
+
+    with closing(Store(store.path, store.owner_id)) as reopened:
+        assert page(reopened, 3) == starts[2:5]
+        assert page(reopened, 3) == starts[5:]
+        assert reopened.db.execute("SELECT value FROM market_meta WHERE key=?", (cursor,)).fetchone() is None
+        assert page(reopened, 1) == starts[:1]
+        assert page(reopened, 1, protected=False) == starts[:1]
+        assert reopened.db.execute("SELECT value FROM market_meta WHERE key=?", (cursor,)).fetchone() is None
+
+
 @pytest.mark.parametrize("stream", ["spot/BTCUSDT/1m", "linear/ETHUSDT/15m"])
 def test_mixed_sources_ranges_latest_and_frozen_window_preserve_order_gaps_revisions_and_bits(store, stream):
     from cryptowatcher.history_codec import digest

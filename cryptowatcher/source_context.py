@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import zlib
+from collections.abc import Callable
 from typing import Any
 
 from .storage import Store, encode
@@ -38,5 +40,20 @@ def at(store: Store, kind: str, instrument: str, cutoff_ms: int) -> dict[str, An
     return json.loads(row[0]) if row else None
 
 
-def context(store: Store, instrument: str, cutoff_ms: int) -> dict[str, Any]:
-    return {kind: at(store, kind, instrument, cutoff_ms) for kind in ("ticker", "instrument")}
+def context(
+    store: Store,
+    instrument: str,
+    cutoff_ms: int,
+    *,
+    on_error: Callable[[str, Exception], None] | None = None,
+) -> dict[str, Any]:
+    values = {}
+    for kind in ("ticker", "instrument"):
+        try:
+            values[kind] = at(store, kind, instrument, cutoff_ms)
+        except (ValueError, TypeError, KeyError, zlib.error) as exc:
+            if on_error is None:
+                raise
+            on_error(kind, exc)
+            values[kind] = None
+    return values

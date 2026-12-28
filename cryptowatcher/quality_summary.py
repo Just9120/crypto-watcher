@@ -14,15 +14,15 @@ DAY = 86400000
 ArchiveFact = tuple[int, dict[str, Any], dict[str, Any], dict[str, Any]]
 
 
-def period_metadata(start_ms: int, end_ms: int) -> dict[str, Any]:
+def period_metadata(start_ms: int, end_ms: int, *, archived: bool = True) -> dict[str, Any]:
     """Requested details stay exact; archived selection has UTC-day resolution."""
     return {
         "requested_start_ms": start_ms,
         "requested_end_ms": end_ms,
-        "archive_start_ms": start_ms // DAY * DAY,
-        "archive_end_ms": (end_ms + DAY - 1) // DAY * DAY,
-        "archive_resolution": "UTC_DAY",
-        "archive_boundary_policy": "EXPAND_ARCHIVED_PART_TO_UTC_DAYS",
+        "archive_start_ms": start_ms // DAY * DAY if archived else None,
+        "archive_end_ms": (end_ms + DAY - 1) // DAY * DAY if archived else None,
+        "archive_resolution": "UTC_DAY" if archived else None,
+        "archive_boundary_policy": "EXPAND_ARCHIVED_PART_TO_UTC_DAYS" if archived else None,
     }
 
 

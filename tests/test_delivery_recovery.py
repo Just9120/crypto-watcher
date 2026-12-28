@@ -2,6 +2,7 @@ import json
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from unittest.mock import Mock
 
 import pytest
@@ -9,6 +10,79 @@ import pytest
 from cryptowatcher.config import OwnerSettings
 from cryptowatcher.storage import IntegrityError, StateError, Store, check_integrity
 from scripts import deploy_receiver as receiver
+
+
+def test_integrity_rejects_orphan_even_when_btree_is_valid(tmp_path):
+    database = sqlite3.connect(tmp_path / "orphan.sqlite")
+    try:
+        database.executescript(
+            "CREATE TABLE parent(id INTEGER PRIMARY KEY);"
+            "CREATE TABLE child(parent_id REFERENCES parent(id));"
+            "INSERT INTO parent VALUES (1); INSERT INTO child VALUES (1);"
+        )
+        check_integrity(database, deadline=time.monotonic() + 5)
+        database.execute("DELETE FROM parent")
+        assert database.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        with pytest.raises(IntegrityError) as error:
+            check_integrity(database, deadline=time.monotonic() + 5)
+        assert error.value.code == "DATABASE_CORRUPT"
+    finally:
+        database.close()
+
+
+@pytest.mark.parametrize("mode", ["small-disk", "apsw-disk", "tmpfs", "compressed-ram", "archive"])
+@pytest.mark.parametrize("orphan", [False, True])
+def test_backup_profiles_require_foreign_key_integrity_and_restore_valid_copies(
+    store, tmp_path, monkeypatch, mode, orphan
+):
+    from cryptowatcher import disk_validation, validation
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(validation, "scratch_space", lambda *args: None)
+    if mode == "apsw-disk":
+        monkeypatch.setattr(disk_validation, "LARGE_DISK_BYTES", 0)
+    archive = mode == "archive"
+    destination = tmp_path / ("proof.sqlite3.zst" if archive else "proof.sqlite3")
+    options = (
+        {}
+        if mode.endswith("disk")
+        else {
+            "validation_directory": scratch,
+            "compressed_validation": mode in ("compressed-ram", "archive"),
+            "archive": archive,
+        }
+    )
+    with closing(sqlite3.connect(store.path)) as writer, writer:
+        writer.executescript(
+            "CREATE TABLE parent_proof(id INTEGER PRIMARY KEY);"
+            "CREATE TABLE child_proof(value REFERENCES parent_proof(id));"
+            "INSERT INTO parent_proof VALUES (1);"
+        )
+        writer.execute("INSERT INTO child_proof VALUES (?)", (7 if orphan else 1,))
+    assert store.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    original = list(store.db.iterdump())
+    if orphan:
+        with pytest.raises(IntegrityError) as failure:
+            store.backup(destination, **options)
+        assert failure.value.code == "DATABASE_CORRUPT"
+        assert failure.value.backup_metrics["phase"] != "COMPLETE"
+        assert list(store.db.iterdump()) == original
+    else:
+        proof = store.backup(destination, **options)
+        assert proof["phase"] == "COMPLETE"
+        restored = destination
+        if archive:
+            import zstandard
+
+            restored = tmp_path / "restored.sqlite3"
+            with destination.open("rb") as source, restored.open("xb") as output:
+                zstandard.ZstdDecompressor().copy_stream(source, output)
+        with closing(Store(restored, store.owner_id, readonly=True)) as readback:
+            assert readback.snapshot() == store.snapshot()
+            assert readback.db.execute("SELECT value FROM child_proof").fetchone()[0] == 1
+            assert not readback.db.execute("PRAGMA foreign_key_check").fetchall()
+    assert not list(scratch.iterdir())
 
 
 def test_backup_pins_snapshot_while_wal_writer_advances(tmp_path, monkeypatch):

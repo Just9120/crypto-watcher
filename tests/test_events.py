@@ -540,6 +540,102 @@ async def test_priority_arrival_during_ordinary_timeout_gets_the_next_send(state
     assert retry["state"] == "RETRY" and retry["attempts"][0]["acknowledgement"] == "UNKNOWN"
 
 
+@pytest.mark.parametrize("lag", [59_000, 60_000, 61_000])
+async def test_ack_deadline_uses_candle_close_and_survives_retry_reopen(state, lag):
+    from contextlib import closing
+
+    from cryptowatcher.diagnostics import snapshot
+    from cryptowatcher.telegram_views import diagnostic_summary
+
+    engine = EventEngine(state, selected("composite"), watchlist_priority=lambda now: ("spot/BTCUSDT",))
+    engine.observe("spot/BTCUSDT/1m", window(), 1e6, 0.01, NOW + 3000, live=True)
+    queued = candidate(engine.history)
+    assert queued["priority"] is True
+    bot = SimpleNamespace(send_message=AsyncMock(side_effect=RetryAfter(1)))
+    await delivery(state).send_due(bot, NOW + 5000)
+    assert candidate(engine.history)["state"] == "RETRY"
+    expected = "LATE" if lag > 60_000 else "ON_TIME"
+
+    now = NOW + 6000
+
+    async def acknowledge(*args, **kwargs):
+        nonlocal now
+        now = NOW + lag
+        return SimpleNamespace(message_id=2)
+
+    bot.send_message.side_effect = acknowledge
+    with closing(Store(state.path, state.owner_id)) as writer:
+        await delivery(writer).send_due(bot, now, clock=lambda: now)
+        await delivery(writer).send_due(bot, now, clock=lambda: now)
+        assert writer.get_runtime("telegram_delivery")["ack_slo"]["state"] == expected
+        engine = EventEngine(
+            writer, selected("composite"), watchlist_priority=lambda at: ("spot/BTCUSDT", "spot/NOREPLYUSDT")
+        )
+        engine.observe("spot/OTHERUSDT/1m", window(NOW + 60_000), 1e6, 0.01, NOW + 62_000, live=True)
+        bot.send_message.side_effect = None
+        bot.send_message.return_value = SimpleNamespace(message_id=3)
+        await delivery(writer).send_due(bot, NOW + 64_000)
+        engine.observe("spot/NOREPLYUSDT/15m", window(tf="15m"), 1e6, 0.01, NOW + 65_000, live=True)
+        unsent = candidate(engine.history)
+        await delivery(writer).send_due(bot, NOW + 15 * 60_000 + 1)
+        terminal = engine.history.get("outbox:telegram:" + unsent["delivery_id"])
+        assert terminal["state"] == "EXPIRED_LIVE" and "ack_slo" not in terminal
+    assert bot.send_message.await_count == 3
+    with closing(Store(state.path, state.owner_id, readonly=True)) as reader:
+        saved = reader.get_runtime("radar:v1:outbox:telegram:" + queued["delivery_id"])
+        assert saved["state"] == "DELIVERED"
+        assert saved["ack_slo"] == {
+            "state": expected,
+            "close_ms": NOW,
+            "deadline_ms": NOW + 60_000,
+            "ack_ms": NOW + lag,
+            "lag_ms": lag,
+            "previous_attempt_result": "RetryAfter",
+        }
+        diagnostics = snapshot(reader)
+        assert diagnostics["telegram_delivery"]["priority"] is False
+        slo = diagnostics["telegram_ack_slo"]
+        assert slo["admitted_priority_alerts"] == 2
+        assert slo["measured_acks"] == slo["acked_tracked_alerts"] == 1
+        assert slo["max_lag_ms"] == lag
+        assert slo["late_acks"] == int(lag > 60_000)
+        if lag > 60_000:
+            assert slo["last_late_ack"] == {**saved["ack_slo"], "delivery_id": queued["delivery_id"]}
+        assert ("срок нарушен" in diagnostic_summary(diagnostics)) == (lag > 60_000)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_promoted_coalesced_priority_uses_the_signalling_close(state, legacy):
+    watched = []
+    engine = EventEngine(state, selected("composite"), watchlist_priority=lambda now: tuple(watched))
+    engine.observe("spot/BTCUSDT/1m", window(NOW - 60_000), 1e6, 0.01, NOW, live=True)
+    ordinary = candidate(engine.history)
+    assert ordinary["priority"] is False
+    watched.append("spot/BTCUSDT")
+    engine.observe("spot/BTCUSDT/3m", window(tf="3m"), 1e6, 0.01, NOW + 1000, live=True)
+    item = candidate(engine.history)
+    assert item["delivery_id"] == ordinary["delivery_id"]
+    assert item["priority"] is True and item["priority_close_ms"] == NOW
+    assert len(item["event_ids"]) == 2
+    if legacy:
+        item.pop("priority_close_ms")
+        with state.db:
+            engine.history.put("outbox:telegram:" + item["delivery_id"], item)
+    now = NOW + 2000
+
+    async def send(*args, **kwargs):
+        nonlocal now
+        now = NOW + 60_000
+        return SimpleNamespace(message_id=1)
+
+    bot = SimpleNamespace(send_message=AsyncMock(side_effect=send))
+    await delivery(state).send_due(bot, now, clock=lambda: now)
+    bot.send_message.assert_awaited_once()
+    receipt = engine.history.get("outbox:telegram:" + item["delivery_id"])
+    assert receipt["ack_slo"]["close_ms"] == NOW
+    assert receipt["ack_slo"]["state"] == "ON_TIME"
+
+
 async def test_new_priority_minute_close_does_not_expire_behind_longer_priority_windows(state):
     engine = EventEngine(
         state,

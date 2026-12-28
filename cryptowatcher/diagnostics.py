@@ -51,6 +51,8 @@ def snapshot(store: Store, seconds: float = 3) -> dict[str, Any]:
         "heartbeat": store.get_runtime("heartbeat", {}),
         "last_poll": store.get_runtime("last_poll_status", {"state": "PENDING"}),
         "telegram_delivery": store.get_runtime("telegram_delivery", {"state": "PENDING"}),
+        "telegram_ack_slo": store.get_runtime("telegram_ack_slo", {}),
+        "outcome_progress": store.get_runtime("analytics_progress:outcome", {}),
         "ingestion": ingestion,
         "radar": bounded(history.diagnostics),
         "agent_delivery": bounded(AgentDelivery(store, None).diagnostics),

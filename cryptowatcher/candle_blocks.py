@@ -11,11 +11,11 @@ import json
 import math
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from typing import Any, Iterator
 
 from . import candle_block_codec as codec
-from .market_storage import candle_deadline
+from .market_storage import candle_deadline, detail_source_retained, due_source_rows
 from .storage import encode
 
 
@@ -399,7 +399,14 @@ def import_tile(db: sqlite3.Connection, sid: int, start: int) -> int:
         return count
 
 
-def gc(db: sqlite3.Connection, now: int, *, batch: int = 16, seconds: float = 0.05) -> int:
+def gc(
+    db: sqlite3.Connection,
+    now: int,
+    *,
+    batch: int = 16,
+    seconds: float = 0.05,
+    detail_cutoff: int | None = None,
+) -> int:
     """Re-evaluate each due revision; holds never apply to a whole tile."""
     codec.number(now)
     if (
@@ -418,43 +425,53 @@ def gc(db: sqlite3.Connection, now: int, *, batch: int = 16, seconds: float = 0.
         db.execute("INSERT INTO market_candle_gc VALUES(1,?)", (now,))
         try:
             candle_days, detail_days = policy(db)
-            candidates = db.execute(
-                "SELECT id,payload FROM market_candle_blocks WHERE first_due<=? ORDER BY first_due,id LIMIT ?",
-                (now, batch),
-            ).fetchall()
-            for identity, payload in candidates:
-                if time.monotonic() >= deadline:
-                    break
-                old = bytes(payload)
-                sid, at, step, slots = codec.unpack(old)
-                dirty = False
-                for slot, versions in enumerate(slots):
-                    keep = []
-                    for entry in versions:
-                        revision, needed, purge, tail = entry
-                        if purge > now:
-                            keep.append(entry)
-                            continue
-                        actual = candle_deadline(
-                            db, sid, at + slot * step, step, needed, now, candle_days, detail_days
-                        )
-                        if actual > now:
-                            entry[2] = actual
-                            keep.append(entry)
-                        else:
-                            removed += 1
-                        dirty = True
-                    slots[slot] = keep
-                if dirty:
-                    if any(slots):
-                        put(db, codec.pack(sid, at, step, slots), old)
-                    elif (
-                        db.execute(
-                            "DELETE FROM market_candle_blocks WHERE id=? AND payload=?", (identity, old)
-                        ).rowcount
-                        != 1
-                    ):
-                        raise ValueError("Source tile revision changed during expiry")
+            cutoff = now if detail_cutoff is None else detail_cutoff
+            candidates = due_source_rows(
+                db,
+                "market_candle_blocks",
+                ("first_due", "id"),
+                "id,payload",
+                now,
+                batch,
+                protected=cutoff < now,
+            )
+            with closing(candidates):
+                for identity, payload in candidates:
+                    if time.monotonic() >= deadline:
+                        break
+                    old = bytes(payload)
+                    sid, at, step, slots = codec.unpack(old)
+                    dirty = False
+                    for slot, versions in enumerate(slots):
+                        keep = []
+                        for entry in versions:
+                            revision, needed, purge, tail = entry
+                            if purge > now:
+                                keep.append(entry)
+                                continue
+                            actual = candle_deadline(
+                                db, sid, at + slot * step, step, needed, now, candle_days, detail_days
+                            )
+                            if actual > now:
+                                entry[2] = actual
+                                keep.append(entry)
+                                dirty = True
+                            elif detail_source_retained(needed, detail_days, cutoff):
+                                keep.append(entry)
+                            else:
+                                removed += 1
+                                dirty = True
+                        slots[slot] = keep
+                    if dirty:
+                        if any(slots):
+                            put(db, codec.pack(sid, at, step, slots), old)
+                        elif (
+                            db.execute(
+                                "DELETE FROM market_candle_blocks WHERE id=? AND payload=?", (identity, old)
+                            ).rowcount
+                            != 1
+                        ):
+                            raise ValueError("Source tile revision changed during expiry")
         finally:
             db.execute("DELETE FROM market_candle_gc WHERE id=1")
         collect_fallbacks(db, batch, deadline)

@@ -2,26 +2,36 @@
 
 import json
 from contextlib import closing
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from cryptowatcher import outcomes
 from cryptowatcher.analytics import cohorts
+from cryptowatcher.bot import Controller
 from cryptowatcher.events import EventEngine, History
+from cryptowatcher.expiry_index import owned_hot, renew
 from cryptowatcher.export import Selection, ndjson
-from cryptowatcher.market_storage import enable
+from cryptowatcher.market_storage import enable, read
 from cryptowatcher.outcomes import DAY, MINUTE, OutcomeWorker, Retention
 from cryptowatcher.quality_summary import archive_facts, month_boundary, prepare_event_facts
 from cryptowatcher.sources import Candle, Sources
 from cryptowatcher.storage import StateError, Store
+from cryptowatcher.storage_repack import normalized_record
 
-from .test_events import NOW, observe, selected
+from .conftest import update
+from .test_candle_access import writer as enable_candle_tiles
+from .test_catalogue_repack import complete
+from .test_events import NOW, delivery, observe, selected
 
 
-def populate(store):
+def populate(store, *, tiled=False):
     enable(store.db)
     store.bounded = True
     store.clock_ms = lambda: NOW
+    if tiled:
+        enable_candle_tiles(store)
     worker = OutcomeWorker(store)
     engine = EventEngine(store, selected("price", "composite"), on_event=worker.admit)
     observe(engine)
@@ -159,6 +169,122 @@ def test_long_downtime_gc_keeps_episode_origin_until_last_overdue_member_is_arch
     assert store.db.execute("SELECT count(*) FROM market_episode_results").fetchone()[0] == 0
     assert store.db.execute("SELECT count(*) FROM market_episode_members").fetchone()[0] == 0
     assert not store.db.execute("PRAGMA foreign_key_check").fetchall()
+
+
+@pytest.mark.parametrize("layout", ["row", "tile", "mixed"])
+async def test_history_repack_and_delivery_survive_each_expiry_slice_and_reopen(
+    store, infrastructure, layout
+):
+    history = populate(store, tiled=layout == "tile")
+    if layout == "mixed":
+        complete(store)
+        observe(EventEngine(store, selected("composite")), NOW + 5 * MINUTE, market="linear")
+        assert store.db.execute("SELECT 1 FROM market_record_parents WHERE history_published=1").fetchone()
+        assert store.db.execute("SELECT 1 FROM runtime WHERE key GLOB 'radar:v1:history:*'").fetchone()
+        plan = store.db.execute(
+            "EXPLAIN QUERY PLAN SELECT observed FROM market_record_parents "
+            "WHERE history_published=1 ORDER BY observed,public_uuid LIMIT 1"
+        ).fetchall()
+        assert any("market_record_history" in row[3] for row in plan)
+    before = {event["event_id"]: event["source_inputs"] for event in history.events()}
+    oldest = next(reversed(before))
+    bot = SimpleNamespace(send_message=AsyncMock())
+    now = NOW + 31 * DAY
+    previous = len(before)
+
+    def render(store):
+        return Controller(infrastructure, store, SimpleNamespace())
+
+    deck = render(store)
+    first_page = update("/history")
+    await deck.handle(first_page, None)
+    markup = first_page.effective_message.reply_text.call_args.kwargs["reply_markup"]
+    if layout == "mixed":
+        older = next(
+            item.callback_data
+            for row in markup.inline_keyboard
+            for item in row
+            if (item.callback_data or "").startswith("ui:history:")
+        )
+        older_page = update(callback=older)
+        await deck.handle(older_page, None)
+        markup = older_page.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+    old_link = next(
+        item.callback_data
+        for row in markup.inline_keyboard
+        for item in row
+        if (item.callback_data or "").startswith("ui:open:" + oldest + ":")
+    )
+    button = update(callback=old_link)
+    await deck.handle(button, None)
+    assert "BTCUSDT" in button.callback_query.edit_message_text.call_args.args[0]
+    store.clock_ms = lambda: now
+    Retention(store).work(now, batch=1)
+    assert 0 < history.count("event-head:") < previous
+    previous = history.count("event-head:")
+
+    with closing(Store(store.path, store.owner_id)) as reopened:
+        reopened.clock_ms = lambda: now
+        current = History(reopened)
+        deck = render(reopened)
+        for _ in range(12):
+            page = update("/history")
+            await deck.handle(page, None)
+            if previous:
+                assert "BTCUSDT" in page.effective_message.reply_text.call_args.args[0]
+            old_button = update(callback=old_link)
+            await deck.handle(old_button, None)
+            retained = current.metadata("event-head:" + oldest) is not None
+            expected = "BTCUSDT" if retained else "недоступны"
+            assert expected in old_button.callback_query.edit_message_text.call_args.args[0]
+            for event in current.events():
+                identity = event["event_id"]
+                assert event["source_inputs"] == before[identity]
+                key = f"radar:v1:event:{identity}:0000000001"
+                with reopened.db:
+                    assert reopened.get_runtime(key)
+                    normalized_record(reopened, key, reopened.get_runtime(key))
+            await delivery(reopened).send_due(bot, now)
+            bot.send_message.assert_not_awaited()
+            if not previous:
+                break
+            Retention(reopened).work(now, batch=1)
+            remaining = current.count("event-head:")
+            assert previous - remaining in (0, 1)
+            previous = remaining
+        assert not current.events()
+        assert (
+            reopened.db.execute(
+                "SELECT count(*) FROM market_episode_results WHERE json_extract(fact,'$.state')='COMPLETE'"
+            ).fetchone()[0]
+            == 4
+        )
+        assert not reopened.db.execute("PRAGMA foreign_key_check").fetchall()
+
+
+@pytest.mark.parametrize("tiled", [False, True])
+def test_unrelated_candles_expire_at_72h_while_detail_lease_is_extended(store, tiled):
+    history = populate(store, tiled=tiled)
+    latest = history.events(1)[0]
+    now = NOW + 31 * DAY
+    store.clock_ms = lambda: now
+    with store.db:
+        for key in owned_hot(store.db, latest["event_id"]):
+            renew(store.db, key, now + DAY)
+    unrelated = "linear/ETHUSDT/1m"
+    start = now - 3 * DAY - MINUTE
+    Sources(store).put(
+        unrelated,
+        [
+            Candle.parse([stamp, 100, 101, 99, 100, 1, 400], "1m", "rest", now, now)
+            for stamp in (start, start + MINUTE)
+        ],
+    )
+    for _ in range(8):
+        Retention(store).work(now, batch=16)
+    assert [row["start"] for row in read(store.db, unrelated)] == [start + MINUTE]
+    event = history.get("event-head:" + latest["event_id"])
+    assert event["source_inputs"] == latest["source_inputs"]
 
 
 def test_many_same_timestamp_members_keep_origins_across_bounded_expiry_batches(tmp_path):

@@ -130,7 +130,11 @@ def test_known_cohort_distribution_comparison_cutoff_and_streaming_csv(tmp_path)
     content = "".join(csv_summary(reader, Selection(NOW, NOW + 5 * MINUTE)))
     rows = list(csv.DictReader(io.StringIO(content)))
     assert len(rows) == 1 and rows[0]["sample_size"] == "5" and rows[0]["mean"] == "3.0"
-    assert list(csv.DictReader(io.StringIO("".join(csv_summary(reader, Selection(market="linear")))))) == []
+    (empty,) = csv.DictReader(io.StringIO("".join(csv_summary(reader, Selection(market="linear")))))
+    assert empty["record_type"] == "metadata" and empty["sample_size"] == "0"
+    assert empty["coverage_status"] == "NO_MATCHING_DETAIL_OR_COHORT_SAMPLES"
+    assert empty["requested_start_ms"] == "0" and empty["archive_start_ms"] == ""
+    assert empty["first_observation_ms"] == "" and empty["last_observation_ms"] == ""
     assert reader.db.in_transaction is False
     reader.close()
 

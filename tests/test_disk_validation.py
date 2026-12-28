@@ -64,7 +64,7 @@ def test_disk_check_interrupts_full_query_when_shared_budget_expires(store, monk
     assert store.snapshot().revision == 1
 
 
-@pytest.mark.parametrize("stage", ["integrity", "heads"])
+@pytest.mark.parametrize("stage", ["integrity", "foreign_keys", "heads"])
 def test_late_invalid_disk_results_are_timeouts_not_corruption(store, monkeypatch, stage):
     from cryptowatcher import record_catalog
 
@@ -76,6 +76,9 @@ def test_late_invalid_disk_results_are_timeouts_not_corruption(store, monkeypatc
             if sql == "PRAGMA integrity_check" and stage == "integrity":
                 now[0] = 2.0
                 return [("late read failure",)]
+            if sql == "PRAGMA foreign_key_check" and stage == "foreign_keys":
+                now[0] = 2.0
+                return super().execute("SELECT 'late foreign key failure'")
             return super().execute(sql, *args, **kwargs)
 
     def late_heads(db):

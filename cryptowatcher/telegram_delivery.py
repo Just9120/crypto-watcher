@@ -17,13 +17,14 @@ from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError, Tim
 from .detectors import freshness
 from .events import (
     PREFIX,
+    TELEGRAM_ACK_SLO_KEY,
     TELEGRAM_PENDING,
     TELEGRAM_PRIORITY,
     History,
     telegram_pending_binding,
     telegram_pending_key,
 )
-from .storage import Store
+from .storage import RUNTIME_UPSERT, Store, encode
 
 logger = logging.getLogger(__name__)
 AUDIT_QUEUE_SIZE = 20
@@ -116,6 +117,45 @@ class TelegramDelivery:
         episode["revision"] += 1
         episode["available_at_ms"] = now_ms
         self.history.version("episode", episode)
+
+    def record_ack(self, candidate: dict[str, Any], state: str, close_ms: int, ack_ms: int) -> None:
+        status: dict[str, Any] = {
+            "state": state,
+            "delivery_id": candidate["delivery_id"],
+            "at": ack_ms / 1000,
+            "priority": candidate.get("priority") is True,
+        }
+        if status["priority"]:
+            deadline_ms = close_ms + PRIORITY_ACK_SLO_MS
+            late = ack_ms > deadline_ms
+            previous_failure = next(
+                (attempt["result"] for attempt in reversed(candidate["attempts"][:-1])),
+                None,
+            )
+            slo = {
+                "state": "LATE" if late else "ON_TIME",
+                "close_ms": close_ms,
+                "deadline_ms": deadline_ms,
+                "ack_ms": ack_ms,
+                "lag_ms": max(0, ack_ms - close_ms),
+                "previous_attempt_result": previous_failure,
+            }
+            candidate["ack_slo"] = status["ack_slo"] = slo
+            totals = self.store.get_runtime(TELEGRAM_ACK_SLO_KEY, {})
+            acknowledgement = {**slo, "delivery_id": candidate["delivery_id"]}
+            totals.update(
+                measured_acks=totals.get("measured_acks", 0) + 1,
+                acked_tracked_alerts=totals.get("acked_tracked_alerts", 0)
+                + int(candidate.get("priority_admission_tracked") is True),
+                late_acks=totals.get("late_acks", 0) + int(late),
+                max_lag_ms=max(totals.get("max_lag_ms", 0), slo["lag_ms"]),
+                last_ack=acknowledgement,
+            )
+            if late:
+                totals["last_late_ack"] = acknowledgement
+            self.store.db.execute(RUNTIME_UPSERT, (TELEGRAM_ACK_SLO_KEY, encode(totals)))
+        self.finish(candidate, state, ack_ms)
+        self.store.db.execute(RUNTIME_UPSERT, ("telegram_delivery", encode(status)))
 
     def _due_priority(self, now_ms: int) -> Iterator[tuple[str, Any]]:
         priority_prefix = PREFIX + TELEGRAM_PRIORITY
@@ -303,6 +343,10 @@ class TelegramDelivery:
                         {"state": "FAILED", "error_class": type(exc).__name__, "at": clock() / 1000},
                     )
                     continue
+                ack_ms = clock()
+                close_ms = candidate.get("priority_close_ms")
+                if type(close_ms) is not int:
+                    close_ms = event["market_observation_ms"]
                 with self.store.db:
                     candidate["attempts"][-1].update(result="ACKNOWLEDGED", message_id=message.message_id)
                     state = (
@@ -310,11 +354,7 @@ class TelegramDelivery:
                         if self.store.snapshot().revision == candidate["settings_revision"]
                         else "DELIVERED_PRIOR_SETTINGS"
                     )
-                    self.finish(candidate, state, clock())
-                self.store.put_runtime(
-                    "telegram_delivery",
-                    {"state": state, "delivery_id": candidate["delivery_id"], "at": clock() / 1000},
-                )
+                    self.record_ack(candidate, state, close_ms, ack_ms)
                 self.queue_audit(bot, candidate["text"], options, event["fresh_until_ms"], clock)
                 if self.on_success is not None:
                     self.on_success(candidate["episode_id"], clock())

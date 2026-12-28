@@ -512,7 +512,7 @@ def test_archive_persisted_corruption_never_passes(store, tmp_path, monkeypatch)
     assert not list(scratch.iterdir())
 
 
-@pytest.mark.parametrize("stage", ["integrity", "heads"])
+@pytest.mark.parametrize("stage", ["integrity", "foreign_keys", "heads"])
 @pytest.mark.parametrize("valid", [False, True])
 def test_late_sqlite_results_never_become_corruption_or_success(monkeypatch, stage, valid):
     from cryptowatcher import compressed_validation as cv
@@ -534,6 +534,9 @@ def test_late_sqlite_results_never_become_corruption_or_success(monkeypatch, sta
                     clock[0] = 2.0
                     return [("ok",)] if valid else [("native read failed after deadline",)]
                 return [("ok",)]
+            if sql == "PRAGMA foreign_key_check" and stage == "foreign_keys":
+                clock[0] = 2.0
+                return [] if valid else [("late foreign key failure",)]
             return []
 
     def heads(database):

@@ -144,11 +144,15 @@ class ControlDeck:
             "historical_observation": "историческое наблюдение",
             "awaiting_rearm": "ожидалось новое независимое движение",
         }
+        if receipt.get("ack_slo", {}).get("state") == "LATE":
+            return "доставлено с нарушением срока приоритетного ACK"
         return {
             "DELIVERED": "доставлено по сохранённой квитанции",
+            "DELIVERED_PRIOR_SETTINGS": "доставлено по предыдущим настройкам",
             "RETRY": "ожидает повторной попытки",
             "PENDING": "ожидает отправки",
             "EXPIRED": "истёк срок отправки",
+            "EXPIRED_LIVE": "срок отправки истёк без ACK",
             "BLOCKED": "доставка заблокирована",
         }.get(
             str(receipt.get("state")),

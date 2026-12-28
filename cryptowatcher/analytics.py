@@ -461,6 +461,12 @@ def dimensions(event: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+COHORT_WINDOW_BASIS = {
+    "event_reference": "MARKET_OBSERVATION_MS",
+    "episode": "EPISODE_ORIGIN_MS",
+}
+
+
 def cohort_rows(
     store: Store,
     groups: tuple[str, ...] = (
@@ -774,7 +780,8 @@ def _cohorts(store: Store, groups: tuple[str, ...], *, cutoff_ms: int | None, li
             ).fetchone()[0]
     return {
         "schema": "cryptowatcher.analytics.v1",
-        "selection_period": period_metadata(0, 9_999_999_999_999_999) if store.bounded else {},
+        "selection_period": period_metadata(0, 9_999_999_999_999_999, archived=store.bounded),
+        "sample_window_basis": COHORT_WINDOW_BASIS,
         "groups": list(groups),
         "sample_units_by_method": {"1": "EVENT_REFERENCE", "2": "UNIQUE_EPISODES"},
         "groups_overlap": True,

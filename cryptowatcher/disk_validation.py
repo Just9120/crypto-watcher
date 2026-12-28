@@ -60,6 +60,10 @@ def validated_disk(path: Path, *, deadline: float) -> Iterator[apsw.Connection]:
         budget(deadline)
         if integrity != [("ok",)]:
             raise IntegrityError("DATABASE_CORRUPT", "Database integrity check failed")
+        orphan = database.execute("PRAGMA foreign_key_check").fetchone()
+        budget(deadline)
+        if orphan is not None:
+            raise IntegrityError("DATABASE_CORRUPT", "Foreign key validation failed")
         from .record_catalog import valid_heads
 
         heads_valid = valid_heads(database)

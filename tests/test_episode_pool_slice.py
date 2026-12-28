@@ -11,10 +11,11 @@ import pytest
 from cryptowatcher.agent_delivery import AgentConfig, AgentDelivery
 from cryptowatcher.bot import Controller
 from cryptowatcher.episode_pool import SELECTION_COUNTER, EpisodePool, selection
+from cryptowatcher.events import EventEngine
 from cryptowatcher.expiry_index import expires, renew
 from cryptowatcher.ingestion import BybitRadar
-from cryptowatcher.outcomes import MINUTE
-from cryptowatcher.sources import Candle
+from cryptowatcher.outcomes import MINUTE, OutcomeWorker
+from cryptowatcher.sources import Candle, Sources
 from cryptowatcher.storage import Store
 from cryptowatcher.universe import classify
 
@@ -23,6 +24,67 @@ from .test_bounded_storage import bounded
 from .test_events import NOW, window
 from .test_ingestion import message
 from .test_universe import metadata
+
+
+async def test_outcome_keeps_every_late_result_and_chooses_slowest_service_example(store):
+    bounded(store)
+    owner = store.snapshot()
+    store.update(owner.revision, owner.settings.changed(active_detectors=("price",), outcome_horizons=(5,)))
+    now = NOW + 7 * MINUTE
+    store.clock_ms = lambda: now
+    worker = OutcomeWorker(store, replay_admission=False)
+    engine = EventEngine(store)
+    sources = Sources(store)
+    for symbol, origin, lag in (
+        ("FASTUSDT", NOW - MINUTE, 1000),
+        ("SLOWUSDT", NOW, 65_000),
+        ("LATEUSDT", NOW, 61_000),
+    ):
+        stream = f"spot/{symbol}/1m"
+        engine.observe(stream, window(origin, close=106), 2e6, 0.01, origin, live=True)
+        event = next(e for e in engine.history.events() if e["symbol"] == symbol)
+        with store.db:
+            worker.admit(event, selected_ms=now - lag)
+        sources.put(
+            stream,
+            [
+                Candle.parse([t, 106, 108, 105, 107, 1, 400], "1m", "rest", now, now)
+                for t in range(origin, origin + 5 * MINUTE, MINUTE)
+            ],
+            recovery=True,
+        )
+    assert await worker.async_work(lambda: now) == 3
+    with closing(Store(store.path, store.owner_id, readonly=True)) as reader:
+        progress = reader.get_runtime("analytics_progress:outcome")
+        assert progress["max_completed_due_lag_ms"] == 180_000
+        assert progress["batch_slo_violations"] == progress["slo_violations_total"] == 2
+        slowest = progress["slowest_completion"]
+        assert slowest["service_lag_ms"] == 65_000
+        history = OutcomeWorker(reader).history
+        assert history.count("outcome-head:") == 3
+        violations = {row["outcome_id"]: row for _, row in history.items("outcome-slo-miss:")}
+        assert {v["service_lag_ms"] for v in violations.values()} == {61_000, 65_000}
+        assert violations[slowest["outcome_id"]]["service_lag_ms"] == 65_000
+
+
+def test_outcome_discards_an_old_sample_that_never_represented_the_service_max(store):
+    from cryptowatcher.queue_health import completed_batch
+
+    store.put_runtime(
+        "analytics_progress:outcome",
+        {
+            "max_completed_due_lag_ms": 120_000,
+            "max_completed_service_lag_ms": 65_000,
+            "slowest_completion": {"lag_ms": 120_000, "service_lag_ms": 1000},
+        },
+    )
+    completed_batch(store, "outcome", 0, [24_000], 0, slowest={"lag_ms": 24_000, "service_lag_ms": 24_000})
+    progress = store.get_runtime("analytics_progress:outcome")
+    assert progress["max_completed_service_lag_ms"] == 65_000
+    assert "slowest_completion" not in progress
+    sample = {"lag_ms": 70_000, "service_lag_ms": 70_000}
+    completed_batch(store, "outcome", 1, [70_000], 0, slowest=sample)
+    assert store.get_runtime("analytics_progress:outcome")["slowest_completion"] == sample
 
 
 async def test_full_pool_keeps_global_delivery_origin_and_historical_retry(store, infrastructure):
@@ -274,7 +336,7 @@ def test_additive_cutover_and_rotation_preserve_old_jobs_and_frozen_origin(store
     [(4, 60_001, False), (7, 60_000, False), (7, 60_000, True), (7, 60_001, False)],
 )
 async def test_outcome_completion_budget_starts_at_horizon_or_persisted_selection(
-    store, selection_minute, lag, legacy_pending
+    store, selection_minute, lag, legacy_pending, monkeypatch
 ):
     from cryptowatcher.events import EventEngine
     from cryptowatcher.outcomes import OutcomeWorker, pending_key
@@ -306,10 +368,18 @@ async def test_outcome_completion_budget_starts_at_horizon_or_persisted_selectio
             worker.history.put(key, job)
             worker.history.put(job["pending_key"], {"outcome_id": job["outcome_id"]})
 
-    now = max(due, selected) + lag
+    now = max(due, selected) + lag - 50
     with closing(Store(store.path, store.owner_id)) as reopened:
         reopened.clock_ms = lambda: now
         worker = OutcomeWorker(reopened, replay_admission=False)
+        apply = worker.apply
+
+        def after_slow_commit(*args):
+            nonlocal now
+            apply(*args)
+            now += 50
+
+        monkeypatch.setattr(worker, "apply", after_slow_commit)
         Sources(reopened).put(
             job["stream"],
             [
@@ -325,6 +395,15 @@ async def test_outcome_completion_budget_starts_at_horizon_or_persisted_selectio
         assert progress["max_completed_due_lag_ms"] == now - due
         assert progress["max_completed_service_lag_ms"] == lag
         assert progress["last_slo_violation_ms"] == (now if lag > 60_000 else 0)
+        assert progress["slo_violations_total"] == int(lag > 60_000)
+        assert progress["slowest_completion"]["service_start_ms"] == max(due, selected)
+        violation = worker.history.get("outcome-slo-miss:" + job["outcome_id"])
+        if lag > 60_000:
+            assert violation["service_lag_ms"] == lag
+            assert violation["service_deadline_ms"] == max(due, selected) + 60_000
+            assert violation["completed_ms"] == outcome["available_at_ms"] + 50 == now
+        else:
+            assert violation is None
         value = {"at_ms": now, "stability_blockers": [], "analytics_progress": {"outcome": progress}}
         observed = advance({"state": "OBSERVING", "baseline_ms": NOW}, value, now / 1000)
         assert observed.get("interrupted_samples", 0) == int(lag > 60_000)

@@ -392,6 +392,27 @@ class OutcomeWorker:
                 "reason": type(exc).__name__,
             }
 
+    def completion_timing(
+        self, job: dict[str, Any], event: dict[str, Any], completed_ms: int
+    ) -> dict[str, Any]:
+        due_ms = job.get("due_ms", event["reference_time_ms"] + job["horizon_min"] * MINUTE)
+        selected_ms = job.get("selected_ms")
+        if selected_ms is None and event.get("outcome_unit") == "EPISODE":
+            # Older pending jobs still have the pool's durable selection receipt.
+            from .episode_pool import selection
+
+            selected_ms = (selection(self.history, event) or {}).get("selected_ms")
+        service_start_ms = max(due_ms, selected_ms) if type(selected_ms) is int else due_ms
+        return {
+            "lag_ms": max(0, completed_ms - due_ms),
+            "due_ms": due_ms,
+            "selected_ms": selected_ms,
+            "service_start_ms": service_start_ms,
+            "service_deadline_ms": service_start_ms + SLO_MS,
+            "service_lag_ms": max(0, completed_ms - service_start_ms),
+            "completed_ms": completed_ms,
+        }
+
     async def async_work(self, clock: Callable[[], int], batch: int = 256, seconds: float = 2) -> int:
         from .analytics_worker import BatchTiming, prepare, publish, read_snapshot
 
@@ -432,31 +453,28 @@ class OutcomeWorker:
                     self.apply(job, event, binding, result, clock())
                 applied += 1
                 if result["state"] == "COMPLETE":
-                    due_ms = job.get("due_ms", event["reference_time_ms"] + job["horizon_min"] * MINUTE)
-                    finished_ms = clock()
-                    lag_ms = max(0, finished_ms - due_ms)
-                    selected_ms = job.get("selected_ms")
-                    if selected_ms is None and event.get("outcome_unit") == "EPISODE":
-                        # Older pending jobs still have the pool's durable selection receipt.
-                        from .episode_pool import selection
-
-                        selected_ms = (selection(self.history, event) or {}).get("selected_ms")
-                    service_start_ms = max(due_ms, selected_ms) if type(selected_ms) is int else due_ms
-                    service_lag_ms = max(0, finished_ms - service_start_ms)
-                    completed_lags.append(lag_ms)
-                    service_lags.append(service_lag_ms)
-                    if slowest is None or lag_ms > slowest["lag_ms"]:
-                        slowest = {
-                            "lag_ms": lag_ms,
-                            "due_ms": due_ms,
-                            "selected_ms": selected_ms,
-                            "service_start_ms": service_start_ms,
-                            "service_lag_ms": service_lag_ms,
-                            "batch_started_ms": now_ms,
-                            "completed_ms": finished_ms,
-                            "state_before_batch": previous_state,
-                            "eligible_for_retry_ms": job["next_attempt_ms"],
-                        }
+                    completed_ms = clock()
+                    completion = {
+                        **self.completion_timing(job, event, completed_ms),
+                        "outcome_id": job["outcome_id"],
+                        "batch_started_ms": now_ms,
+                        "state_before_batch": previous_state,
+                        "eligible_for_retry_ms": job["next_attempt_ms"],
+                    }
+                    completed_lags.append(completion["lag_ms"])
+                    service_lags.append(completion["service_lag_ms"])
+                    if completion["service_lag_ms"] > SLO_MS:
+                        with self.store.db:
+                            self.history.put(
+                                "outcome-slo-miss:" + job["outcome_id"],
+                                {
+                                    **completion,
+                                    "event_id": job["event_id"],
+                                    "expires_ms": completed_ms + DAY,
+                                },
+                            )
+                    if slowest is None or completion["service_lag_ms"] > slowest["service_lag_ms"]:
+                        slowest = completion
 
         await publish(prepared, apply_prepared)
         from .queue_health import completed_batch

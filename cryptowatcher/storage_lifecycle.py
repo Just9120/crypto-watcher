@@ -171,7 +171,7 @@ def track(store: Store, key: str, value: Any) -> None:
     # Active per-stream state may renew; immutable/per-event/service state cannot.
     if category in ("active", "historical-active", "suppressed-active"):
         expiry = now + days * DAY
-    elif category in ("condition", "diagnostic", "oi-attempt"):
+    elif category in ("condition", "diagnostic", "context-diagnostic", "oi-attempt"):
         expiry = now + store.snapshot().settings.candle_retention_days * DAY
     put_expiry(store.db, key, expiry, category, event_id)
     if (
@@ -357,16 +357,25 @@ class BoundedRetention:
                 removed += count
                 service_removed += count
             removed += history.prune_pending()
-            # A source revision survives the ordinary TTL only while a retained detail
-            # references it. Old global `protected` records are not a v2 mechanism.
-            candidates = store.db.execute(
-                "SELECT stream,start,revision,payload,needed_until FROM market_candles WHERE purge_after<=? ORDER BY purge_after LIMIT ?",
-                (now_ms, batch * 4),
-            ).fetchall()
+            # Bounded detail deletion can leave overdue references until a later slice.
+            # Derive the source cutoff from durable hot/cold history in this transaction.
+            detail_cutoff = catalogue_retention.source_gc_cutoff(
+                store, now_ms, settings.detail_retention_days * DAY
+            )
+            from .market_storage import candle_deadline, detail_source_retained, due_source_rows, public
+
+            protect_sources = detail_cutoff < now_ms
+            candidates = due_source_rows(
+                store.db,
+                "market_candles",
+                ("purge_after", "stream", "start", "revision"),
+                "stream,start,revision,payload,needed_until",
+                now_ms,
+                batch * 4,
+                protected=protect_sources,
+            )
             candles = []
             for candidate in candidates:
-                from .market_storage import candle_deadline, public
-
                 value = public(bytes(candidate[3]))
                 real_expiry = candle_deadline(
                     store.db,
@@ -383,7 +392,7 @@ class BoundedRetention:
                         "UPDATE market_candles SET purge_after=? WHERE stream=? AND start=? AND revision=?",
                         (real_expiry, *candidate[:3]),
                     )
-                else:
+                elif not detail_source_retained(candidate[4], settings.detail_retention_days, detail_cutoff):
                     candles.append(candidate[:3])
             store.db.executemany(
                 "DELETE FROM market_candles WHERE stream=? AND start=? AND revision=?", candles
@@ -395,12 +404,17 @@ class BoundedRetention:
                 from .candle_blocks import gc as collect_source_tiles
 
                 removed_source_versions = collect_source_tiles(
-                    store.db, now_ms, batch=min(16, batch), seconds=0.01
+                    store.db, now_ms, batch=min(16, batch), seconds=0.01, detail_cutoff=detail_cutoff
                 )
-            context_candidates = store.db.execute(
-                "SELECT stream,kind,at,needed_anchor FROM market_context WHERE purge_after<=? ORDER BY purge_after LIMIT ?",
-                (now_ms, batch),
-            ).fetchall()
+            context_candidates = due_source_rows(
+                store.db,
+                "market_context",
+                ("purge_after", "stream", "kind", "at"),
+                "stream,kind,at,needed_anchor",
+                now_ms,
+                batch,
+                protected=protect_sources,
+            )
             contexts = []
             for candidate in context_candidates:
                 real_expiry = max(
@@ -412,12 +426,14 @@ class BoundedRetention:
                         "UPDATE market_context SET purge_after=? WHERE stream=? AND kind=? AND at=?",
                         (real_expiry, *candidate[:3]),
                     )
-                else:
+                elif not detail_source_retained(candidate[3], settings.detail_retention_days, detail_cutoff):
                     contexts.append(candidate[:3])
             store.db.executemany("DELETE FROM market_context WHERE stream=? AND kind=? AND at=?", contexts)
             from .context_tiles import expire as expire_context_tiles
 
-            removed_context_tiles = expire_context_tiles(store.db, now_ms, batch=1)
+            removed_context_tiles = expire_context_tiles(
+                store.db, now_ms, batch=1, detail_cutoff=detail_cutoff
+            )
             context_garbage = store.db.execute(
                 "SELECT id FROM market_context_bodies WHERE refs=0 LIMIT ?",
                 (batch,),

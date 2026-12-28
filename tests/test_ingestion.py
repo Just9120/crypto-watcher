@@ -554,6 +554,53 @@ async def test_independent_diagnostics_expose_finished_component_and_discovery_a
     await radar.close()
 
 
+async def test_diagnostics_retry_recovers_delivery_readiness_after_snapshot_failure(store, monkeypatch):
+    radar = BybitRadar(store)
+    now = ingestion.time.monotonic()
+    radar.metadata_at = radar.tickers_at = dict.fromkeys(("spot", "linear"), now)
+    result = ingestion.RadarResult({}, {}, 0)
+    failing = True
+    put_runtime = store.put_runtime
+
+    def save(key, value):
+        if key == "ingestion" and failing:
+            raise sqlite3.OperationalError("fixture_private_error_body")
+        put_runtime(key, value)
+
+    async def idle():
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(store, "put_runtime", save)
+    monkeypatch.setattr(radar, "_manager", idle)
+    monkeypatch.setattr(radar, "_configuration_loop", idle)
+    monkeypatch.setattr(radar, "_worker", idle)
+    monkeypatch.setattr(ingestion, "MANAGER_INTERVAL_SECONDS", 0.01)
+    await radar.start()
+    try:
+        task = next(task for task in radar._tasks if task.get_name() == "ingestion:diagnostics")
+        await wait_condition(lambda: "diagnostics" in radar.market_errors)
+        assert not task.done()
+        assert not radar.delivery_ready(result)
+        assert store.get_runtime("ingestion") is None
+
+        failing = False
+        await wait_condition(lambda: radar.delivery_ready(result))
+        await radar.start()
+        assert task in radar._tasks and not task.done()
+        value = store.get_runtime("ingestion")
+        assert value["components_healthy"]
+        assert "diagnostics" not in value["market_errors"]
+        assert value["diagnostic_failures"] == {
+            "count": 1,
+            "last_error_class": "OperationalError",
+            "last_failure_code": "SNAPSHOT_WRITE_FAILED",
+            "last_failure_ms": value["diagnostic_failures"]["last_failure_ms"],
+        }
+        assert "fixture_private_error_body" not in json.dumps(value)
+    finally:
+        await radar.close()
+
+
 async def test_owner_scope_applies_while_rest_manager_is_waiting(radar, monkeypatch):
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -2500,6 +2547,74 @@ def test_live_consumer_failure_rolls_back_source_event_and_jobs_before_ram_publi
     assert not h.items("agent:intent:") and not h.items("agent:intent-due:")
     assert radar.store.db.execute("SELECT COUNT(*) FROM episode_pool").fetchone()[0] == 0
     assert not radar.store.db.in_transaction and radar._timing_stack == []
+
+
+@pytest.mark.parametrize("radar", ["plain", "normalized", "tiles"], indirect=True)
+def test_corrupt_optional_spot_ticker_keeps_source_families_and_other_market(
+    radar, infrastructure, monkeypatch
+):
+    from cryptowatcher.source_context import prefix, save
+    from cryptowatcher.telegram_views import diagnostic_summary
+
+    monkeypatch.setattr(radar, "server_now", lambda: radar._server_ms)
+    store = radar.store
+    controller = Controller(infrastructure, store, radar)
+    good = {"available_at_ms": NOW, "market_observation_ms": NOW, "source": "fixture-good-context"}
+    broken = {**good, "source": "fixture-corrupt-private-input"}
+    with store.db:
+        save(store, "instrument", "spot/BTCUSDT", good)
+        save(store, "ticker", "spot/BTCUSDT", broken)
+        save(store, "ticker", "linear/BTCUSDT", good)
+        if store.bounded:
+            store.db.execute(
+                "UPDATE market_context_bodies SET payload=? WHERE id=(SELECT c.body FROM market_context c "
+                "JOIN market_streams s ON s.id=c.stream WHERE s.name='spot/BTCUSDT' AND c.kind='ticker')",
+                (b"invalid-body",),
+            )
+        else:
+            key = prefix("ticker", "spot/BTCUSDT") + f"{NOW:016d}"
+            store.db.execute("UPDATE runtime SET payload_json='invalid-body' WHERE key=?", (key,))
+
+    for market in ("spot", "linear"):
+        radar.accept_message(market, message(), radar.streams)
+        assert atomic_source_value(store, f"{market}/BTCUSDT/1m", NOW) is not None
+
+    for market in ("spot", "linear"):
+        events = [event for event in controller.history.events() if event["market_type"] == market]
+        assert {"price", "composite"}.issubset({event["detector_id"] for event in events})
+        for event in events:
+            value = event["source_context"]
+            assert value["ticker"] == (None if market == "spot" else good)
+            assert value["instrument"] == (good if market == "spot" else None)
+    diagnostic = controller.diagnostics()
+    errors = diagnostic["radar"]["context_errors"]
+    key = "context-diagnostic:spot/BTCUSDT/1m"
+    assert list(errors) == [key]
+    assert errors[key]["state"] == "DEGRADED"
+    assert errors[key]["components"] == {"ticker": "ValueError" if store.bounded else "JSONDecodeError"}
+    assert "fixture-corrupt-private-input" not in json.dumps(errors)
+    assert "Часть дополнительного контекста недоступна" in diagnostic_summary(diagnostic)
+
+
+def test_optional_context_storage_error_still_rolls_back_joined_publication(
+    radar, infrastructure, monkeypatch
+):
+    from cryptowatcher import source_context
+
+    monkeypatch.setattr(radar, "server_now", lambda: radar._server_ms)
+    controller = Controller(infrastructure, radar.store, radar)
+    stream = "spot/BTCUSDT/1m"
+
+    def inaccessible(*args):
+        raise sqlite3.OperationalError("fixture I/O failure")
+
+    monkeypatch.setattr(source_context, "at", inaccessible)
+    with pytest.raises(sqlite3.OperationalError, match="fixture I/O failure"):
+        radar.accept_message("spot", message(), radar.streams)
+    assert atomic_source_value(radar.store, stream, NOW) is None
+    assert NOW not in radar.sources.windows[stream]
+    assert not controller.history.events()
+    assert not controller.history.diagnostics()["context_errors"]
 
 
 def test_replaced_observer_retains_standalone_post_commit_semantics(radar, infrastructure):

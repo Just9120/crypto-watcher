@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 
 from . import context_tile_codec as codec
-from .market_storage import DAY
+from .market_storage import DAY, due_source_rows
 from .storage import StateError, encode
 
 TABLE = "market_context_tiles"
@@ -495,7 +495,7 @@ def _publish_selected(
         return identity
 
 
-def expire(db: sqlite3.Connection, now: int, *, batch: int = 1) -> int:
+def expire(db: sqlite3.Connection, now: int, *, batch: int = 1, detail_cutoff: int | None = None) -> int:
     if not installed(db):
         return 0
     if type(now) is not int or now < 0 or type(batch) is not int or not 0 < batch <= 64:
@@ -503,15 +503,24 @@ def expire(db: sqlite3.Connection, now: int, *, batch: int = 1) -> int:
     candle_days, detail_days = _policy(db)
     removed = 0
     with _atomic(db):
-        candidates = db.execute(
-            f"SELECT {FIELDS} FROM {TABLE} WHERE due<=? ORDER BY due,id LIMIT ?",
-            (now, batch),
-        ).fetchall()
+        candidates = list(
+            due_source_rows(
+                db,
+                TABLE,
+                ("due", "id"),
+                FIELDS,
+                now,
+                batch,
+                protected=detail_cutoff is not None and detail_cutoff < now,
+            )
+        )
         if candidates and now > _now(db):
             raise StateError("Context tile expiry requires the current bounded clock")
         for row in candidates:
             old = _tile(row)
-            new = codec.expire(old, now, candle_days=candle_days, detail_days=detail_days)
+            new = codec.expire(
+                old, now, candle_days=candle_days, detail_days=detail_days, detail_cutoff=detail_cutoff
+            )
             removed += codec.stats(old)["count"] - (codec.stats(new)["count"] if new is not None else 0)
             if new is not None:
                 _update(db, old, new)
