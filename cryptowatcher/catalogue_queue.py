@@ -166,12 +166,8 @@ def _head(store: Store, key: str, raw: str | bytes, state: dict[str, Any]) -> bo
     saved = record_catalog.row(store.db, coordinate)
     if saved is None:
         return None
-    body = record_catalog.read(store.db, coordinate, store.cached_bytes)
-    if body is None:
-        raise StateError("Missing queued immutable body")
-    projected = record_blocks.projected(
-        domain_packets.read(store.db, saved[0], store.cached_bytes), saved[1], coordinate, store.cached_bytes
-    )
+    packet = domain_packets.read(store.db, saved[0], store.cached_bytes)
+    body, projected = record_blocks.read_checked(packet, saved[1], coordinate, store.cached_bytes)
     if selected.kind == "decision":
         matched = value == {DECISION_HEAD: revision} or catalogue_reader.equal_public(
             store.db, value, body, store.cached_bytes
@@ -201,6 +197,7 @@ def _head(store: Store, key: str, raw: str | bytes, state: dict[str, Any]) -> bo
         owners={coordinate: saved[2]},
         deadlines={coordinate: saved[3]},
         current=[coordinate],
+        cache=store.cached_bytes,
     )
     catalogue_transfer._drop(store, key, raw)
     state["heads_retired"] = state.get("heads_retired", 0) + 1

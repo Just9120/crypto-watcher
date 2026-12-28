@@ -252,6 +252,7 @@ def append(
     owners: dict[Coordinate, int | None],
     deadlines: dict[Coordinate, int | None],
     current: Iterable[Coordinate] = (),
+    cache: Any = None,
 ) -> int:
     """Publish an entire qualified batch or nothing; caller owns the outer tx.
 
@@ -290,10 +291,11 @@ def append(
             if expected_expiry // 86400000 != bucket:
                 raise ValueError("Record bucket crosses retention day")
             if old is not None:
-                raw = domain_packets.read(db, old[0])
+                raw = domain_packets.read(db, old[0], cache)
+                stored_body, stored_head = record_blocks.read_checked(raw, old[1], coordinate, cache)
                 if (
-                    encode(record_blocks.read(raw, old[1], coordinate)) != encode(value)
-                    or encode(record_blocks.projections(raw)[old[1]][1]) != encode(projected)
+                    encode(stored_body) != encode(value)
+                    or encode(stored_head) != encode(projected)
                     or tuple(old[2:4]) != (owner, expiry)
                 ):
                     raise ValueError("Conflicting immutable catalogue retry")
@@ -332,7 +334,7 @@ def append(
             if coordinate.kind == "event" and owner is not None:
                 bind_affinity(db, owner, coordinate.revision)
         for coordinate in heads:
-            previous = head(db, coordinate.kind, coordinate.identity)
+            previous = head(db, coordinate.kind, coordinate.identity, cache)
             if previous is not None and previous[0].revision > coordinate.revision:
                 raise ValueError("Stale catalogue head revision")
             if previous is not None and previous[0] == coordinate:

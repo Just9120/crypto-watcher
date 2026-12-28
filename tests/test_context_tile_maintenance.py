@@ -141,6 +141,23 @@ def test_due_expiry_cannot_consume_every_slice_before_live_packing(store, monkey
         assert read_context(reopened.db, "instrument", "spot/LIVEUSDT", now)["available_at_ms"] == now
 
 
+def test_due_tiles_share_spare_time_without_exceeding_batch(store):
+    setup(store, 0)
+    state = {}
+    assert tick(store, state)
+    with store.db:
+        for name in ("AAA", "BBB", "CCC"):
+            keys = [save_context(store.db, "instrument", f"spot/{name}USDT", values(i)) for i in range(8)]
+            tiles.publish(store.db, keys)
+    now = BASE + 4 * DAY
+    assert tick(store, state, batch=2, now=now)
+    assert (
+        store.db.execute("SELECT count(*) FROM market_context_tiles WHERE due<=?", (now,)).fetchone()[0] == 1
+    )
+    assert tick(store, state, batch=2, now=now)
+    assert not store.db.execute("SELECT 1 FROM market_context_tiles WHERE due<=?", (now,)).fetchone()
+
+
 def test_minute_aligned_ticker_streams_become_eligible_at_separate_points(store):
     setup(store, 0)
     state = {}
