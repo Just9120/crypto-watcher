@@ -18,6 +18,7 @@ from .config import BASE_TIMEFRAMES, OwnerSettings
 from .detector_config import FAMILIES, effective_parameters
 from .detectors import FORMULAS, UNITS, VERSIONS, Detection, DetectorUnavailable, atr14, evaluate, freshness
 from .history_codec import Codec
+from .priority_ack import admit as admit_priority_ack
 from .sources import Candle
 from .storage import RUNTIME_UPSERT, StateError, Store, encode
 
@@ -29,11 +30,12 @@ TELEGRAM_PRIORITY = TELEGRAM_PENDING + "!:"
 TELEGRAM_ACK_SLO_KEY = "telegram_ack_slo"
 
 
-def track_priority_admission(store: Store, candidate: dict[str, Any]) -> None:
+def track_priority_admission(store: Store, candidate: dict[str, Any], now_ms: int) -> None:
     totals = store.get_runtime(TELEGRAM_ACK_SLO_KEY, {})
     totals["admitted_priority_alerts"] = totals.get("admitted_priority_alerts", 0) + 1
     store.db.execute(RUNTIME_UPSERT, (TELEGRAM_ACK_SLO_KEY, encode(totals)))
     candidate["priority_admission_tracked"] = True
+    admit_priority_ack(store, candidate, now_ms)
 
 
 def telegram_pending_key(candidate: dict[str, Any]) -> str:
@@ -1013,7 +1015,7 @@ class EventEngine:
                     self.history.delete(candidate["pending_key"])
                     candidate["priority"] = True
                     candidate["pending_key"] = telegram_pending_key(candidate)
-                    track_priority_admission(self.store, candidate)
+                    track_priority_admission(self.store, candidate, now_ms)
                 if priority:
                     for field, stamp in (
                         ("priority_close_ms", event["market_observation_ms"]),
@@ -1049,7 +1051,7 @@ class EventEngine:
                 "attempts": [],
             }
             if priority:
-                track_priority_admission(self.store, candidate)
+                track_priority_admission(self.store, candidate, now_ms)
             candidate["pending_key"] = telegram_pending_key(candidate)
             self.history.put("outbox:telegram:" + candidate_id, candidate)
             self.history.put(candidate["pending_key"], telegram_pending_binding(candidate))

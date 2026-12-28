@@ -24,6 +24,8 @@ from .events import (
     telegram_pending_binding,
     telegram_pending_key,
 )
+from .priority_ack import ACK_LIMIT_MS as PRIORITY_ACK_SLO_MS
+from .priority_ack import record as record_priority_ack
 from .storage import RUNTIME_UPSERT, Store, encode
 
 logger = logging.getLogger(__name__)
@@ -31,7 +33,6 @@ AUDIT_QUEUE_SIZE = 20
 SEND_BATCH_SIZE = 20
 NORMAL_SEND_RESERVE = 4
 PRIORITY_RETRY_LOOKAHEAD_MS = 2_000
-PRIORITY_ACK_SLO_MS = 60_000
 TIMEOUT_PHASES = (
     (PoolTimeout, "POOL"),
     (ConnectTimeout, "CONNECT"),
@@ -154,6 +155,7 @@ class TelegramDelivery:
             if late:
                 totals["last_late_ack"] = acknowledgement
             self.store.db.execute(RUNTIME_UPSERT, (TELEGRAM_ACK_SLO_KEY, encode(totals)))
+            record_priority_ack(self.store, candidate, close_ms, ack_ms)
         self.finish(candidate, state, ack_ms)
         self.store.db.execute(RUNTIME_UPSERT, ("telegram_delivery", encode(status)))
 

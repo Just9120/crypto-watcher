@@ -120,3 +120,47 @@ def test_orphaned_attempt_is_never_overwritten_when_status_update_was_lost(tmp_p
         observer.baseline_boundary(tmp_path, current, SOURCE)
     assert path.read_bytes() == original
     assert current["last_baseline_attempt"]["file"] == "baseline-attempt-0002.json"
+
+
+def test_final_verdict_blocks_missing_evidence_even_when_probes_finished():
+    compared = {"state": "OBSERVED_24H", "runtime_resource_delta": {"state": "MEASURED"}}
+    summary = observer.summarize(compared, {}, {}, {})
+    assert summary["acceptance"]["state"] == "FAIL"
+    assert set(summary["acceptance"]["reasons"]) == {
+        "PRIORITY_ACK_WINDOW_UNPROVEN_OR_FAILED",
+        "PHYSICAL_INVENTORY_UNPROVEN",
+        "MAINTENANCE_DEPLOY_ROLLBACK_RESTORE_PEAK_UNPROVEN_OR_INSUFFICIENT",
+        "NET_GROWTH_OR_RETENTION_FORECAST_UNPROVEN",
+        "NEIGHBOR_RESOURCE_EVIDENCE_INVALID_OR_OOM",
+    }
+
+
+def test_final_verdict_requires_operator_review_after_all_automatic_evidence():
+    cgroup = {
+        "instance": 1,
+        "populated": True,
+        "cpu_usage_usec": 10,
+        "memory_current_bytes": 80,
+        "memory_oom_kills": 0,
+        "io": {},
+    }
+    boundary = {
+        "storage": {"budget_bytes": 35_000_000_000},
+        "storage_inventory": {"state": "MEASURED", "volumes": {}},
+        "storage_peak": {"state": "FITS"},
+        "host_storage": {"neighbors": {"peer": cgroup}},
+    }
+    compared = {
+        "state": "OBSERVED_24H",
+        "runtime_resource_delta": {"state": "MEASURED"},
+        "priority_ack_window": {"state": "PASS"},
+        "net_growth_after_cleanup": {
+            "state": "MEASURED",
+            "projected_working_bytes_at_configured_retention": 15_000_000_000,
+        },
+    }
+    result = observer.summarize(compared, boundary, boundary, {})
+    assert result["acceptance"] == {"state": "OPERATOR_REVIEW_REQUIRED", "reasons": []}
+    interrupted = observer.summarize(compared, boundary, boundary, {"interrupted_samples": 1})
+    assert interrupted["acceptance"]["state"] == "FAIL"
+    assert interrupted["net_growth_after_cleanup"]["state"] == "UNMEASURED"

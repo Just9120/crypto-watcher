@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 from collections.abc import Generator
 from typing import Any
 
-from . import runtime_resources
+from . import priority_ack, runtime_resources
 from .backup_space import measure as measure_backup_space
 from .config import (
     CLOSED_CANDLE_GRACE_MS,
@@ -82,6 +82,9 @@ def boundary_blockers(value: dict[str, Any]) -> list[str]:
         and value.get("runtime_ledger", {}).get("shared_records", {}).get("state") != "MEASURED"
     ):
         reasons.append("BOUNDARY_SHARED_RECORD_LEDGER_INCOMPLETE")
+    accounting = value.get("physical_page_accounting")
+    if accounting is not None and accounting.get("state") != "MEASURED":
+        reasons.append("BOUNDARY_DATABASE_PAGE_ACCOUNTING_INCOMPLETE")
     if not re.fullmatch(r"[0-9a-f]{40}", value.get("source_revision", "")):
         reasons.append("BOUNDARY_SOURCE_UNSET")
     generation = value.get("history_generation") or {}
@@ -925,6 +928,35 @@ def explain_forecast(value: dict[str, Any], ledger: dict[str, Any]) -> dict[str,
     }
 
 
+def page_accounting(storage: dict[str, Any], measured: dict[str, Any]) -> dict[str, Any]:
+    if measured.get("state") != "PASS":
+        return {"state": "UNMEASURED"}
+    allocated = storage["allocated_database_bytes"]
+    free = storage["freelist_bytes"]
+    tables = sum(
+        size for name, size in measured["tables"].items() if name not in ("sqlite_schema", "sqlite_master")
+    )
+    indexes = measured["total_index_bytes"]
+    other = allocated - tables - indexes - free
+    if other < 0:
+        return {"state": "INCONSISTENT", "unreconciled_bytes": other}
+    files = storage["files"]
+    return {
+        "state": "MEASURED",
+        "table_pages_bytes": tables,
+        "index_pages_bytes": indexes,
+        "freelist_bytes": free,
+        "other_database_pages_bytes": other,
+        "sqlite_snapshot_database_bytes": allocated,
+        "database_file_bytes": files["database"],
+        "snapshot_minus_database_file_bytes": allocated - files["database"],
+        "wal_bytes": files["wal"],
+        "shm_bytes": files["shm"],
+        "rollback_journal_bytes": files["rollback_journal"],
+        "working_file_bytes": sum(files.values()),
+    }
+
+
 def snapshot(store: Store, *, deep: bool = False, cohorts: bool = False) -> dict[str, Any]:
     if not store.readonly:
         raise ValueError("Capacity probe requires a dedicated readonly Store")
@@ -945,6 +977,13 @@ def snapshot(store: Store, *, deep: bool = False, cohorts: bool = False) -> dict
         storage = report(store)
         backup_space = measure_backup_space(store.path, storage)
         blockers = stable_reason(store)
+        at_ms = int(time.time() * 1000)
+        priority_window = priority_ack.snapshot(store, at_ms, deep=deep)
+        recent_ack = priority_window.get("recent", {})
+        if priority_window["started_ms"] is None or recent_ack.get("state") == "UNMEASURED":
+            blockers.append("PRIORITY_ACK_EVIDENCE_UNAVAILABLE")
+        elif recent_ack.get("state") == "FAIL":
+            blockers.append("PRIORITY_ACK_DEADLINE_MISSED")
         if storage["state"] == "BUDGET_EXCEEDED":
             blockers.append("WORKING_SET_BUDGET_EXCEEDED")
         if backup_space.get("current_snapshot", {}).get("state") == "INSUFFICIENT_SPACE":
@@ -975,7 +1014,7 @@ def snapshot(store: Store, *, deep: bool = False, cohorts: bool = False) -> dict
                 store.db.set_progress_handler(None, 0)
         value = {
             "schema": "cryptowatcher.capacity-evidence.v1",
-            "at_ms": int(time.time() * 1000),
+            "at_ms": at_ms,
             "source_revision": os.getenv("SOURCE_REVISION", "UNSET"),
             "history_generation": store.get_runtime("history_generation"),
             "configuration_revision": store.snapshot().revision,
@@ -988,6 +1027,7 @@ def snapshot(store: Store, *, deep: bool = False, cohorts: bool = False) -> dict
                 if key in ("at", "state")
             },
             "telegram_ack_slo": store.get_runtime("telegram_ack_slo", {}),
+            "priority_ack_window": priority_window,
             "stability_blockers": blockers,
             "ingestion": store.get_runtime("ingestion"),
             "repack": store.get_runtime("storage_repack"),
@@ -1011,6 +1051,7 @@ def snapshot(store: Store, *, deep: bool = False, cohorts: bool = False) -> dict
         }
         value["forecast_explanation"] = explain_forecast(storage, value["runtime_ledger"])
         if deep:
+            value["physical_page_accounting"] = page_accounting(storage, value["physical_snapshot"])
             missing = boundary_blockers(value)
             value["boundary_validation"] = {"state": "FAIL" if missing else "PASS", "reasons": missing}
             value["stability_blockers"].extend(missing)
@@ -1071,6 +1112,12 @@ def interval(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
         and complete
     )
     b, a = before["storage"], after["storage"]
+    start_ms = priority_ack.start_of_window(before["at_ms"])
+    ack_window = priority_ack.window(
+        after.get("priority_ack_window", {}), start_ms, start_ms + priority_ack.DAY_MS
+    )
+    if not (compatible and same_config and same_source and same_instance):
+        ack_window["state"] = "UNMEASURED"
     result: dict[str, Any] = {
         "state": "OBSERVED_24H" if full_day else "PARTIAL_OR_UNSTABLE",
         "seconds": seconds,
@@ -1092,6 +1139,7 @@ def interval(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
         if same_instance and same_source
         else {"state": "UNMEASURED", "reason": "RUNTIME_IDENTITY_CHANGED"},
         "analytics_flows": {},
+        "priority_ack_window": ack_window,
         "limitations": [
             "Boundary stability alone cannot prove stability between samples; inspect observation log",
             "WAL size is checkpoint-sensitive; DB and journals measured separately",
@@ -1147,6 +1195,37 @@ def interval(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
         for k in after.get("retention_totals", {})
         if k not in ("at_ms", "last_transaction_work_seconds")
     }
+    old_pages = before.get("physical_page_accounting", {})
+    new_pages = after.get("physical_page_accounting", {})
+    comparable_cleanup = (
+        full_day
+        and bool(b.get("scope_key"))
+        and b.get("scope_key") == a.get("scope_key")
+        and old_pages.get("state") == new_pages.get("state") == "MEASURED"
+        and bool(before.get("retention_totals"))
+        and before["at_ms"] <= (after.get("retention_totals") or {}).get("at_ms", 0) <= after["at_ms"]
+        and not any(v < 0 for v in result["cleanup_changes"].values())
+    )
+    result["net_growth_after_cleanup"] = {"state": "UNMEASURED"}
+    if comparable_cleanup:
+        fields = (
+            "table_pages_bytes",
+            "index_pages_bytes",
+            "freelist_bytes",
+            "other_database_pages_bytes",
+            "database_file_bytes",
+            "wal_bytes",
+            "shm_bytes",
+            "rollback_journal_bytes",
+            "working_file_bytes",
+        )
+        result["net_growth_after_cleanup"] = {
+            "state": "MEASURED",
+            "byte_deltas": {field: new_pages[field] - old_pages[field] for field in fields},
+            "working_bytes_per_day": result["working_net_bytes"] / seconds * 86400,
+            "projected_working_bytes_at_configured_retention": a.get("projected_working_bytes"),
+            "forecast_kind": a.get("forecast_kind"),
+        }
     if (
         before.get("runtime_ledger", {}).get("state")
         == after.get("runtime_ledger", {}).get("state")

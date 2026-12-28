@@ -345,10 +345,12 @@ python scripts/rehearse_retention.py --database PATH_TO_NEW_DISPOSABLE_DB
 разовые snapshot scans: runtime ledger50s, prospective cohorts60s, physical dbstat10s,
 quality count5s; timeout дает PARTIAL/UNSET, не нулевой размер. Sequential rowid
 используется только внутри read snapshot, не как persistent cursor. Logical payload/
-key bytes не являются физическими страницами. DB file уже включает indexes/free
-pages; total=DB+WAL+SHM+journal. Табличные/index snapshots показывают разложение
-внутри DB, не прибавляются повторно. Snapshot SQL согласован; размеры files снимаются
-отдельно по времени, writer может продвинуть WAL во время deep probe.
+key bytes не являются физическими страницами. Файл БД уже включает индексы и свободные страницы. Рабочий total складывается из DB,
+WAL, SHM и rollback journal. `physical_page_accounting` согласует table, index, freelist
+и прочие страницы внутри SQLite snapshot. Разница между этим образом БД и файлом
+на диске показана отдельно, поскольку WAL может содержать ещё не перенесённые страницы
+или ожидаемое усечение файла. Прибавляются только сами sidecars. Размеры файлов и
+host blocks снимаются отдельно от SQL snapshot при живом writer.
 
 `forecast_explanation` раскладывает текущую episode/member модель, выделяя
 actual working files, free pages, sidecars и page overhead без повторного добавления
@@ -371,6 +373,10 @@ raw и свободные байты до capture и при наличии об�
 Общие источники72h; только реально использованные
 inputs имеют30d detail leases. При недостаточном usage window forecast консервативно
 предполагает все inputs использованными; никто не сокращает данные ради оценки.
+`net_growth_after_cleanup` требует сопоставимые точные source/config/generation,
+две согласованные инвентаризации страниц и свежую уборку с монотонными счётчиками.
+Отчёт показывает signed delta по страницам и файлам, темп в байтах за сутки и отдельную
+модельную оценку при настроенных TTL. Один снимок допускает только инвентаризацию.
 
 После prolonged downtime сначала архивируются overdue details пакетами. Episode
 membership/origin и shared numeric result не удаляются, пока не обработан последний
@@ -451,8 +457,9 @@ WAITING_STABLE unit после readback, сохранить его records, за
 не продолжать; gates stability/12h wait/24h observation остаются прежними.
 
 Для24h используется reviewed `scripts/observe_capacity.py`, также включенный в image
-как `/app/operator/observe_capacity.py`. После PASS CD operator копирует его из
-точного running artifact, проверяет SHA256 против merged source и запускает один
+как `/app/operator/observe_capacity.py`. После PASS CD operator извлекает этот файл
+и соседний `/app/operator/storage_inventory.py` из точного running artifact, сверяет SHA-256 обоих
+с merged source и запускает один
 transient unit `cryptowatcher-capacity-*` на установленном target. Никаких producer/
 Telegram/config writes. Metadata — отдельная root-owned0700 папка
 `/opt/crypto_watcher/observations/capacity-*`, файлы0600; они не входят в рабочую БД.
@@ -471,7 +478,17 @@ outcome horizons сами по себе не являются backfill и не �
 свечи или горизонта виден в `max_completed_due_lag_ms`, а максимальное
 фактическое ожидание — в `max_completed_service_lag_ms`. Observer блокирует
 окно по timestamp фактического нарушения. Telegram ACK отсчитывается от
-закрытия сигнальной свечи.
+закрытия сигнальной свечи. Каждая действительно допущенная приоритетная доставка
+попадает в минутную когорту ровно один раз, при admission или повышении обычной
+доставки до priority. Терминальная ошибка, истечение pending и неизвестный ACK
+остаются в знаменателе. Ретрай и последующий restart не создают новый admission.
+ACK другого окна и старой неподтверждённой записи не увеличивает числитель.
+`priority_ack_window` берёт ровно сутки от первой границы минуты после baseline,
+снимает финал после 60-секундного запаса и показывает admitted, on-time, late,
+без ACK, ошибки часов и максимальный фактический lag. Нулевая когорта и пропуски
+evidence оставляют AC-07-08 открытым. Для settle короткий sample проверяет зрелые
+минуты и заканчивает 30-минутное окно после истечения срока ACK для последней минуты.
+Пробел более 10 минут либо обратный ход часов прерывает чистый интервал.
 Закрытый пропуск outcome в обычном минимальном хвосте live recovery повышает
 приоритет существующей задачи по этому потоку. Это сохраняет общий REST
 лимитер и dedup. Исторические страницы и диапазоны за пределами хвоста
@@ -502,8 +519,10 @@ recv и остаётся видимой для scope/readiness. Первое ч�
 смены после подтверждения свечи. Прерванное применение нового scope и явное
 изменение настроек сверяются сразу.
 Время завершения bootstrap/repack фиксируется как observed, не выдуманный exact end.
-Ожидание ограничено12h; затем WAIT_LIMIT_REACHED с причинами. После baseline —24h,
-deep scans только на baseline/final. Обычные samples не обходят runtime/quality/indexes.
+Ожидание ограничено12h; затем WAIT_LIMIT_REACHED с причинами. После baseline —24h
+плюс выравнивание до минуты и срок ACK. Deep scans только на baseline/final.
+Обычные samples не обходят runtime/quality/indexes и не сканируют директории.
+Они проверяют доступность каждого заявленного тома и состояние соседних cgroups.
 Каждый sample содержит app cgroup v2 CPU/memory/I/O, доступную память и pressure
 на хосте, текущее место копии и последнее состояние Telegram. Final сравнивает
 монотонные счётчики одного runtime и сохраняет пиковые значения и минимумы в
@@ -528,6 +547,82 @@ readonly. Для ручного deep probe внутри контейнера п�
 среды при запуске процесса. `/tmp` контейнера ограничен 16 МиБ. Неполный индекс на зрелой базе,
 неподтверждённая численность, отсутствующий origin и исчерпание времени оставляют
 boundary отклонённым. Сроки, ресурсы probe и обычный интервал проб сохранены.
+
+### Физический учёт и пиковое место
+
+Подготовь один проверенный root-owned JSON с правами0600, отдельно от source и
+observation folder. Значения относятся к точному target. Пути идут к фактическим
+объектам без symlink roots и без перекрытия разных категорий. Проверь фактический
+лог-driver, активные и ротированные логи приложения и каталог Docker. Добавь базы
+снимков настроек рядом с SQLite, их sidecars и private recovery, если они есть.
+
+| Поле JSON | Содержимое |
+| --- | --- |
+| `database` | Абсолютный путь working DB |
+| `volumes` | По записи `{"path": "/реальный/путь", "neighbor_reserve_bytes": 123}` на файловую систему, включая Docker и том копий. Размер резерва берётся из согласованных ограничений соседей |
+| `paths` | Массивы проверенных путей для каждого из `application_logs`, `backups`, `private_settings`, `temporary`, `experiments`, `release_artifacts`. Пустой массив допустим после сверки отсутствия категории |
+| `neighbors` | Имена соседних служб и их фактические cgroup v2 paths под `/sys/fs/cgroup/`, без значений конфигурации |
+| `phases` | Словарь фаз из таблицы ниже. Каждый компонент задаётся как `{"volume": "имя", "bytes": 123}` на основе измерения или проверенной верхней оценки |
+
+| Фаза | Дополнительные одновременно занимаемые файлы в расчёте |
+| --- | --- |
+| `maintenance` | `raw_copy`, `archive_copy`, `temp_files`, `writer_growth` |
+| `deploy_before_switch` | `artifact_zip`, `bundle_tar`, `image_archive`, `loaded_image`, `raw_copy`, `archive_copy`, `temp_files`, `writer_growth` |
+| `rollback_after_failed_switch` | `staged_database`, `temp_files`, `journals`. Расчёт одновременно сохраняет файлы и копии предыдущей фазы deploy |
+| `restore` | `loaded_image`, `restored_database`, `temp_files`, `journals`. Дополнительно считается restore с сохранением файлов неудачной поставки |
+
+Нулевой компонент требует подтверждения отсутствия новой аллокации. Например,
+переименование на том же томе не создаёт вторую копию, а существующая проверенная
+копия уже учтена в текущем занятом месте. Порог receiver `3 × ZIP + 512 MiB`,
+запас действующего backup режима и резерв соседей проверяются на фактических томах.
+При неизвестных размерах, недостаточном месте или неподтверждённой привязке stop
+до switch. Физический итог исходит из allocated blocks с dedup по device/inode.
+Для hardlink между копией и экспериментом физический объём относится к копии,
+а apparent bytes и число алиасов видны отдельно для каждого пути.
+Residual показывает прочее занятое место, включая соседей и метаданные FS.
+Отдельно сверь shared extents, актуальность bind mounts и текущее свободное место.
+Перед самим обслуживанием используй свежий снимок, даже если ранее расчёт сходился.
+
+Способ очистки предрелизных копий `pre-*` ручной. Receiver сохраняет их после
+поставки и при сбое. Автоматического prune и утверждённого календарного срока
+ротации нет. Владелец отдельно согласует перечень и срок. Удаление допускается
+только по такому поручению после PASS новой поставки, подтверждения backup bindings
+и воспроизводимого восстановления. Последняя проверенная совместимая копия и
+копии, связанные с незавершённым rollback/restore, сохраняются. В расчёте пика
+все имеющиеся файлы считаются существующими до подтверждённой ротации.
+
+При сбое после switch сохрани `deployment.json`, candidate и предыдущие receipts.
+Сверь exact artifact, предыдущий совместимый image, target/mount, пути и SHA-256
+копий, generation и конфигурацию. Восстановление проверяется на отдельном пути с
+full integrity, readback истории и owner settings. Действующий writer и рабочий
+файл меняются только по отдельной reviewed процедуре. Наличие копии или
+вычисленный запас сами по себе не подтверждают rollback на общем томе.
+
+Для одиночного расчёта используй JSON от штатного read-only `capacity` точного
+runtime. Legacy `storage_inventory.py --app` остаётся для старого краткого обзора.
+
+```bash
+python3 "$STORAGE_INVENTORY" --manifest "$INVENTORY" --capacity-json "$CAPACITY_JSON"
+```
+
+После сверки файлов оператора и отсутствия другого активного observer оператор
+запускает согласованный transient unit. `OBS_DIR` — новый абсолютный
+`/opt/crypto_watcher/observations/capacity-*`. `OBSERVER` — абсолютный путь
+извлечённого скрипта рядом с `storage_inventory.py`.
+
+```bash
+systemd-run --unit="cryptowatcher-capacity-$RUN_ID" \
+  --property=RuntimeMaxSec=37h --property=CPUQuota=25% --property=MemoryMax=256M \
+  /usr/bin/python3 "$OBSERVER" --directory "$OBS_DIR" --expected-source "$MERGED_SHA" \
+  --inventory-manifest "$INVENTORY" --inventory-sha256 "$INVENTORY_SHA256"
+systemctl show "cryptowatcher-capacity-$RUN_ID" -p ActiveState -p SubState -p ExecMainStatus
+```
+
+`result.json` содержит ACK, измеренный прирост, прогноз TTL, input inventory,
+пики всех фаз, минимум sampled free и соседние cgroup evidence. `FAIL` оставляет
+приёмку открытой. `OPERATOR_REVIEW_REQUIRED` означает, что автоматические условия
+наблюдения сработали. Подтверди health и штатные операции соседей в сопоставимом
+окне, а также отдельный результат rehearsal rollback/restore.
 
 Status/каждый sample/baseline/final/result сохраняются atomically. Restart host observer
 продолжает ту же baseline; source change завершает наблюдение как invalidated/failure.

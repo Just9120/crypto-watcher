@@ -595,8 +595,14 @@ async def test_ack_deadline_uses_candle_close_and_survives_retry_reopen(state, l
     from contextlib import closing
 
     from cryptowatcher.diagnostics import snapshot
+    from cryptowatcher.priority_ack import MINUTE_MS, initialize
+    from cryptowatcher.priority_ack import snapshot as ack_snapshot
+    from cryptowatcher.priority_ack import window as ack_window
     from cryptowatcher.telegram_views import diagnostic_summary
 
+    start = NOW // MINUTE_MS * MINUTE_MS
+    with state.db:
+        initialize(state, start)
     engine = EventEngine(state, selected("composite"), watchlist_priority=lambda now: ("spot/BTCUSDT",))
     engine.observe("spot/BTCUSDT/1m", window(), 1e6, 0.01, NOW + 3000, live=True)
     queued = candidate(engine.history)
@@ -652,6 +658,14 @@ async def test_ack_deadline_uses_candle_close_and_survives_retry_reopen(state, l
         if lag > 60_000:
             assert slo["last_late_ack"] == {**saved["ack_slo"], "delivery_id": queued["delivery_id"]}
         assert ("срок нарушен" in diagnostic_summary(diagnostics)) == (lag > 60_000)
+        end = start + 3 * MINUTE_MS
+        evidence = ack_snapshot(reader, end + MINUTE_MS, deep=True)
+        measured = ack_window(evidence, start, end)
+        assert measured["state"] == "FAIL"  # An expired priority admission remains in the denominator.
+        assert measured["admitted"] == 2 and measured["without_ack"] == 1
+        assert measured["on_time"] == int(lag <= 60_000)
+        assert measured["late"] == int(lag > 60_000)
+        assert measured["max_lag_ms"] == lag
 
 
 @pytest.mark.parametrize("legacy", [False, True])
