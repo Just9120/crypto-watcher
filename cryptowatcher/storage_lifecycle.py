@@ -34,6 +34,7 @@ TERMINAL_DELIVERY = frozenset(
         "DIGEST_PREFERENCE_CHANGED",
         "SUPERSEDED_PERIOD",
         "CANCELED_AFTER_FAILED_ATTEMPT",
+        "UNKNOWN",
     )
 )
 

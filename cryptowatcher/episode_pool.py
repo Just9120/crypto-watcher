@@ -35,6 +35,17 @@ class EpisodePool:
             COMMIT;
         """)
 
+    def refresh_waiting_priority(self) -> None:
+        # Re-rank only the bounded waiting queue. Existing selections and
+        # their frozen priority/obligations survive pin changes.
+        pinned = self.store.snapshot().settings.instruments()
+        parameters = ",".join("?" for _ in pinned) or "NULL"
+        priority = f"COALESCE(instrument IN ({parameters}),0)"
+        self.store.db.execute(
+            f"UPDATE episode_pool SET priority={priority} WHERE state='WAITING' AND priority<>{priority}",
+            (*pinned, *pinned),
+        )
+
     def offer(self, event: dict[str, Any]) -> None:
         if not event["live"] or event.get("outcome_unit") != "EPISODE":
             return
@@ -60,11 +71,15 @@ class EpisodePool:
         instrument = f"{event['market_type']}/{event['symbol']}"
         priority = int(instrument in self.store.snapshot().settings.instruments())
         rank = (priority, event["strength"], -reference)
-        waiting = self.store.db.execute(
+        tail = (
             "SELECT episode_id,priority,strength,reference_ms FROM episode_pool WHERE state='WAITING' "
             "ORDER BY priority DESC,strength DESC,reference_ms,episode_id LIMIT 1 OFFSET 127"
-        ).fetchone()
+        )
+        waiting = self.store.db.execute(tail).fetchone()
         if waiting:
+            self.refresh_waiting_priority()
+            waiting = self.store.db.execute(tail).fetchone()
+            assert waiting is not None
             if rank <= (waiting[1], waiting[2], -waiting[3]):
                 return
             self.store.db.execute("DELETE FROM episode_pool WHERE episode_id=?", (waiting[0],))
@@ -106,7 +121,7 @@ class EpisodePool:
             )
         }
 
-    def advance(self, now: int) -> None:
+    def advance(self, now: int) -> bool:
         db = self.store.db
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -122,6 +137,7 @@ class EpisodePool:
             ).fetchall()
             active: Counter[str] = Counter()
             manual = 0
+            membership_changed = False
             for episode_id, instrument, priority, jobs, expiry in slots:
                 episode = self.history.metadata("episode-head:" + episode_id)
                 finished = (episode is None or episode["state"] != "ACTIVE") and all(
@@ -130,12 +146,14 @@ class EpisodePool:
                 )
                 if expiry <= now or finished:
                     db.execute("UPDATE episode_pool SET state='FINISHED' WHERE episode_id=?", (episode_id,))
+                    membership_changed = True
                     continue
                 active[instrument.split("/", 1)[0]] += 1
                 manual += priority
             available = self.capacity - sum(active.values())
             if available <= 0:
-                return
+                return membership_changed
+            self.refresh_waiting_priority()
             # Pre-cutover work consumes the same horizon budget until it drains.
             prefix = PREFIX + "outcome-pending:"
             queued = db.execute(
@@ -180,6 +198,7 @@ class EpisodePool:
                 admitted += 1
             if admitted:
                 self.history.put(SELECTION_COUNTER, self.history.get(SELECTION_COUNTER, 0) + admitted)
+            return membership_changed or admitted > 0
 
 
 def selection(history: History, event: dict[str, Any]) -> dict[str, Any] | None:

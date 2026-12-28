@@ -87,6 +87,71 @@ def test_outcome_discards_an_old_sample_that_never_represented_the_service_max(s
     assert store.get_runtime("analytics_progress:outcome")["slowest_completion"] == sample
 
 
+def test_new_pin_survives_full_waiting_queue_and_does_not_cancel_selected_work(store):
+    bounded(store)
+    snapshot = store.snapshot()
+    store.update(
+        snapshot.revision,
+        snapshot.settings.changed(active_detectors=("price",), outcome_horizons=(5,)),
+    )
+    clock = [NOW - 10 * MINUTE]
+    store.clock_ms = lambda: clock[0]
+    worker = OutcomeWorker(store, replay_admission=False)
+    pool = EpisodePool(worker, capacity=1)
+    observed = {}
+
+    def admit(event):
+        pool.offer(event)
+        observed[f"{event['market_type']}/{event['symbol']}"] = event
+
+    engine = EventEngine(store, on_event=admit, retain_enrichment=pool.selected)
+
+    def offer(instrument, price):
+        engine.observe(instrument + "/1m", window(clock[0], close=price), 2e6, 0.01, clock[0], live=True)
+        return observed[instrument]
+
+    active = offer("linear/ACTIVEUSDT", 106)
+    assert pool.advance(clock[0])
+    ((_, job),) = worker.history.items("outcome-job:")
+    clock[0] = NOW
+    engine.tick(NOW)
+    pin = "spot/FUTUREPINUSDT"
+    waiting = offer(pin, 103)
+    for index in range(127):
+        offer(f"spot/OTHER{index:03}USDT", 105)
+    assert store.db.execute("SELECT COUNT(*) FROM episode_pool WHERE state='WAITING'").fetchone()[0] == 128
+    current = store.snapshot()
+    store.update(current.revision, current.settings.changed(watchlist=(pin,)))
+    # This offer arrives after the pin but before the next outcome-work tick.
+    offer("spot/STRONGUSDT", 109)
+    assert selection(worker.history, waiting)["state"] == "WAITING"
+    assert (
+        store.db.execute(
+            "SELECT priority FROM episode_pool WHERE episode_id=?", (waiting["episode_id"],)
+        ).fetchone()[0]
+        == 1
+    )
+    assert not pool.advance(NOW)
+    assert pool.selected(active["episode_id"])
+    assert worker.history.get("outcome-job:" + job["outcome_id"]) == job
+    Sources(store).put(
+        job["stream"],
+        [
+            Candle.parse([t, 106, 108, 105, 107, 1, 400], "1m", "rest", NOW, NOW)
+            for t in range(active["reference_time_ms"], job["due_ms"], MINUTE)
+        ],
+        recovery=True,
+    )
+    worker.work(NOW)
+    assert pool.advance(NOW)
+    assert selection(worker.history, active)["state"] == "FINISHED"
+    assert selection(worker.history, waiting) == {
+        "state": "SELECTED",
+        "selected_ms": NOW,
+        "reason": "WATCHLIST_PRIORITY",
+    }
+
+
 async def test_full_pool_keeps_global_delivery_origin_and_historical_retry(store, infrastructure):
     bounded(store)
     settings = store.snapshot()

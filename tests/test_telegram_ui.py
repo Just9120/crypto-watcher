@@ -1,5 +1,6 @@
 import json
 from contextlib import closing
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -21,6 +22,21 @@ from cryptowatcher.telegram_views import (
 )
 
 from .conftest import update
+
+
+def callback_button(request, prefix):
+    shown = (
+        request.callback_query.edit_message_text
+        if request.callback_query
+        else request.effective_message.reply_text
+    )
+    markup = shown.call_args.kwargs["reply_markup"]
+    return next(
+        item.callback_data
+        for row in markup.inline_keyboard
+        for item in row
+        if (item.callback_data or "").startswith(prefix)
+    )
 
 
 @pytest.fixture
@@ -83,10 +99,52 @@ async def test_legacy_manual_button_opens_parameter_groups_and_cancel_is_availab
     await deck.handle(request, None)
     markup = request.effective_message.reply_text.call_args.kwargs["reply_markup"]
     assert any(b.callback_data == "ui:parameter_group:price" for row in markup.inline_keyboard for b in row)
-    await deck.handle(update(callback="ui:field:price_1m"), None)
+    prompt = update(callback="ui:field:price_1m")
+    await deck.handle(prompt, None)
     assert deck.store.get_runtime(INPUT)
-    await deck.handle(update(callback="ui:cancel"), None)
+    await deck.handle(update(callback=callback_button(prompt, "ui:cancel:")), None)
     assert not deck.store.get_runtime(INPUT)
+
+
+@pytest.mark.parametrize("mode", ["unknown", "empty", "auto", "manual", "mixed"])
+async def test_watchlist_status_and_list_share_the_known_composition(infrastructure, store, mode):
+    from cryptowatcher.ingestion import BybitRadar
+    from cryptowatcher.watchlist import Candidate
+
+    from .test_events import NOW
+    from .test_watchlist import populate
+
+    radar = BybitRadar(store)
+    pins = ("spot/BTCUSDT", "linear/BTCUSDT") if mode in ("manual", "mixed") else ()
+    auto = "spot/LINKUSDT" if mode in ("auto", "mixed") else None
+    radar.instruments = populate([*pins, *([auto] if auto else [])])
+    radar.server_now = lambda: 0 if mode == "unknown" else NOW + 20_000
+    radar.snapshot = AsyncMock(return_value=RadarResult({}, {}, 0))
+    if auto:
+        radar.watchlist.selected = (Candidate(auto, "fixture", NOW, NOW + 300_000, NOW + 600_000, 2, 5, 4),)
+    owner = store.snapshot()
+    store.update(owner.revision, owner.settings.changed(watchlist=pins, custom_pairs=()))
+    try:
+        controller = Controller(infrastructure, store, radar)
+        count = int(bool(auto)) + int(bool(pins))
+        for command in ("/status", "/watchlist"):
+            request = update(command)
+            await controller.handle(request, None)
+            shown = request.effective_message.reply_text.call_args.args[0]
+            if mode == "unknown":
+                assert "Автосостав пока неизвестен" in shown and "Список пуст" not in shown
+            else:
+                assert f"Мой список · {count}/10 токенов" in shown
+                assert ("Список пуст" in shown) == (mode == "empty" and command == "/watchlist")
+                if command == "/status":
+                    assert f"авто: {int(bool(auto))}" in shown
+                else:
+                    if auto:
+                        assert "LINK · авто" in shown
+                    if pins:
+                        assert "BTC · закреплён · Spot USDT BTCUSDT, USDT Perpetual BTCUSDT" in shown
+    finally:
+        await radar.close()
 
 
 async def test_pending_input_cancel_navigation_and_revision_conflict(deck):
@@ -111,6 +169,57 @@ async def test_pending_input_cancel_navigation_and_revision_conflict(deck):
     await deck.handle(request, None)
     assert deck.store.snapshot() == current and not deck.store.get_runtime(INPUT)
     assert "изменились" in request.effective_message.reply_text.call_args.args[0]
+
+
+async def test_two_private_dialogs_survive_reopen_and_stale_cancels_cannot_touch_new_input(deck):
+    primary = deck.store.owner_id
+    extra = primary + 1
+    infrastructure = replace(deck.infrastructure, additional_owner_id=extra)
+    deck.infrastructure = infrastructure
+
+    def message(text="", *, callback=None, chat=primary):
+        request = update(text, callback=callback)
+        request.effective_user.id = request.effective_chat.id = chat
+        return request
+
+    before = deck.store.snapshot()
+    deck.store.put_runtime("ui:v1:input", {"kind": "field", "field": "price_1m", "revision": before.revision})
+    deck.store.put_runtime("pending_action", "set")
+    await deck.handle(message("4", chat=extra), None)
+    assert deck.store.snapshot() == before
+    original = message(callback="ui:field:price_1m")
+    await deck.handle(original, None)
+    old_cancel = callback_button(original, "ui:cancel:")
+    other = message(callback="ui:field:price_3m", chat=extra)
+    await deck.handle(other, None)
+    foreign_cancel = message(callback=old_cancel, chat=extra)
+    await deck.handle(foreign_cancel, None)
+    assert "устарела" in foreign_cancel.effective_message.reply_text.call_args.args[0]
+    await deck.handle(message(callback="ui:field:price_5m"), None)
+
+    with closing(Store(deck.store.path, primary)) as reopened:
+        same = Controller(infrastructure, reopened, deck.market)
+        assert same.store.snapshot() == before
+        await same.handle(message(callback=old_cancel), None)
+        await same.handle(message(callback="ui:cancel"), None)
+        assert same.ui.dialog(message())["field"] == "price_5m"
+        button = message(callback=callback_button(other, "ui:cancel:"), chat=extra)
+        await same.handle(button, None)
+        text_cancel = message("назад")
+        await same.handle(text_cancel, None)
+        assert (
+            button.callback_query.edit_message_text.call_args.args[0]
+            == text_cancel.effective_message.reply_text.call_args.args[0]
+        )
+        assert not same.store.get_runtime(INPUT)
+        await same.handle(message(callback="ui:field:price_1m"), None)
+        await same.handle(message(callback="ui:field:price_3m", chat=extra), None)
+        await same.handle(message("3.25", chat=extra), None)
+        changed = same.store.snapshot()
+        await same.handle(message("6.25"), None)
+        assert same.store.snapshot() == changed
+        assert dict(changed.settings.detector_parameters)["price_3m"] == 3.25
+        assert not same.store.get_runtime(INPUT)
 
 
 async def test_per_tf_edit_and_explicit_all_tf_scope(deck):
@@ -149,11 +258,15 @@ async def test_profile_preview_restore_and_stale_apply_do_not_lose_custom(deck):
 
 async def test_typed_list_dialog_does_not_change_market_or_resurrect_after_cancel(deck):
     before = deck.store.snapshot()
-    await deck.handle(update(callback="ui:input:add:linear"), None)
+    prompt = update("/addcoin")
+    await deck.handle(prompt, None)
+    await deck.handle(update(callback=callback_button(prompt, "ui:input:add:linear:")), None)
     await deck.handle(update("BTC,spot/ETH"), None)
     assert deck.store.snapshot().settings.instruments() == ("linear/BTCUSDT", "spot/ETHUSDT")
     assert deck.store.snapshot().settings.bybit_category == before.settings.bybit_category
-    await deck.handle(update(callback="ui:input:remove:linear"), None)
+    prompt = update("/removecoin")
+    await deck.handle(prompt, None)
+    await deck.handle(update(callback=callback_button(prompt, "ui:input:remove:linear:")), None)
     await deck.handle(update("отмена"), None)
     await deck.handle(update("BTC"), None)
     assert len(deck.store.snapshot().settings.instruments()) == 2
@@ -348,7 +461,7 @@ def test_diagnostics_distinguish_actual_forecast_optional_and_unknown(deck):
     text = source_summary(
         SimpleNamespace(revision=4, settings=empty), {"active_streams": 1104, "at": 1000}, 1002
     )
-    assert "Список пуст" in text and "1 104" in text and "не подтверждено" in text
+    assert "Ручных закреплений нет" in text and "1 104" in text and "не подтверждено" in text
 
 
 async def test_inline_panel_edits_are_quiet_and_missing_old_message_falls_back(deck):
@@ -409,7 +522,7 @@ async def test_all_visible_readonly_panels_have_working_callbacks_and_bounded_da
                         not data
                         or data in seen
                         or data.startswith(mutating)
-                        or data.startswith(("ui:statsfile:", "ui:stats:"))
+                        or data.startswith(("ui:statsfile:", "ui:stats:", "ui:input:", "ui:cancel:"))
                     ):
                         continue
                     assert len(data.encode()) <= 64
@@ -676,7 +789,7 @@ async def test_domain_detector_buttons_are_revision_safe_and_independent_from_le
         await deck.handle(request, None)
         assert deck.store.snapshot() == saved
         assert "Действие не выполнено" in request.effective_message.reply_text.call_args.args[0]
-    await deck.handle(update(callback="detector:composite:off"), None)
+    await deck.handle(update(callback=f"detector:composite:off:{saved.revision}"), None)
     notification = deck.store.snapshot()
     assert notification.settings.alert_detectors == ()
     assert notification.settings.active_detectors == saved.settings.active_detectors

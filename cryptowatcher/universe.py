@@ -27,6 +27,10 @@ class Instrument:
 def classify(market: str, row: dict[str, Any]) -> tuple[Instrument | None, str]:
     if market not in CRYPTO_TYPES:
         return None, "unsupported_market"
+    if row.get("category", market) != market:
+        return None, "metadata_category_mismatch"
+    if market == "spot" and (row.get("contractType") or row.get("settleCoin")):
+        return None, "not_spot_instrument"
     if row.get("status") != "Trading":
         return None, "not_trading"
     if row.get("quoteCoin") != "USDT":
@@ -57,6 +61,15 @@ def classify(market: str, row: dict[str, Any]) -> tuple[Instrument | None, str]:
     return Instrument(key, market, symbol, base, tick, row), "eligible"
 
 
+def market_result(response: dict[str, Any], market: str, error: str) -> dict[str, Any]:
+    result = response.get("result")
+    if not isinstance(result, dict) or not isinstance(result.get("list"), list):
+        raise MarketError(error)
+    if result.get("category", market) != market:
+        raise MarketError("response_category_mismatch")
+    return result
+
+
 async def discover(adapter: BybitREST, market: str) -> tuple[dict[str, Instrument], dict[str, str]]:
     instruments: dict[str, Instrument] = {}
     quarantine: dict[str, str] = {}
@@ -69,9 +82,7 @@ async def discover(adapter: BybitREST, market: str) -> tuple[dict[str, Instrumen
             if cursor:
                 params["cursor"] = cursor
         response = await adapter._get("/v5/market/instruments-info", params)
-        result = response.get("result")
-        if not isinstance(result, dict) or not isinstance(result.get("list"), list):
-            raise MarketError("invalid_metadata_response")
+        result = market_result(response, market, "invalid_metadata_response")
         for row in result["list"]:
             if not isinstance(row, dict) or not isinstance(row.get("symbol"), str):
                 raise MarketError("invalid_metadata_record")

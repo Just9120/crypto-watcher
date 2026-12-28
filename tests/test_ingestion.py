@@ -1254,7 +1254,7 @@ async def test_planned_rotation_keeps_active_topics_until_replacement_ack(store,
 
 
 @pytest.mark.parametrize("short_history", [False, True])
-async def test_reactivation_prepares_closed_windows_before_activating_and_preserves_live_ws(
+async def test_fast_reactivation_subscribes_before_rest_and_preserves_live_confirmation(
     store, monkeypatch, short_history
 ):
     from cryptowatcher.market_storage import enable
@@ -1293,21 +1293,26 @@ async def test_reactivation_prepares_closed_windows_before_activating_and_preser
         followed.add(key)
         radar._get = AsyncMock(side_effect=MarketError("temporary_fixture_failure"))
         await radar.reconcile(settings)
-        radar._get.assert_awaited_once()
-        assert radar._scope_deferred and radar.scope_synced()
-        assert radar.streams == old_streams
+        radar._get.assert_not_awaited()
+        fast = {f"{key}/1m", f"{key}/3m"}
+        assert radar.scope_synced() and not radar._scope_deferred
+        assert radar.streams == old_streams | fast
         assert radar._sessions["linear:0"] is old_task
-        assert not radar._pending and not radar.sources.windows
+        assert radar._subscription_ready("linear:auto:0")
+        assert {stream: v[0] for stream, v in radar._pending.items()} == dict.fromkeys(fast, 0)
+        with pytest.raises(MarketError, match="temporary_fixture_failure"):
+            await radar.backfill(f"{key}/1m")
+        assert radar._sessions["linear:0"] is old_task and radar._subscription_ready("linear:auto:0")
 
         async def rest(path, params):
-            assert radar.streams == old_streams
+            assert radar.streams == old_streams | fast
             assert radar._sessions["linear:0"] is old_task
-            assert not radar._pending
             count = 3 if short_history and params["interval"] == "3" else params["limit"]
             return {"time": NOW + 12_000, "result": {"list": history(params["interval"] + "m", count)}}
 
         radar._get = AsyncMock(side_effect=rest)
-        await radar.reconcile(settings)
+        await radar.backfill(f"{key}/1m")
+        await radar.backfill(f"{key}/3m")
         assert radar._get.await_count == 2
         assert [call.args[1]["limit"] for call in radar._get.await_args_list] == [
             258,
@@ -1320,8 +1325,8 @@ async def test_reactivation_prepares_closed_windows_before_activating_and_preser
             max(radar.sources.windows[f"{key}/{tf}"]) == NOW - int(tf[:-1]) * 60_000 for tf in ("1m", "3m")
         )
         assert not radar.sources.blocked and not radar.sources.live
-        assert radar._history == {f"{key}/1m": previous_gap}
-        assert {stream: v[0] for stream, v in radar._pending.items()} == {f"{key}/1m": 20}
+        assert radar._history[f"{key}/1m"]["state"] == "PENDING"
+        assert {stream: v[0] for stream, v in radar._pending.items()} == dict.fromkeys(fast, 0)
         radar.on_observation.assert_not_called()
 
         start, open_, high, low, close, volume, turnover = history("3m")[0]
@@ -1380,7 +1385,7 @@ async def test_simultaneous_market_and_fast_scope_changes_are_applied_in_bounded
         assert radar._scope_deferred
         assert radar.scope_synced()
         assert "spot/LITUSDT/3m" in radar.streams
-        assert "linear/LITUSDT/3m" not in radar.streams
+        assert "linear/LITUSDT/3m" in radar.streams
         assert "linear/RUNEUSDT/5m" not in radar.streams
         assert radar._sessions["linear:0"] is not before["linear:0"]
         assert radar._sessions["spot:auto:0"] is before["spot:auto:0"]
@@ -1389,7 +1394,7 @@ async def test_simultaneous_market_and_fast_scope_changes_are_applied_in_bounded
 
         await radar.reconcile(settings)
         assert radar.scope_synced() and not radar._scope_deferred
-        assert "spot/LITUSDT/3m" not in radar.streams
+        assert {"spot/LITUSDT/3m", "linear/LITUSDT/3m"}.isdisjoint(radar.streams)
         assert {"linear/LITUSDT/5m", "spot/LITUSDT/15m"} <= radar.streams
         assert radar._sessions["spot:0"] is before["spot:0"]
         assert all(radar._subscription_ready(name) for name in radar._groups)
@@ -2630,6 +2635,33 @@ def test_replaced_observer_retains_standalone_post_commit_semantics(radar, infra
     radar.accept_message("spot", message("1m"), radar.streams)
     assert seen == [("spot/BTCUSDT/1m", True)]
     assert not History(radar.store).events()
+
+
+async def test_wrong_ticker_category_preserves_the_last_saved_market(radar, monkeypatch):
+    from cryptowatcher.source_context import at
+
+    monkeypatch.setattr(radar, "server_now", lambda: NOW)
+    result = {
+        "time": NOW,
+        "result": {
+            "category": "spot",
+            "list": [
+                {"symbol": "BTCUSDT", "lastPrice": "105", "turnover24h": "1200000"},
+            ],
+        },
+    }
+    radar._get = AsyncMock(return_value=result)
+    try:
+        await radar.refresh_tickers("spot", max_age=0)
+        before = at(radar.store, "ticker", "spot/BTCUSDT", NOW)
+        saved = dict(radar.tickers)
+        for bad in ({"category": "linear"}, {"list": [{"symbol": "BTCUSDT", "category": "linear"}]}):
+            result["result"] = {**result["result"], "category": "spot", **bad}
+            with pytest.raises(MarketError, match="category_mismatch"):
+                await radar.refresh_tickers("spot", max_age=0)
+            assert radar.tickers == saved and at(radar.store, "ticker", "spot/BTCUSDT", NOW) == before
+    finally:
+        await radar.close()
 
 
 async def test_fast_rotation_keeps_healthy_sockets_at_candle_close(store, monkeypatch):

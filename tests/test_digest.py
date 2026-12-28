@@ -1,3 +1,4 @@
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -7,6 +8,7 @@ from telegram.error import Forbidden, RetryAfter, TelegramError
 from cryptowatcher.digest import Digest, aggregate
 from cryptowatcher.events import History, identity
 from cryptowatcher.outcomes import MINUTE
+from cryptowatcher.storage import Store
 
 
 def test_empty_digest_distinguishes_absent_observations_from_zero_return():
@@ -84,42 +86,67 @@ async def test_shared_history_fixed_boundary_and_independent_preferences(store):
     )
 
 
-async def test_retry_frozen_payload_restart_ambiguity_and_permanent_target(store):
-    start = 1_800_000_000_000 // (60 * MINUTE) * (60 * MINUTE)
+@pytest.mark.parametrize("loss", ["timeout", "in_flight_restart", "legacy_retry"])
+async def test_digest_unknown_ack_is_terminal_and_next_period_keeps_its_schedule(store, loss):
+    start = 1_800_000_000_000
     records(store, start)
     digest = Digest(store, store.owner_id)
     digest.configure(True, start + MINUTE)
-    digest.schedule(start + 60 * MINUTE)
+    end = start + 60 * MINUTE
+    digest.schedule(end)
     bot = SimpleNamespace(send_message=AsyncMock(side_effect=RetryAfter(10)))
-    await digest.send_due(bot, start + 60 * MINUTE)
+    await digest.send_due(bot, end)
     original_text = bot.send_message.call_args.args[1]
     candidate = digest.history.items("digest-outbox:")[0][1]
-    assert candidate["next_attempt_ms"] == start + 60 * MINUTE + 10000
-    await digest.send_due(bot, start + 60 * MINUTE + 9999)
+    assert candidate["next_attempt_ms"] == end + 10000
+    await digest.send_due(bot, end + 9999)
     assert bot.send_message.await_count == 1
-    # Failed transient delivery preserves the same snapshot; unknown acknowledgement is explicit.
-    bot.send_message.side_effect = TelegramError("transient")
-    await digest.send_due(bot, start + 60 * MINUTE + 10000)
-    candidate = digest.history.items("digest-outbox:")[0][1]
-    assert candidate["attempts"][-1]["acknowledgement"] == "UNKNOWN"
-    candidate["state"] = "IN_FLIGHT"
-    candidate["attempts"][-1]["result"] = "IN_FLIGHT"
-    with store.db:
-        digest.history.put("digest-outbox:" + candidate["delivery_id"], candidate)
+    if loss == "timeout":
+        bot.send_message.side_effect = TelegramError("uncertain acknowledgement")
+        await digest.send_due(bot, end + 10000)
+        assert bot.send_message.call_args.args[1] == original_text
+    else:
+        candidate["state"] = "IN_FLIGHT" if loss == "in_flight_restart" else "RETRY"
+        candidate["attempts"].append(
+            {"at_ms": end + 10000, "result": "IN_FLIGHT"}
+            if loss == "in_flight_restart"
+            else {"at_ms": end + 10000, "result": "TimedOut", "acknowledgement": "UNKNOWN"}
+        )
+        with store.db:
+            digest.history.put("digest-outbox:" + candidate["delivery_id"], candidate)
+    sent = bot.send_message.await_count
+    with closing(Store(store.path, store.owner_id)) as reopened:
+        digest = Digest(reopened, store.owner_id)
+        await digest.send_due(bot, end + 10001)
+        assert bot.send_message.await_count == sent
+        assert digest.history.count("digest-pending:") == 0
+        saved = digest.history.get("digest-outbox:" + candidate["delivery_id"])
+        assert saved["state"] == "UNKNOWN" and saved["attempts"][-1]["acknowledgement"] == "UNKNOWN"
+        assert digest.diagnostics()["last_unknown"]["delivery_id"] == candidate["delivery_id"]
+        assert digest.preference()["next_end_ms"] == end + 60 * MINUTE
+        digest.schedule(end + 60 * MINUTE - 1)
+        assert digest.history.count("digest-pending:") == 0
+        digest.schedule(end + 60 * MINUTE)
+        bot.send_message.side_effect = None
+        bot.send_message.return_value = SimpleNamespace(message_id=8)
+        await digest.send_due(bot, end + 60 * MINUTE)
+        assert bot.send_message.await_count == sent + 1
+        assert digest.history.get("digest-outbox:" + candidate["delivery_id"])["state"] == "UNKNOWN"
+        assert [x["state"] for _, x in digest.history.items("digest-outbox:")].count("DELIVERED") == 1
+
+
+async def test_definite_digest_target_rejection_blocks_until_owner_resumes(store):
+    start = 1_800_000_000_000
     digest = Digest(store, store.owner_id)
-    bot.send_message.side_effect = None
-    bot.send_message.return_value = SimpleNamespace(message_id=8)
-    await digest.send_due(bot, candidate["next_attempt_ms"])
-    saved = digest.history.items("digest-outbox:")[0][1]
-    assert saved["attempts"][-2]["result"] == "AMBIGUOUS_AFTER_RESTART"
-    assert bot.send_message.call_args.args[1] == original_text
-    digest.schedule(start + 120 * MINUTE)
-    bot.send_message.side_effect = Forbidden("blocked")
-    await digest.send_due(bot, start + 120 * MINUTE)
+    digest.configure(True, start + MINUTE)
+    digest.schedule(start + 60 * MINUTE)
+    bot = SimpleNamespace(send_message=AsyncMock(side_effect=Forbidden("blocked")))
+    await digest.send_due(bot, start + 60 * MINUTE)
     assert digest.history.get("target:telegram")["state"] == "BLOCKED"
-    digest.configure(False, start + 121 * MINUTE)
+    assert digest.diagnostics()["last_unknown"] is None
+    digest.configure(False, start + 61 * MINUTE)
     assert digest.history.count("digest-pending:") == 0
-    digest.configure(True, start + 122 * MINUTE)
+    digest.configure(True, start + 62 * MINUTE)
     assert digest.history.get("target:telegram")["state"] == "READY"
 
 
@@ -155,9 +182,7 @@ async def test_preference_change_during_network_does_not_resurrect_pending(store
 
     await digest.send_due(SimpleNamespace(send_message=send), start + 60 * MINUTE)
     candidate = digest.history.items("digest-outbox:")[0][1]
-    assert candidate["state"] == (
-        "CANCELED_AFTER_FAILED_ATTEMPT" if failure else "DELIVERED_PRIOR_PREFERENCE"
-    )
+    assert candidate["state"] == ("UNKNOWN" if failure else "DELIVERED_PRIOR_PREFERENCE")
     assert digest.history.count("digest-pending:") == 0 and digest.preference()["enabled"] is False
 
 

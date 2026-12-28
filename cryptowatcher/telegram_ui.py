@@ -43,7 +43,7 @@ from .telegram_views import (
 if TYPE_CHECKING:
     from .bot import Controller
 
-INPUT = "ui:v1:input"
+INPUT = "ui:v2:input_by_chat"
 CUSTOM = "ui:v1:custom_parameters"
 PAGE_SIZE = 4
 INSTRUMENT_FIELDS = {
@@ -117,11 +117,36 @@ class ControlDeck:
             update, body + outcome_scope_note(self.c.history, event), event_keyboard(event, history_token=nav)
         )
 
-    def cancel(self) -> None:
-        if self.c.store.get_runtime(INPUT):
-            self.c.store.put_runtime(INPUT, {})
-        if self.c.store.get_runtime("pending_action"):
-            self.c.store.put_runtime("pending_action", "")
+    def dialog(self, update: Update) -> dict[str, Any]:
+        chat = update.effective_chat
+        assert chat is not None
+        value = self.c.store.get_runtime(INPUT, {}).get(str(chat.id), {})
+        return dict(value)
+
+    def save_dialog(self, update: Update, value: dict[str, Any] | None) -> None:
+        chat = update.effective_chat
+        assert chat is not None
+        old = self.c.store.get_runtime(INPUT, {})
+        allowed = set(map(str, self.c.infrastructure.owner_chat_ids))
+        active = {key: entry for key, entry in old.items() if key in allowed}
+        if value is None:
+            active.pop(str(chat.id), None)
+        else:
+            active[str(chat.id)] = value
+        if active != old:
+            self.c.store.put_runtime(INPUT, active)
+
+    def cancel(self, update: Update) -> None:
+        self.save_dialog(update, None)
+
+    async def cancel_input(self, update: Update, value: dict[str, Any]) -> None:
+        self.cancel(update)
+        if value:
+            await self.c.send(
+                update, "Ввод отменён. Настройки сохранены.", keyboard([], back=self.input_back(value))
+            )
+        else:
+            await self.c.send(update, "Нет открытого ввода.", keyboard([]))
 
     def remember_custom(self) -> None:
         s = self.c.store.snapshot().settings
@@ -205,13 +230,19 @@ class ControlDeck:
 
     async def prompt(self, update: Update, kind: str, field: str = "", selected: str = "") -> None:
         snapshot = self.c.store.snapshot()
-        self.cancel()
-        pending = {"kind": kind, "field": field, "revision": snapshot.revision, "at": time.time()}
+        token = uuid.uuid4().hex[:12]
+        pending = {
+            "kind": kind,
+            "field": field,
+            "revision": snapshot.revision,
+            "at": time.time(),
+            "token": token,
+        }
         if kind == "instrument_parameter":
             pending["instrument"] = selected
         else:
             pending["market"] = selected or snapshot.settings.bybit_category
-        self.c.store.put_runtime(INPUT, pending)
+        self.save_dialog(update, pending)
         if kind == "instrument_parameter":
             _, label = INSTRUMENT_FIELDS[field]
             category, symbol = selected.split("/")
@@ -225,7 +256,12 @@ class ControlDeck:
             text = ("Добавление" if kind == "add" else "Удаление") + " монет\n"
             text += f"Рынок ввода: {market(selected or snapshot.settings.bybit_category)}.\n"
             text += "Отправьте BTC,ETH или явный рынок: spot/BTC,linear/ETH."
-            rows = [[("Spot USDT", f"ui:input:{kind}:spot"), ("USDT Perpetual", f"ui:input:{kind}:linear")]]
+            rows = [
+                [
+                    ("Spot USDT", f"ui:input:{kind}:spot:{token}"),
+                    ("USDT Perpetual", f"ui:input:{kind}:linear:{token}"),
+                ]
+            ]
         else:
             p = effective_parameters(snapshot.settings)
             current = p.get(field, getattr(snapshot.settings, field, None))
@@ -245,21 +281,20 @@ class ControlDeck:
             if field == "outcome_horizons":
                 text += "\nМинуты через запятую, например 5,15,30,60. Только для новых событий."
             rows = []
-        await self.c.send(update, text, keyboard(rows + [[("Отменить ввод", "ui:cancel")]], back=None))
+        await self.c.send(
+            update, text, keyboard(rows + [[("Отменить ввод", f"ui:cancel:{token}")]], back=None)
+        )
 
     async def input(self, update: Update, text: str) -> bool:
-        value = self.c.store.get_runtime(INPUT, {})
+        value = self.dialog(update)
         if not value:
             return False
         if text.casefold() in ("отмена", "назад", "/cancel"):
-            self.cancel()
-            await self.c.send(
-                update, "Ввод отменён. Настройки сохранены.", keyboard([], back=self.input_back(value))
-            )
+            await self.cancel_input(update, value)
             return True
         snapshot = self.c.store.snapshot()
         if snapshot.revision != value["revision"] or time.time() - value.get("at", 0) > 900:
-            self.cancel()
+            self.cancel(update)
             raise RevisionConflict("Настройки изменились или время ввода истекло. Откройте параметр заново")
         if value["kind"] in ("add", "remove"):
             pairs = tuple(
@@ -271,9 +306,11 @@ class ControlDeck:
                 raise ConfigError("Нужна хотя бы одна монета")
             if value["kind"] == "add" and isinstance(self.c.market, BybitRadar):
                 await self.c.market.validate_instruments(pairs)
-            # Validation may await network; never replace a newer owner revision.
+            # The same chat may cancel or replace its prompt while validation awaits.
+            if self.dialog(update).get("token") != value["token"]:
+                raise RevisionConflict("Ввод уже закрыт или заменён. Используйте текущую панель")
             if self.c.store.snapshot().revision != snapshot.revision:
-                self.cancel()
+                self.cancel(update)
                 raise RevisionConflict("Список изменился во время проверки. Откройте действие заново")
             current = snapshot.settings.instruments()
             selected = (
@@ -317,13 +354,22 @@ class ControlDeck:
                 settings = snapshot.settings.changed(**{field: text.replace(",", ".")})
         after = self.c.store.update(snapshot.revision, settings)
         self.c.store.put_runtime("last_poll_ts", 0)
-        self.cancel()
+        self.cancel(update)
         await self.c.send(
             update,
             "Значение сохранено." if after != snapshot else "Значение уже установлено.",
             keyboard([], back=self.input_back(value)),
         )
         return True
+
+    def watchlist_groups(self, snapshot: Snapshot) -> tuple[tuple[str, ...], dict[str, list[str]]]:
+        radar = self.c.market
+        assert isinstance(radar, BybitRadar)
+        watchlist = radar.watchlist
+        pinned = watchlist.manual(snapshot.settings, radar.instruments)
+        now = radar.server_now()
+        selected = watchlist.automatic(snapshot.settings, radar.instruments, now) if now > 0 else ()
+        return pinned, watchlist.grouped((*pinned, *(row.instrument for row in selected)), radar.instruments)
 
     async def history(self, update: Update, cursor: str = "") -> None:
         from .events import PREFIX
@@ -476,8 +522,7 @@ class ControlDeck:
         snapshot = self.c.store.snapshot()
         s = snapshot.settings
         if command == "cancel":
-            self.cancel()
-            await self.c.send(update, "Ввод закрыт. Настройки не изменены.", keyboard([]))
+            await self.cancel_input(update, self.dialog(update))
         elif command in ("start", "home"):
             await self.c.send(
                 update, "📡 Радар Bybit\n\nВыберите раздел. Открытие меню не меняет уведомления.", menu()
@@ -519,11 +564,19 @@ class ControlDeck:
                     "Настройки изменились во время запроса; прежняя сводка не применена. Откройте статус заново.",
                 )
                 return True
+            report = source_summary(snapshot, self.c.store.get_runtime("ingestion", {}), time.time())
+            if isinstance(self.c.market, BybitRadar):
+                pinned, tokens = self.watchlist_groups(snapshot)
+                if self.c.market.server_now() > 0:
+                    automatic_count = sum(keys[0] not in pinned for keys in tokens.values())
+                    report += f"\nМой список · {len(tokens)}/10 токенов, авто: {automatic_count}."
+                else:
+                    report += (
+                        f"\nМой список · закреплено {len(tokens)}/10 токенов. Автосостав пока неизвестен."
+                    )
             await self.c.send(
                 update,
-                status_text(snapshot, result, self.c.store.enabled())
-                + "\n\n"
-                + source_summary(snapshot, self.c.store.get_runtime("ingestion", {}), time.time()),
+                status_text(snapshot, result, self.c.store.enabled()) + "\n\n" + report,
                 keyboard(
                     [
                         [("Обновить", "ui:status"), ("Разбор совпадений", "ui:composite")],
@@ -559,27 +612,19 @@ class ControlDeck:
             if offset >= max(len(current), 1):
                 offset = 0
             text = source_summary(snapshot, self.c.store.get_runtime("ingestion", {}), time.time())
-            text += "\n\nМой список:\n" + (
-                "\n".join(
-                    f"• {market(key.split('/')[0])}: {key.split('/')[1]}"
-                    for key in current[offset : offset + 10]
-                )
-                or "Список пуст"
-            )
             if isinstance(self.c.market, BybitRadar):
-                radar = self.c.market
-                watchlist = radar.watchlist
-                pinned = watchlist.manual(s, radar.instruments)
-                automatic = watchlist.automatic(s, radar.instruments, radar.server_now())
-                auto_keys = tuple(row.instrument for row in automatic)
-                tokens = watchlist.grouped((*pinned, *auto_keys), radar.instruments)
-                text = source_summary(snapshot, self.c.store.get_runtime("ingestion", {}), time.time())
-                text += f"\n\nМой список · {len(tokens)}/10 токенов"
+                pinned, tokens = self.watchlist_groups(snapshot)
+                known = self.c.market.server_now() > 0
+                text += (
+                    f"\n\nМой список · {len(tokens)}/10 токенов"
+                    if known
+                    else f"\n\nМой список · закреплено {len(tokens)}/10 токенов. Автосостав пока неизвестен."
+                )
                 for token, keys in tokens.items():
                     origin = "закреплён" if keys[0] in pinned else "авто"
                     pairs = ", ".join(f"{market(key.split('/')[0])} {key.split('/')[1]}" for key in keys)
                     text += f"\n• {token} · {origin} · {pairs}"
-                if not tokens:
+                if known and not tokens:
                     text += "\nСписок пуст. Свободные места заполняются по свежим сигналам."
                 overflow = tuple(key for key in current if key not in pinned)
                 if overflow:
@@ -587,6 +632,14 @@ class ControlDeck:
                         overflow[offset : offset + 10]
                     )
                 current = overflow
+            else:
+                text += "\n\nМой список:\n" + (
+                    "\n".join(
+                        f"• {market(key.split('/')[0])}: {key.split('/')[1]}"
+                        for key in current[offset : offset + 10]
+                    )
+                    or "Список пуст"
+                )
             text += f"\n\nПороги ручных закреплений умножаются на {amount(s.watchlist_multiplier)}."
             if len(current) > 10:
                 text += f"\nПоказаны {offset + 1}–{min(offset + 10, len(current))} из {len(current)}."
@@ -628,7 +681,7 @@ class ControlDeck:
             else:
                 self.c.change(watchlist=(), custom_pairs=())
                 text = "Ручные закрепления сняты. Свободные места заполняются по свежим сигналам."
-            self.cancel()
+            self.cancel(update)
             await self.c.send(update, text, keyboard([[("Охват и список", "ui:radar")]]))
         elif command == "profiles":
             await self.c.send(
@@ -734,12 +787,18 @@ class ControlDeck:
             await self.analytics_page(update, token, 0)
         elif command == "digest" and not raw:
             enabled = self.c.digest.preference()["enabled"]
+            unknown = self.c.digest.history.get("digest-ack:last-unknown")
+            last_unknown = (
+                f"\n• Последний неподтверждённый ACK: {when(unknown['at_ms'])}. Этот интервал не повторяется."
+                if unknown
+                else ""
+            )
             await self.c.send(
                 update,
                 f"📋 Дайджест: {'включён' if enabled else 'выключен'}\n"
                 f"Интервал: {s.digest_interval_min} минут.\n\n"
                 "• Независим от мгновенных уведомлений и заглушений.\n"
-                "• После включения — следующий полный интервал UTC.",
+                "• После включения — следующий полный интервал UTC." + last_unknown,
                 keyboard(
                     [
                         [("Выключить" if enabled else "Включить", "digest:" + ("off" if enabled else "on"))],
@@ -825,14 +884,13 @@ class ControlDeck:
 
         action = parts[0] if parts else ""
         snapshot = self.c.store.snapshot()
-        if action == "cancel" and self.c.store.get_runtime(INPUT):
-            value = self.c.store.get_runtime(INPUT)
-            self.cancel()
-            await self.c.send(
-                update, "Ввод отменён. Настройки сохранены.", keyboard([], back=self.input_back(value))
-            )
-        elif action in ("cancel", "home"):
-            self.cancel()
+        if action == "cancel":
+            value = self.dialog(update)
+            if len(parts) != 2 or parts[1] != value.get("token"):
+                raise RevisionConflict("Кнопка ввода устарела. Откройте текущую панель заново")
+            await self.cancel_input(update, value)
+        elif action == "home":
+            self.cancel(update)
             await self.c.command(update, "home")
         elif action == "instruments" and len(parts) == 1:
             controls = []
@@ -995,12 +1053,17 @@ class ControlDeck:
             await self.callback(update, ["card"])
         elif action == "field" and len(parts) == 2 and parts[1] in FIELDS:
             await self.prompt(update, "field", parts[1])
-        elif (
-            action == "input"
-            and len(parts) == 3
-            and parts[1] in ("add", "remove")
-            and parts[2] in ("spot", "linear")
-        ):
+        elif action == "input":
+            value = self.dialog(update)
+            if (
+                len(parts) != 4
+                or parts[1] not in ("add", "remove")
+                or parts[2] not in ("spot", "linear")
+                or parts[1] != value.get("kind")
+                or parts[3] != value.get("token")
+                or value.get("revision") != snapshot.revision
+            ):
+                raise RevisionConflict("Кнопка ввода устарела. Откройте действие заново")
             await self.prompt(update, parts[1], selected=parts[2])
         elif action == "profile" and len(parts) == 2 and parts[1] in ("normal", "conservative", "sensitive"):
             await self.c.send(
@@ -1216,7 +1279,7 @@ class ControlDeck:
             "derivatives",
             "status",
         }:
-            self.cancel()
+            self.cancel(update)
             await self.c.command(update, action)
         else:
             raise ConfigError("Панель устарела. Откройте главное меню")

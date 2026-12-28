@@ -80,6 +80,8 @@ async def test_profiles_manual_detectors_history_and_callbacks_remain_owner_scop
     await controller.handle(update("/profiles"), None)
     assert controller.store.snapshot() == before
     await controller.handle(update(callback="profile:normal"), None)
+    assert controller.store.snapshot() == before
+    await controller.handle(update(callback=f"ui:apply:normal:{before.revision}"), None)
     assert controller.store.snapshot().settings.profile == "normal"
     await controller.handle(update("/set breakout_lookback 28"), None)
     current = controller.store.snapshot()
@@ -90,6 +92,8 @@ async def test_profiles_manual_detectors_history_and_callbacks_remain_owner_scop
     await controller.handle(update("/set volatility_ratio nan"), None)
     assert controller.store.snapshot() == current
     await controller.handle(update(callback="detector:price:on"), None)
+    assert controller.store.snapshot() == current
+    await controller.handle(update(callback=f"detector:price:on:{current.revision}"), None)
     assert "price" in controller.store.snapshot().settings.alert_detectors
     state = controller.store.snapshot()
     for callback in (
@@ -181,10 +185,13 @@ async def test_sample_accepts_finite_extremes_without_overflow(controller):
 
 async def test_noop_and_message_not_modified_are_quiet(controller):
     revision = controller.store.snapshot().revision
-    message = update(callback="st:pm:2.0")
+    legacy = update(callback="st:pm:7.0")
+    await controller.handle(legacy, None)
+    assert controller.store.snapshot().revision == revision
+    assert "устарела" in legacy.effective_message.reply_text.call_args.args[0]
+    message = update(callback="st:refresh")
     message.callback_query.edit_message_text.side_effect = BadRequest("Message is not modified")
     await controller.handle(message, None)
-    assert controller.store.snapshot().revision == revision
     message.effective_message.reply_text.assert_not_awaited()
     await controller.handle(update(callback="st:noop"), None)
     assert controller.store.snapshot().revision == revision

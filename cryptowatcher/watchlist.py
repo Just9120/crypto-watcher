@@ -49,6 +49,12 @@ class Candidate:
     price_move: float
     turnover_ratio: float
 
+    @property
+    def active_until_ms(self) -> int:
+        # Legacy selections persisted the hard hold cap only. The v1 event
+        # policy expires at twice its fresh window, with an inclusive endpoint.
+        return min(self.expires_ms, 2 * self.fresh_until_ms - self.closed_ms + 1)
+
     def rank(self) -> tuple[float, int, str, str]:
         market, symbol = self.instrument.split("/", 1)
         return -self.score, -self.closed_ms, symbol, market
@@ -96,7 +102,7 @@ class Watchlist:
             tuple(
                 row.instrument
                 for row in self.selected
-                if row.expires_ms > now_ms and self.token(row.instrument, instruments) not in manual
+                if row.active_until_ms > now_ms and self.token(row.instrument, instruments) not in manual
             ),
             instruments,
         )
@@ -139,7 +145,14 @@ class Watchlist:
             return
         close = event["market_observation_ms"]
         entry = Candidate(
-            key, event["event_id"], close, event["fresh_until_ms"], close + HOLD_MS, score, price, ratio
+            key,
+            event["event_id"],
+            close,
+            event["fresh_until_ms"],
+            min(event["expires_at_ms"] + 1, close + HOLD_MS),
+            score,
+            price,
+            ratio,
         )
         old = self.candidates.get(key)
         if old is not None and old.fresh_until_ms >= now and old.rank() <= entry.rank():
@@ -153,7 +166,7 @@ class Watchlist:
 
     def refresh_due(self, now_ms: int) -> bool:
         return bool(self.candidates and now_ms >= self.last_refresh_ms + 5_000) or any(
-            row.expires_ms <= now_ms for row in self.selected
+            row.active_until_ms <= now_ms for row in self.selected
         )
 
     def refresh(
@@ -169,7 +182,7 @@ class Watchlist:
         manual = self.grouped(settings.instruments(), instruments)
         groups: dict[str, list[Candidate]] = {}
         for row in self.selected:
-            if row.instrument in eligible and row.expires_ms > now_ms:
+            if row.instrument in eligible and row.active_until_ms > now_ms:
                 token = self.token(row.instrument, instruments)
                 if token not in manual:
                     groups.setdefault(token, []).append(row)
@@ -177,7 +190,7 @@ class Watchlist:
         capacity = max(0, WATCHLIST_LIMIT - len(manual))
         kept = dict(list(groups.items())[:capacity])
         limit = max(0, capacity - len(kept))
-        pending = sorted(self.candidates.values(), key=Candidate.rank) if limit else []
+        pending = sorted(self.candidates.values(), key=Candidate.rank)
         added: dict[str, list[Candidate]] = {}
         for row in pending:
             if (
@@ -186,14 +199,21 @@ class Watchlist:
             ):
                 continue
             token = self.token(row.instrument, instruments)
-            if token in manual or token in kept or token not in added and len(added) >= limit:
+            if token in manual or (token not in kept and token not in added and len(added) >= limit):
                 continue
             # The observation callback can run inside a source transaction. Only committed
             # live events may occupy slots after that transaction has ended.
             event = self.history.get("event-head:" + row.event_id)
             if not event or event.get("live") is not True:
                 continue
-            added.setdefault(token, []).append(row)
+            selected_pairs = kept[token] if token in kept else added.setdefault(token, [])
+            for index, prior in enumerate(selected_pairs):
+                if prior.instrument == row.instrument:
+                    if row.active_until_ms > prior.active_until_ms:
+                        selected_pairs[index] = row
+                    break
+            else:
+                selected_pairs.append(row)
         selected = tuple(row for rows in (*kept.values(), *added.values()) for row in rows)
         if selected != self.selected:
             self.store.put_runtime(RUNTIME_KEY, [asdict(row) for row in selected])
@@ -202,5 +222,6 @@ class Watchlist:
         self.candidates = {
             key: row
             for key, row in self.candidates.items()
-            if now_ms <= row.fresh_until_ms and self.token(key, instruments) not in occupied
+            if now_ms <= row.fresh_until_ms
+            and (self.token(key, instruments) not in occupied or now_ms < row.closed_ms + SELECTION_DELAY_MS)
         }
