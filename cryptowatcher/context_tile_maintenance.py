@@ -232,6 +232,15 @@ def advance(
         for _ in range(min(batch, 64) - int(packed_first)):
             if time.monotonic() >= deadline or not _step(db, working, batch, now_ms):
                 break
+        # One tile can use the entire writer slice. When packing is caught up,
+        # spend the remaining quantum on due tiles, checking time between tiles.
+        for _ in range(min(batch, 64) - 1):
+            if time.monotonic() >= deadline:
+                break
+            due = db.execute("SELECT 1 FROM market_context_tiles WHERE due<=? LIMIT 1", (now_ms,)).fetchone()
+            if due is None:
+                break
+            tiles.expire(db, now_ms, batch=1)
         if time.monotonic() < deadline:
             garbage = db.execute(
                 "SELECT id FROM market_context_bodies WHERE refs=0 LIMIT ?", (min(batch, 64),)

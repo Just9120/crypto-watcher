@@ -7,17 +7,28 @@ Deep ledger/index/cohort scans happen once at each24h boundary, never every poll
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import socket
+import stat
 import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from . import storage_inventory
+else:
+    import storage_inventory
+
 DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
-SCHEMA = "cryptowatcher.capacity-observation.v1"
+SCHEMA = "cryptowatcher.capacity-observation.v2"
+CADENCE_SECONDS = 300
+MAX_SAMPLE_GAP_MS = 600_000
+MINUTE_MS = 60_000
+DAY_MS = 86_400_000
 PROBE_ERRORS = (ValueError, OSError, subprocess.SubprocessError, json.JSONDecodeError)
 
 
@@ -58,7 +69,16 @@ def host_resources(proc: Path = Path("/proc")) -> dict[str, Any]:
 def resource_extrema(previous: dict[str, Any], sample: dict[str, Any]) -> dict[str, Any]:
     host = sample.get("host_resources", {})
     runtime = sample.get("runtime_resources", {})
+    project = sample.get("host_storage", {})
     readings = {
+        **{
+            f"min_sampled_volume_{key}_available_bytes": (min, value["available_bytes"])
+            for key, value in project.get("volumes", {}).items()
+        },
+        **{
+            f"max_sampled_neighbor_{key}_memory_bytes": (max, value["memory_current_bytes"])
+            for key, value in project.get("neighbors", {}).items()
+        },
         "max_sampled_working_bytes": (max, sample.get("storage", {}).get("working_bytes")),
         "max_sampled_cgroup_memory_bytes": (max, runtime.get("memory_current_bytes")),
         "min_sampled_host_available_memory_bytes": (min, host.get("available_memory_bytes")),
@@ -135,7 +155,23 @@ def sample_for_state(
     return {**value, "baseline_settling_attempts": attempts} if attempts else value
 
 
-def sample_probe(folder: Path, state: dict[str, Any], expected: str) -> dict[str, Any]:
+def observe_host(value: dict[str, Any], manifest: dict[str, Any], *, deep: bool) -> None:
+    try:
+        host = storage_inventory.quick(manifest)
+        value["host_storage"] = host
+        value["stability_blockers"] = [*value["stability_blockers"], *host["blockers"]]
+        if deep:
+            inventory = storage_inventory.collect(manifest)
+            value["storage_inventory"] = inventory
+            value["storage_peak"] = storage_inventory.peak(manifest, inventory, value)
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        value["host_storage_error"] = type(exc).__name__
+        value["stability_blockers"] = [*value["stability_blockers"], "HOST_STORAGE_EVIDENCE_UNAVAILABLE"]
+
+
+def sample_probe(
+    folder: Path, state: dict[str, Any], expected: str, manifest: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Every failed quick probe has its own durable identity, time and phase."""
     number = state.get("sample_attempts", 0) + 1
     path = folder / f"sample-attempt-{number:04d}.json"
@@ -166,6 +202,8 @@ def sample_probe(folder: Path, state: dict[str, Any], expected: str) -> dict[str
         attempt["probes"].append(entry)
         atomic(path, attempt)
         value = probe(source)
+        if manifest is not None:
+            observe_host(value, manifest, deep=False)
         entry.update(decision="CAPTURED", finished_at=time.time(), snapshot=value)
         atomic(path, attempt)
         return value
@@ -219,7 +257,9 @@ def recover_sample(folder: Path, state: dict[str, Any]) -> None:
         state.pop("stable_since_ms", None)
 
 
-def boundary_probe(folder: Path, state: dict[str, Any], expected: str, kind: str) -> dict[str, Any]:
+def boundary_probe(
+    folder: Path, state: dict[str, Any], expected: str, kind: str, manifest: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Retain the actual boundary decision, including rejected snapshots and failures."""
     if kind not in ("baseline", "final"):
         raise ValueError("Unknown boundary phase")
@@ -242,6 +282,8 @@ def boundary_probe(folder: Path, state: dict[str, Any], expected: str, kind: str
     atomic(folder / "status.json", state)
     try:
         value = probe(expected, deep=True)
+        if manifest is not None:
+            observe_host(value, manifest, deep=True)
     except PROBE_ERRORS as exc:
         attempt.update(decision="ERROR", error_class=type(exc).__name__, finished_at=time.time())
         if isinstance(exc, subprocess.CalledProcessError):
@@ -290,8 +332,10 @@ def recover_boundary(folder: Path, state: dict[str, Any]) -> None:
     atomic(folder / "status.json", state)
 
 
-def baseline_boundary(folder: Path, state: dict[str, Any], expected: str) -> None:
-    baseline = boundary_probe(folder, state, expected, "baseline")
+def baseline_boundary(
+    folder: Path, state: dict[str, Any], expected: str, manifest: dict[str, Any] | None = None
+) -> None:
+    baseline = boundary_probe(folder, state, expected, "baseline", manifest)
     if baseline["stability_blockers"]:
         state.update(state="WAITING_STABLE", stable_samples=0)
         state.pop("stable_since_ms", None)
@@ -300,10 +344,14 @@ def baseline_boundary(folder: Path, state: dict[str, Any], expected: str) -> Non
         state.update(
             state="OBSERVING",
             baseline_ms=baseline["at_ms"],
+            final_not_before_ms=((baseline["at_ms"] + MINUTE_MS - 1) // MINUTE_MS) * MINUTE_MS
+            + DAY_MS
+            + MINUTE_MS,
             interrupted_samples=0,
             baseline_instance=baseline.get("runtime_instance"),
             baseline_generation=baseline.get("history_generation"),
             baseline_configuration=baseline.get("configuration_revision"),
+            baseline_neighbors=baseline.get("host_storage", {}).get("neighbors", {}),
             resource_extrema=resource_extrema({}, baseline),
         )
 
@@ -311,6 +359,9 @@ def baseline_boundary(folder: Path, state: dict[str, Any], expected: str) -> Non
 def advance(state: dict[str, Any], value: dict[str, Any], now: float) -> dict[str, Any]:
     result = dict(state)
     blockers = value["stability_blockers"]
+    previous = result.get("last_sample_ms")
+    if previous is not None and not 0 < value["at_ms"] - previous <= MAX_SAMPLE_GAP_MS:
+        blockers = [*blockers, "OBSERVATION_SAMPLE_GAP_OR_CLOCK"]
     result.update(last_sample_ms=value["at_ms"], last_blockers=blockers)
     if "BOOTSTRAP_PENDING_STREAMS" not in blockers and "INGESTION_STALE" not in blockers:
         result.setdefault("bootstrap_completion_observed_ms", value["at_ms"])
@@ -334,11 +385,15 @@ def advance(state: dict[str, Any], value: dict[str, Any], now: float) -> dict[st
                 result["stable_since_ms"] = value["at_ms"]
         if now - result["created_at"] > 12 * 3600:
             result["state"] = "WAIT_LIMIT_REACHED"
-        elif (
-            result["stable_samples"] >= 2
-            and value["at_ms"] - result["stable_since_ms"] >= result.get("settling_seconds", 1800) * 1000
-        ):
-            result["state"] = "READY_FOR_BASELINE"
+        elif result["stable_samples"] >= 2:
+            start = result["stable_since_ms"]
+            duration_ms = result.get("settling_seconds", 1800) * 1000
+            if "priority_ack_window" in value:
+                # Every minute admitted during the settling interval gets the full ACK allowance.
+                start = ((start + MINUTE_MS - 1) // MINUTE_MS) * MINUTE_MS
+                duration_ms += MINUTE_MS
+            if value["at_ms"] >= start + duration_ms:
+                result["state"] = "READY_FOR_BASELINE"
     elif result["state"] == "OBSERVING":
         extrema = resource_extrema(result.get("resource_extrema", {}), value)
         if extrema:
@@ -357,10 +412,17 @@ def advance(state: dict[str, Any], value: dict[str, Any], now: float) -> dict[st
         if violation > max(result["baseline_ms"], result.get("last_seen_slo_violation_ms", 0)):
             blockers = [*blockers, "ANALYTICS_SLO_VIOLATION"]
             result["last_seen_slo_violation_ms"] = violation
+        peers = result.get("baseline_neighbors", {})
+        if peers:
+            peer_state = storage_inventory.neighbor_interval(
+                peers, value.get("host_storage", {}).get("neighbors", {})
+            )
+            if peer_state["state"] != "MEASURED":
+                blockers = [*blockers, "NEIGHBOR_RESOURCE_EVIDENCE_INVALID_OR_OOM"]
         result["last_blockers"] = blockers
         if blockers:
             result["interrupted_samples"] = result.get("interrupted_samples", 0) + 1
-        if now >= result["baseline_ms"] / 1000 + 86400:
+        if now * 1000 >= result.get("final_not_before_ms", result["baseline_ms"] + DAY_MS):
             result["state"] = "READY_FOR_FINAL"
     return result
 
@@ -381,10 +443,65 @@ def comparison(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     return json.loads(result.stdout)
 
 
+def summarize(
+    summary: dict[str, Any], before: dict[str, Any], after: dict[str, Any], state: dict[str, Any]
+) -> dict[str, Any]:
+    """Classify complete evidence without equating report completion to acceptance."""
+    summary = dict(summary)
+    summary["interrupted_samples"] = state.get("interrupted_samples", 0)
+    summary["sampled_resource_extrema"] = resource_extrema(state.get("resource_extrema", {}), after)
+    resource_delta = summary.get("runtime_resource_delta", {})
+    if resource_delta.get("state") != "MEASURED" or resource_delta.get("memory_oom_kills", 0):
+        summary["state"] = "PARTIAL_OR_UNSTABLE"
+        summary["daily_extrapolation_bytes"] = None
+    if summary["interrupted_samples"]:
+        summary["state"] = "OBSERVED_24H_WITH_INTERRUPTION"
+        summary["daily_extrapolation_bytes"] = None
+    acceptance = []
+    if summary.get("priority_ack_window", {}).get("state") != "PASS":
+        acceptance.append("PRIORITY_ACK_WINDOW_UNPROVEN_OR_FAILED")
+    if summary["state"] != "OBSERVED_24H":
+        acceptance.append("CLEAN_24H_OBSERVATION_UNPROVEN")
+    inventory = after.get("storage_inventory", {})
+    summary["storage_peak"] = after.get("storage_peak", {})
+    summary["neighbor_interval"] = storage_inventory.neighbor_interval(
+        before.get("host_storage", {}).get("neighbors", {}),
+        after.get("host_storage", {}).get("neighbors", {}),
+    )
+    if inventory.get("state") != "MEASURED" or before.get("storage_inventory", {}).get("state") != "MEASURED":
+        acceptance.append("PHYSICAL_INVENTORY_UNPROVEN")
+    else:
+        summary["host_inventory_delta"] = storage_inventory.interval(before["storage_inventory"], inventory)
+        if summary["host_inventory_delta"]["state"] != "MEASURED":
+            acceptance.append("HOST_STORAGE_VOLUME_IDENTITY_CHANGED")
+    if summary["storage_peak"].get("state") != "FITS":
+        acceptance.append("MAINTENANCE_DEPLOY_ROLLBACK_RESTORE_PEAK_UNPROVEN_OR_INSUFFICIENT")
+    growth = summary.get("net_growth_after_cleanup", {})
+    if summary["state"] != "OBSERVED_24H":
+        growth = summary["net_growth_after_cleanup"] = {"state": "UNMEASURED"}
+    projected = growth.get("projected_working_bytes_at_configured_retention")
+    if growth.get("state") != "MEASURED" or type(projected) not in (float, int):
+        acceptance.append("NET_GROWTH_OR_RETENTION_FORECAST_UNPROVEN")
+    elif not 0 < projected <= after.get("storage", {}).get("budget_bytes", 0):
+        acceptance.append("RETENTION_FORECAST_OUTSIDE_WORKING_BUDGET")
+    if summary["neighbor_interval"]["state"] != "MEASURED":
+        acceptance.append("NEIGHBOR_RESOURCE_EVIDENCE_INVALID_OR_OOM")
+    summary["acceptance"] = {
+        "state": "FAIL" if acceptance else "OPERATOR_REVIEW_REQUIRED",
+        "reasons": acceptance,
+    }
+    summary["capacity_verdict"] = (
+        "UNPROVEN; review actual service health, procedure rehearsal, and population assumptions"
+    )
+    return summary
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--expected-source", required=True)
+    parser.add_argument("--inventory-manifest", type=Path, required=True)
+    parser.add_argument("--inventory-sha256", required=True)
     args = parser.parse_args()
     if os.geteuid() != 0 or socket.gethostname() != "vmi3224957":
         raise ValueError("Wrong host/account")
@@ -397,18 +514,37 @@ def main() -> int:
         raise ValueError("Wrong observation scope")
     if any(p.is_symlink() for p in (folder, *folder.parents)):
         raise ValueError("Symlink observation target")
+    manifest_path = args.inventory_manifest
+    if manifest_path.resolve(strict=True) != manifest_path:
+        raise ValueError("Inventory manifest requires a resolved absolute path")
+    metadata = manifest_path.stat()
+    if metadata.st_uid != 0 or not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077:
+        raise ValueError("Inventory manifest must be private and root-owned")
+    with manifest_path.open("rb") as handle:
+        manifest_bytes = handle.read(128 * 1024 + 1)
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    if manifest_sha != args.inventory_sha256:
+        raise ValueError("Inventory manifest hash mismatch")
+    manifest = storage_inventory.load(manifest_bytes)
+    if manifest["database"] != "/opt/crypto_watcher/data/sqlite/cryptowatcher.sqlite3":
+        raise ValueError("Wrong inventory database scope")
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     folder.chmod(0o700)
     record = folder / "status.json"
     if record.exists():
         state = json.loads(record.read_text(encoding="utf-8"))
-        if state.get("schema") != SCHEMA or state.get("expected_source") != expected:
+        if (
+            state.get("schema") != SCHEMA
+            or state.get("expected_source") != expected
+            or state.get("inventory_sha256") != manifest_sha
+        ):
             raise ValueError("Conflicting existing observation")
         recover_sample(folder, state)
     else:
         state = {
             "schema": SCHEMA,
             "expected_source": expected,
+            "inventory_sha256": manifest_sha,
             "state": "WAITING_STABLE",
             "created_at": time.time(),
             "samples": 0,
@@ -419,7 +555,7 @@ def main() -> int:
         try:
             state.update(phase="SAMPLE", phase_started_at=time.time())
             atomic(record, state)
-            sample = sample_probe(folder, state, expected)
+            sample = sample_probe(folder, state, expected, manifest)
             state = advance(state, sample, time.time())
             sample["stability_blockers"] = state["last_blockers"]
             state["last_sample_blockers"] = sample["stability_blockers"]
@@ -427,26 +563,20 @@ def main() -> int:
             # Each sample keeps counters/files and lifecycle evidence. No raw events or credentials.
             atomic(folder / f"sample-{state['samples']:04d}.json", sample)
             if state["state"] == "READY_FOR_BASELINE":
-                baseline_boundary(folder, state, expected)
+                baseline_boundary(folder, state, expected, manifest)
             elif state["state"] == "READY_FOR_FINAL":
-                after = boundary_probe(folder, state, expected, "final")
+                after = boundary_probe(folder, state, expected, "final", manifest)
                 before = json.loads((folder / "baseline.json").read_text(encoding="utf-8"))
                 atomic(folder / "final.json", after)
-                summary = comparison(before, after)
-                summary["interrupted_samples"] = state.get("interrupted_samples", 0)
-                summary["sampled_resource_extrema"] = resource_extrema(
-                    state.get("resource_extrema", {}), after
-                )
-                resource_delta = summary.get("runtime_resource_delta", {})
-                if resource_delta.get("state") != "MEASURED" or resource_delta.get("memory_oom_kills", 0):
-                    summary["state"] = "PARTIAL_OR_UNSTABLE"
-                    summary["daily_extrapolation_bytes"] = None
-                if summary["interrupted_samples"]:
-                    summary["state"] = "OBSERVED_24H_WITH_INTERRUPTION"
-                    summary["daily_extrapolation_bytes"] = None
-                summary["capacity_verdict"] = "UNPROVEN; evaluate population/retention/scenarios separately"
+                summary = summarize(comparison(before, after), before, after, state)
                 atomic(folder / "result.json", summary)
-                state.update(state="COMPLETE", result_state=summary["state"], finished_at=time.time())
+                state.update(
+                    state="COMPLETE",
+                    result_state=summary["state"],
+                    acceptance_state=summary["acceptance"]["state"],
+                    acceptance_reasons=summary["acceptance"]["reasons"],
+                    finished_at=time.time(),
+                )
             state["consecutive_probe_failures"] = 0
         except PROBE_ERRORS as exc:
             state["last_error_phase"] = state.get("phase", "SAMPLE")
@@ -467,9 +597,9 @@ def main() -> int:
         atomic(record, state)
         if state["state"] not in ("WAITING_STABLE", "OBSERVING"):
             break
-        time.sleep(300)
+        time.sleep(CADENCE_SECONDS)
     print(json.dumps(state, sort_keys=True))
-    return 0 if state["state"] == "COMPLETE" else 2
+    return 0 if state.get("acceptance_state") == "OPERATOR_REVIEW_REQUIRED" else 2
 
 
 if __name__ == "__main__":

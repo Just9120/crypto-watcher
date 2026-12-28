@@ -509,7 +509,9 @@ def test_forecast_attribution_does_not_add_indexes_twice_and_sampling_is_finite(
     good = {"at_ms": 2000, "stability_blockers": []}
     state = advance(state, good, 2)
     assert state["state"] == "WAITING_STABLE"
-    assert advance(state, {**good, "at_ms": 302000}, 302)["state"] == "WAITING_STABLE"
+    for seconds in range(302, 1802, 300):
+        state = advance(state, {**good, "at_ms": seconds * 1000}, seconds)
+        assert state["state"] == "WAITING_STABLE"
     assert advance(state, {**good, "at_ms": 1802000}, 1802)["state"] == "READY_FOR_BASELINE"
     assert advance(state, pending, 12 * 3600 + 1)["state"] == "WAIT_LIMIT_REACHED"
     observing = {"state": "OBSERVING", "created_at": 0, "baseline_ms": 2000}
@@ -627,6 +629,9 @@ def test_baseline_settles_current_queue_without_accepting_the_blocked_probe():
     assert state["state"] == "WAITING_STABLE" and state["stable_samples"] == 1
     settled = advance(state, value, 311)
     assert settled["state"] == "WAITING_STABLE" and settled["stable_since_ms"] == 311000
+    for seconds in range(611, 2111, 300):
+        settled = advance(settled, {"at_ms": seconds * 1000, "stability_blockers": []}, seconds)
+        assert settled["state"] == "WAITING_STABLE"
     assert (
         advance(settled, {"at_ms": 2111000, "stability_blockers": []}, 2111)["state"] == "READY_FOR_BASELINE"
     )

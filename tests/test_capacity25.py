@@ -260,7 +260,7 @@ def test_completed_lag_and_app_restart_cannot_hide_between_samples(store):
     state = {"state": "OBSERVING", "baseline_ms": 1000, "baseline_instance": {"id": "one"}}
     first = advance(state, value, 100)
     assert first["interrupted_samples"] == 1 and "ANALYTICS_SLO_VIOLATION" in first["last_blockers"]
-    second = advance(first, value, 101)
+    second = advance(first, {**value, "at_ms": 101000}, 101)
     assert second["interrupted_samples"] == 1
     changed = advance(second, {**value, "runtime_instance": {"id": "two"}}, 102)
     assert changed["interrupted_samples"] == 2 and "RUNTIME_INSTANCE_CHANGED" in changed["last_blockers"]

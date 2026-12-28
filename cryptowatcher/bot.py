@@ -1187,6 +1187,10 @@ def application(controller: Controller) -> Application[Any, Any, Any, Any, Any, 
             "heartbeat", {"at": time.time(), "revision": controller.infrastructure.source_revision}
         )
         if isinstance(controller.market, BybitRadar):
+            from .priority_ack import initialize as initialize_priority_ack
+
+            with controller.store.db:
+                initialize_priority_ack(controller.store, int(time.time() * 1000))
             await controller.market.start()
 
     async def stop(app: Application[Any, Any, Any, Any, Any, Any]) -> None:
