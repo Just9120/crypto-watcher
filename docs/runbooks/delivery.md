@@ -77,9 +77,13 @@ Owner export17:27:31–17:28:47 UTC подтвердил основные comman
 
 PR workflow `CI` запускается на `pull_request` к `main` в GitHub-hosted Ubuntu24.04 с Python3.11 и `contents:read`, без production secrets. Checkout проверяет PR test merge SHA. Selector включает suite и проверку образа для недокументационных и неизвестных входов. Для diff только в корневых `.md` и `.md` под `docs/` выполняются `select`, `documentation` и `ci-required`. Aggregate `ci-required` при `always()` проверяет success каждого применимого job. Сбой, отмена или неожиданный skip блокируют gate.
 
+Документационный профиль проверяет наличие обязательных документов, ссылки, якоря заголовков и закрытие блоков кода.
+
 Фактический admin API readback2026-10-10: strict `ci-required` от GitHub Actions app15368, enforce admins, forbid force-push/delete, conversation resolution; required human approvals0 + self-review. PR20 latest run38042697848 PASS; новые revisions требуют своих applicable checks.
 
 Trusted release запускает сборку и поставку для подходящего diff при push в `main` либо через штатный ручной dispatch только в `main` текущего repository. Для docs-only push выполняется selector, сборка и `production` пропускаются. Exact merged SHA проверяется заново; автоматический reuse пока не реализован. External Actions pinned full SHA. Default Docker build — Linux target architecture; проверенная VPS architecture должна совпасть, иначе stop.
+
+Квитанция `build_native.py` в job `build` содержит SHA-256 всех шести библиотек, включая `compressed_vfs.so`.
 
 Artifact — immutable GitHub Actions artifact `cryptowatcher-SHA-RUN_ID`, retention90 days, внутри bundle tar с allowlist `manifest.json`, `docker-compose.yml`, `image.tar.gz`. Release v1 связывает source SHA, build run, build Docker image ID, image archive SHA256, Compose SHA256, schema и architecture. Дополнительные `image_config_digest` и `image_manifest_digest` выводятся из config bytes и OCI manifest bytes самого архива; старый v1 без этих полей проверяется тем же способом. Registry digest N/A: registry в этой модели не используется, OCI archive manifest digest доступен отдельно.
 
@@ -87,7 +91,7 @@ Classic Docker и containerd могут иметь разные image ID для 
 
 PR image пересобирается trusted build после merge; его не выдаём за тот же binary artifact. На host загружается именно archive trusted build. Deployment record хранит host `image_id`, build image ID и оба archive digest; для post-check сравнивается immutable host ID.
 
-Один GitHub Environment `production`: eligible main builds/deploys; target только таблица выше, owner runtime configuration — host `.env`, owner domain settings — SQLite. Environment создан и protected-branches-only policy подтверждена admin API2026-10-10. До verified первой миграции `DEPLOY_ENABLED` отсутствует/false: build/artifact success означает delivery PENDING gate. После настройки нужны environment secrets `CW_DEPLOY_SSH_KEY`, `CW_SSH_KNOWN_HOSTS` и variable `DEPLOY_ENABLED=true`. Нет человеческого approval для каждого routine CD после первой проверенной поставки; future protections не обходятся.
+Один GitHub Environment `production`: eligible main builds/deploys; target только таблица выше, owner runtime configuration — host `.env`, owner domain settings — SQLite. Environment создан и protected-branches-only policy подтверждена admin API2026-10-10. До verified первой миграции `DEPLOY_ENABLED` отсутствует/false: build/artifact success означает delivery PENDING gate. В job `production` переменная окружения `DEPLOY_ENABLED` разрешает SSH-шаг при условии `true`. Этот шаг читает `CW_DEPLOY_SSH_KEY` для аутентификации и `CW_SSH_KNOWN_HOSTS` для проверки SSH host key. Предшествующий шаг загрузки артефакта использует токен GitHub Actions с `actions:read` из прав job. Нет человеческого approval для каждого routine CD после первой проверенной поставки; future protections не обходятся.
 
 GitHub workflow concurrency без cancellation stateful операции плюс host `flock` сериализуют switch/post-checks. Receiver повторно читает public primary main SHA после target lock и перед switch; старый candidate не перезапишет новую main revision. Новая main во время switch допускает завершение операции, затем следующий queued deploy. Если docs merge superseded pending code candidate, stale deploy прекращается; reviewed manual dispatch на текущем main восстанавливает delivery. Не повторять deployment ради RESUME.
 

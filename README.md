@@ -147,7 +147,8 @@ python -m cryptowatcher health
 
 ### Локальные проверки перед push
 
-Для изменений Markdown выполни проверку документации.
+Для изменений Markdown проверь наличие обязательных документов, локальные ссылки, якоря заголовков
+и закрытие блоков кода.
 
 ```bash
 python scripts/checks.py docs
@@ -194,7 +195,7 @@ wall durations в отчёте не являются billable usage.
 
 | Профильный этап | Canonical реализация / результат |
 | --- | --- |
-| Native | `scripts/build_native.py`, pinned sources; отсутствие native не заменяется fallback |
+| Native | `scripts/build_native.py`, pinned sources и SHA-256 шести библиотек, включая `compressed_vfs.so`. Отсутствие native блокирует этап |
 | Static | Тот же `checks.py quality`, включая docs/Ruff/mypy |
 | Tests | Тот же `checks.py test`: все discovered tests/recovery/security/async/export fixtures; отдельныйtemp/JUnit |
 | Image | Pinned Dockerfile exact SHA + `image_checks.py`:non-root, native, transition/private recovery, backup/hash/restart и storage |
@@ -216,9 +217,8 @@ Telegram/agent и30min/24h observation: для них нужны свои усл
 
 ### Штатные проверки GitHub Actions
 
-`python scripts/checks.py quality` проверяет ссылки и блоки документации, Ruff
-lint/format и mypy. `python scripts/checks.py test` запускает всю обнаруженную
-pytest-серию. `python scripts/checks.py all` объединяет эти стадии.
+`python scripts/checks.py quality` включает проверку документации, Ruff lint/format и mypy.
+`python scripts/checks.py test` запускает всю обнаруженную pytest-серию. `python scripts/checks.py all` объединяет эти стадии.
 Workflow `CI` (`ci.yml`) на PR использует `scripts/impact.py` для выбора docs
 или профиля с `quality`, `test`, совместной numeric/storage qualification, проверкой
 образа и пакета. Влияющие на runtime изменения в `main` проходят `Deploy`
