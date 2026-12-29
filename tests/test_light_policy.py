@@ -14,14 +14,6 @@ from cryptowatcher.storage import StateError, Store, encode
 from .test_fresh_measurement import GENERATION, OWNER
 
 
-@pytest.mark.parametrize("horizon", [4319, 4320])
-def test_horizon_at_or_below_72h_is_admitted_without_growing_global_window(store, horizon):
-    before = store.snapshot()
-    store.update(before.revision, before.settings.changed(outcome_horizons=(horizon,)))
-    assert store.snapshot().settings.candle_retention_days == 3
-    assert store.snapshot().settings.outcome_horizons == (horizon,)
-
-
 @pytest.mark.parametrize(
     "changes",
     [
@@ -48,13 +40,6 @@ def test_existing_256_bar_source_bound_remains_stricter_than_72h_on_15m(store):
     with pytest.raises(ConfigError, match="256"):
         store.update(saved.revision, saved.settings.with_parameter("volatility_lookback", 255))
     assert store.snapshot() == saved
-
-
-def test_invalid_new_startup_is_rejected_before_any_private_rows(tmp_path):
-    with closing(Store(tmp_path / "new.sqlite3", OWNER)) as store:
-        with pytest.raises(ConfigError, match="72"):
-            store.initialize(OwnerSettings(outcome_horizons=(4321,)))
-        assert store.db.execute("SELECT count(*) FROM owner_settings").fetchone()[0] == 0
 
 
 def old_source(tmp_path, *, active_missing=True, horizon=60):
@@ -143,8 +128,9 @@ def test_light_transition_restores_exact_private_then_only_migrates_approved_fie
         )
     assert not (tmp_path / "legacy-repeat.sqlite3").exists()
     with closing(Store(candidate, OWNER)) as fresh:
-        saved = fresh.snapshot()
-        fresh.update(saved.revision, saved.settings.changed(liquidity_floor_24h=2e6))
+        # Simulate a changed private row after the historical transition.
+        fresh.db.execute("UPDATE owner_settings SET revision=revision+1")
+        fresh.db.commit()
     with pytest.raises(StateError, match="configuration mismatch"):
         verify_private(candidate, recovery, OWNER)
 

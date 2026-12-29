@@ -49,7 +49,7 @@ def private_state(store: Store) -> dict[str, Any]:
 
 def light_private(value: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Only the agreed policy fields change; original recovery stays untouched."""
-    from .config import ConfigError, OwnerSettings
+    from .config import ArchivedOwnerSettings, ConfigError
     from .detector_config import validate_effective_configuration
 
     normalized = copy.deepcopy(value)
@@ -58,14 +58,17 @@ def light_private(value: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]
         raise StateError("Private transition owner row mismatch")
     row = owners[0]
     payload = json.loads(row[2])
-    original = OwnerSettings.from_payload(payload)
+    original = ArchivedOwnerSettings.decode(payload)
     changed = {}
     for key, target in (("candle_retention_days", 3), ("active_detectors", list(original.active_detectors))):
         if key not in payload or payload[key] != target:
             changed[key] = {"before": payload.get(key, "ABSENT"), "after": target}
             payload[key] = target
     try:
-        validate_effective_configuration(OwnerSettings.from_payload(payload))
+        legacy = ArchivedOwnerSettings.decode(payload)
+        if max(legacy.outcome_horizons) > 72 * 60 or legacy.detail_retention_days != 30:
+            raise ConfigError("Historical transition requires horizons within 72 hours and 30 detail days")
+        validate_effective_configuration(legacy)
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
     if changed:
