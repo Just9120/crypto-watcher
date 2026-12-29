@@ -128,20 +128,3 @@ def status(db: sqlite3.Connection) -> dict[str, Any]:
     if state[2]:
         return {"state": "UNSET_EVENT_METADATA", "unclassified_event_records": state[2]}
     return {"state": "COMPLETE", "event_records": events, "namespaces": [tuple(r) for r in counts]}
-
-
-def query(db: sqlite3.Connection, table: str, generation: int) -> tuple[str, tuple[int, ...]]:
-    if table not in TABLES:
-        raise ValueError("Unknown cohort query source")
-    fields = (
-        ",".join(cohort_meter.FIELDS)
-        if table == "market_cohorts"
-        else "revision"
-        if table == "market_cohort_revisions"
-        else "value"
-    )
-    if not active(db):
-        return f"SELECT {fields},n FROM {table} WHERE generation=?", (generation,)
-    cold_table = table.replace("market_", "market_cold_", 1)
-    source = f"(SELECT {fields},n FROM {table} WHERE generation=? UNION ALL SELECT {fields},n FROM {cold_table} WHERE generation=1)"
-    return f"SELECT {fields},SUM(n) AS n FROM {source} GROUP BY {fields}", (generation,)

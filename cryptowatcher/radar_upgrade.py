@@ -169,10 +169,16 @@ def _transfer(source: Store, target: Store, now_ms: int) -> None:
             copy_card(event_id)
 
 
+def _require_unused_path(destination: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        path = destination.with_name(destination.name + suffix)
+        if os.path.lexists(path):
+            raise FileExistsError(path)
+
+
 def upgrade(source_path: Path, destination: Path, owner_id: int, *, now_ms: int | None = None) -> None:
     """Publish only a verified, closed database. The source and existing destinations are preserved."""
-    if destination.exists():
-        raise FileExistsError(destination)
+    _require_unused_path(destination)
     if not source_path.is_file():
         raise StateError("Source database missing")
     with (
@@ -188,11 +194,14 @@ def upgrade(source_path: Path, destination: Path, owner_id: int, *, now_ms: int 
                 raise StateError("Source already uses the personal radar schema")
             with target.db:
                 _transfer(source, target, now_ms if now_ms is not None else time.time_ns() // 1_000_000)
-            if target.db.execute("PRAGMA integrity_check").fetchall()[0][0] != "ok":
-                raise StateError("Working database integrity check failed")
             target.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        with closing(Store(staged, owner_id, readonly=True)) as checked:
+        with closing(Store(staged, owner_id, readonly=True, personal_radar=True)) as checked:
             checked.snapshot()
+            if [row[0] for row in checked.db.execute("PRAGMA integrity_check")] != ["ok"]:
+                raise StateError("Working database integrity check failed")
+            if checked.db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise StateError("Working database foreign key check failed")
+        _require_unused_path(destination)
         if os.name == "nt":
             staged.rename(destination)  # Windows rename fails if the target already exists.
         else:

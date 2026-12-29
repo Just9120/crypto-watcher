@@ -271,3 +271,53 @@ def test_cleanup_revisits_newly_expired_condition_between_market_waves(tmp_path)
             engine.expire_retired_state(instruments, {"spot", "linear"}, NOW + elapsed * 1000)
         assert engine.history.get(retired) is None
         assert engine.history.count("condition:") == len(instruments)
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_upgrade_preserves_preexisting_destination_journals(legacy_radar_database, tmp_path, suffix):
+    target = tmp_path / "prepared.sqlite"
+    leftover = target.with_name(target.name + suffix)
+    leftover.write_bytes(b"existing deployment data")
+    original = legacy_radar_database.read_bytes()
+    with pytest.raises(FileExistsError):
+        upgrade(legacy_radar_database, target, 100001, now_ms=NOW)
+    assert leftover.read_bytes() == b"existing deployment data"
+    assert legacy_radar_database.read_bytes() == original
+    assert not target.exists()
+
+
+async def test_upgraded_pending_signal_expires_during_downtime_without_replay(
+    legacy_radar_database, tmp_path
+):
+    target = tmp_path / "prepared.sqlite"
+    resumed_at = NOW + 86_400_000
+    upgrade(legacy_radar_database, target, 100001, now_ms=resumed_at)
+    bot = SimpleNamespace(send_message=AsyncMock())
+    with closing(Store(target, 100001, personal_radar=True)) as store:
+        pending = candidate(History(store))
+        await delivery(store).send_due(bot, resumed_at)
+    with closing(Store(target, 100001, personal_radar=True)) as store:
+        history = History(store)
+        assert history.get("outbox:telegram:" + pending["delivery_id"])["state"] == "EXPIRED_LIVE"
+        assert history.count("pending:telegram:") == 0
+        await delivery(store).send_due(bot, resumed_at + 1000)
+    bot.send_message.assert_not_awaited()
+
+
+def test_upgrade_refuses_to_publish_dangling_expiry(legacy_radar_database, tmp_path, monkeypatch):
+    from cryptowatcher import radar_upgrade
+
+    transfer = radar_upgrade._transfer
+
+    def damaged(source, target, now_ms):
+        target.db.execute("PRAGMA foreign_keys=OFF")
+        transfer(source, target, now_ms)
+        target.db.execute("INSERT INTO radar_service_expiry VALUES('orphan', 1)")
+
+    monkeypatch.setattr(radar_upgrade, "_transfer", damaged)
+    destination = tmp_path / "prepared.sqlite"
+    original = legacy_radar_database.read_bytes()
+    with pytest.raises(StateError, match="foreign key"):
+        upgrade(legacy_radar_database, destination, 100001, now_ms=NOW)
+    assert not destination.exists()
+    assert legacy_radar_database.read_bytes() == original
