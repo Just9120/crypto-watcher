@@ -428,6 +428,8 @@ class _FrozenCandidate(Store):
         # This converter freezes a schema1 candidate, without market-layout
         # tables or the live Store initialization/migration path.
         self.bounded = False
+        self.personal_radar = False
+        self.has_radar_cards = False
         self.readonly = True
 
     def snapshot(self) -> Snapshot:

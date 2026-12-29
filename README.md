@@ -21,8 +21,6 @@ python -m cryptowatcher.radar_upgrade --source /data/legacy.sqlite3 --destinatio
 - [Runtime boundaries](docs/architecture.md)
 - [CI/CD, VPS target, первая поставка и recovery](docs/runbooks/delivery.md)
 - [Рабочая база и проверка нагрузки](docs/runbooks/radar-storage.md)
-- [Исторический tooling: конвертация qualified history backup](docs/runbooks/delivery.md#изолированная-конвертация-legacy-history-backup)
-- [Исторический tooling: compact snapshot](docs/runbooks/delivery.md#read-only-измерение-compact-current-dataset)
 - [Repository procedures](AGENTS.md) и [CI/CD configuration contract](ci-cd-rules.md)
 
 Рабочее хранение ограничено данными текущих расчётов, сигналов, дайджеста и доставки. Настройки владельца и закрепления сохраняются между запусками. См. [требования к радару](docs/product_scope.md).

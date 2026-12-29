@@ -337,7 +337,7 @@ class Store:
                 self.db.execute("BEGIN")
             if not personal_radar and (not readonly or not has_cards or version == 2):
                 self._configure_archive_sql()
-            self._configure_connection(path, readonly=readonly)
+            self._configure_connection(path, readonly=readonly, radar_tables=version == 0 or has_cards)
             if readonly:
                 self.db.rollback()
         except BaseException:
@@ -406,7 +406,7 @@ class Store:
             "cw_numeric_json", 1, lambda raw: encode(projection(self.db, json_payload(raw)))
         )
 
-    def _configure_connection(self, path: Path, *, readonly: bool) -> None:
+    def _configure_connection(self, path: Path, *, readonly: bool, radar_tables: bool) -> None:
         self.db.row_factory = sqlite3.Row
         self.bounded = self.db.execute("PRAGMA user_version").fetchone()[0] == 2
         if self.bounded:
@@ -532,29 +532,30 @@ class Store:
                 align_empty(self.db)
             if not self.bounded:
                 create_schema(self.db)
-            self.db.executescript("""
-                CREATE TABLE IF NOT EXISTS radar_service_expiry(
-                    key TEXT PRIMARY KEY REFERENCES runtime(key) ON DELETE CASCADE,
-                    finished_ms INTEGER NOT NULL
-                ) WITHOUT ROWID;
-                CREATE INDEX IF NOT EXISTS radar_service_age ON radar_service_expiry(finished_ms);
-                CREATE TABLE IF NOT EXISTS radar_movement(
-                    episode_id TEXT PRIMARY KEY, state TEXT NOT NULL, available_ms INTEGER NOT NULL,
-                    strength REAL NOT NULL, pending_id TEXT, payload TEXT NOT NULL
-                ) WITHOUT ROWID;
-                CREATE INDEX IF NOT EXISTS radar_movement_state ON radar_movement(state,available_ms);
-                CREATE TABLE IF NOT EXISTS radar_signal_card(
-                    event_id TEXT PRIMARY KEY, observed_ms INTEGER NOT NULL, payload TEXT NOT NULL
-                ) WITHOUT ROWID;
-                CREATE INDEX IF NOT EXISTS radar_signal_time ON radar_signal_card(observed_ms,event_id);
-                CREATE TABLE IF NOT EXISTS radar_digest_signal(
-                    event_id TEXT PRIMARY KEY, observed_ms INTEGER NOT NULL,
-                    episode_id TEXT NOT NULL, market TEXT NOT NULL, instrument TEXT NOT NULL,
-                    detector TEXT NOT NULL, direction TEXT NOT NULL, strength REAL NOT NULL,
-                    turnover_ratio REAL
-                ) WITHOUT ROWID;
-                CREATE INDEX IF NOT EXISTS radar_digest_period ON radar_digest_signal(observed_ms);
-            """)
+            if radar_tables:
+                self.db.executescript("""
+                    CREATE TABLE IF NOT EXISTS radar_service_expiry(
+                        key TEXT PRIMARY KEY REFERENCES runtime(key) ON DELETE CASCADE,
+                        finished_ms INTEGER NOT NULL
+                    ) WITHOUT ROWID;
+                    CREATE INDEX IF NOT EXISTS radar_service_age ON radar_service_expiry(finished_ms);
+                    CREATE TABLE IF NOT EXISTS radar_movement(
+                        episode_id TEXT PRIMARY KEY, state TEXT NOT NULL, available_ms INTEGER NOT NULL,
+                        strength REAL NOT NULL, pending_id TEXT, payload TEXT NOT NULL
+                    ) WITHOUT ROWID;
+                    CREATE INDEX IF NOT EXISTS radar_movement_state ON radar_movement(state,available_ms);
+                    CREATE TABLE IF NOT EXISTS radar_signal_card(
+                        event_id TEXT PRIMARY KEY, observed_ms INTEGER NOT NULL, payload TEXT NOT NULL
+                    ) WITHOUT ROWID;
+                    CREATE INDEX IF NOT EXISTS radar_signal_time ON radar_signal_card(observed_ms,event_id);
+                    CREATE TABLE IF NOT EXISTS radar_digest_signal(
+                        event_id TEXT PRIMARY KEY, observed_ms INTEGER NOT NULL,
+                        episode_id TEXT NOT NULL, market TEXT NOT NULL, instrument TEXT NOT NULL,
+                        detector TEXT NOT NULL, direction TEXT NOT NULL, strength REAL NOT NULL,
+                        turnover_ratio REAL
+                    ) WITHOUT ROWID;
+                    CREATE INDEX IF NOT EXISTS radar_digest_period ON radar_digest_signal(observed_ms);
+                """)
             if os.name != "nt":
                 path.chmod(0o600)
         self.has_radar_cards = bool(

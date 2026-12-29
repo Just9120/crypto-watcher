@@ -323,7 +323,7 @@ class History:
                 finished = value.get("at_ms")
             elif key.startswith("digest-skipped:"):
                 finished = value.get("through_end_ms")
-            if type(finished) is int:
+            if self.store.has_radar_cards and type(finished) is int:
                 self.store.db.execute(
                     "INSERT OR REPLACE INTO radar_service_expiry VALUES(?,?)", (PREFIX + key, finished)
                 )
@@ -487,7 +487,11 @@ class History:
                     self.put(version_key, packed)
             finally:
                 self.codec.source_stream = None
-        if kind == "event" and (head is None or value["revision"] > head["revision"]):
+        if (
+            self.store.has_radar_cards
+            and kind == "event"
+            and (head is None or value["revision"] > head["revision"])
+        ):
             self.record_digest_signal(value)
         if not direct and (head is None or value["revision"] > head["revision"]):
             self.put(f"{kind}-head:{key}", self._head(kind, value, version_key, bounded=self.store.bounded))

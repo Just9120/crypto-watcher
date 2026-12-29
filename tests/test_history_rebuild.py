@@ -11,7 +11,7 @@ import pytest
 from cryptowatcher.config import OwnerSettings
 from cryptowatcher.events import PREFIX, History
 from cryptowatcher.history_rebuild import _CopyCodec, feed, rebuild
-from cryptowatcher.storage import IntegrityError, StateError, Store, encode
+from cryptowatcher.storage import IntegrityError, StateError, Store, create_schema, encode
 
 from .test_history_heads import record
 
@@ -341,7 +341,7 @@ def test_rebuild_preserves_real_production_strength_in_revision_and_head(tmp_pat
 
 def test_rebuild_keeps_large_integer_projections_without_json1_rounding(tmp_path):
     source, _ = closed_backup(tmp_path)
-    database = Store(source, 233382575)
+    database = original_store(source)
     with database.db:
         history = History(database)
         value = {**record("event", "record-0"), "strength": 2**100 + 123}
@@ -356,9 +356,17 @@ def test_rebuild_keeps_large_integer_projections_without_json1_rounding(tmp_path
         assert History(restored).get("event-head:record-0")["strength"] == 2**100 + 123
 
 
+def original_store(path):
+    with closing(sqlite3.connect(path)) as database:
+        create_schema(database)
+    store = Store(path, 233382575)
+    assert not store.db.execute("SELECT name FROM sqlite_schema WHERE name GLOB 'radar_*'").fetchall()
+    return store
+
+
 def closed_backup(tmp_path, *, conflict=None):
     path = tmp_path / "closed.sqlite3"
-    source = Store(path, 233382575)
+    source = original_store(path)
     source.initialize(OwnerSettings())
     history = History(source)
     with source.db:
@@ -391,7 +399,7 @@ def test_rebuild_preserves_shared_window_blocks_and_exact_compact_revisions(tmp_
     from cryptowatcher.history_codec import BLOB_PREFIX, MARKER
 
     source = tmp_path / "shared-source.sqlite3"
-    with closing(Store(source, 233382575)) as store:
+    with closing(original_store(source)) as store:
         store.initialize(OwnerSettings())
         history = History(store)
         for i in range(3):
@@ -429,7 +437,7 @@ def test_storage_marker_in_plain_text_does_not_skip_legacy_compaction(tmp_path):
     from cryptowatcher.history_codec import MARKER
 
     source = tmp_path / "marker-text.sqlite3"
-    with closing(Store(source, 233382575)) as store:
+    with closing(original_store(source)) as store:
         store.initialize(OwnerSettings())
         history = History(store)
         value = {**record("event", "marker-text"), "explanation": "literal " + MARKER}
@@ -456,7 +464,7 @@ def test_preserving_compact_revisions_still_rejects_invalid_shared_graph(tmp_pat
     from cryptowatcher.history_codec import MARKER
 
     source = tmp_path / "invalid-shared-source.sqlite3"
-    with closing(Store(source, 233382575)) as store:
+    with closing(original_store(source)) as store:
         store.initialize(OwnerSettings())
         history = History(store)
         with store.db:
