@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 import uuid
 from collections.abc import Collection
 from contextlib import nullcontext
@@ -632,9 +633,18 @@ class EventEngine:
     def expire_retired_state(
         self, instruments: Collection[str], discovered: Collection[str], now_ms: int
     ) -> None:
-        """Visit one symbol in one indexed namespace after delivery, including rows predating restart."""
+        """Sweep indexed symbol ranges after delivery with a bounded per-tick budget."""
         if not self.store.personal_radar or not discovered:
             return
+        deadline = time.monotonic() + 0.002
+        for _ in range(12):
+            self._visit_retired_state(instruments, discovered, now_ms)
+            if time.monotonic() >= deadline:
+                break
+
+    def _visit_retired_state(
+        self, instruments: Collection[str], discovered: Collection[str], now_ms: int
+    ) -> None:
         groups = ("condition:", "diagnostic:", "context-diagnostic:")
         prefix = PREFIX + groups[self._retired_state_group]
         row = self.store.db.execute(

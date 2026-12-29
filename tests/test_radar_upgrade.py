@@ -253,3 +253,21 @@ def test_retired_detector_state_expires_only_after_market_discovery_and_movement
             assert history.get(f"{prefix}{absent}/5m{suffix}") is None
             for kept in (active, recent, unavailable):
                 assert history.get(f"{prefix}{kept}/5m{suffix}") is not None
+
+
+def test_cleanup_revisits_newly_expired_condition_between_market_waves(tmp_path):
+    with closing(Store(tmp_path / "radar.sqlite", 100001, personal_radar=True)) as store:
+        store.initialize(OwnerSettings())
+        engine = EventEngine(store)
+        instruments = {f"{market}/SIM{i:03d}USDT" for market in ("spot", "linear") for i in range(206)}
+        retired = "condition:linear/000RETIREDUSDT/5m:price:UP"
+        with store.db:
+            for key in instruments:
+                engine.history.put(f"condition:{key}/5m:price:UP", {"last_ms": NOW})
+            engine.history.put(retired, {"last_ms": NOW - 3_600_000})
+        engine.expire_retired_state(instruments, {"spot", "linear"}, NOW - 1)
+        assert engine.history.get(retired) is not None
+        for elapsed in range(2, 301, 2):
+            engine.expire_retired_state(instruments, {"spot", "linear"}, NOW + elapsed * 1000)
+        assert engine.history.get(retired) is None
+        assert engine.history.count("condition:") == len(instruments)
