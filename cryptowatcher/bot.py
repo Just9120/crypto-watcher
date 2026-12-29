@@ -239,7 +239,7 @@ class Controller:
         if (
             query is not None
             and str(query.data or "").startswith("ui:")
-            and not str(query.data).startswith(("ui:eventfile:", "ui:statsfile:", "ui:diag:file"))
+            and not str(query.data).startswith(("ui:eventfile:", "ui:diag:file"))
             and isinstance(markup, InlineKeyboardMarkup)
             and len(chunks) == 1
         ):

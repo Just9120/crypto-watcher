@@ -410,6 +410,14 @@ async def test_event_details_distinguish_muted_observation_and_preserve_original
     await deck.handle(request, None)
     text = "\n".join(call.args[0] for call in request.effective_message.reply_text.call_args_list)
     assert "монета была заглушена" in text and "Event ID" in text and "Цена отсчёта" in text
+    more = update(callback="ui:eventmore:" + event["event_id"])
+    await deck.handle(more, None)
+    markup = more.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+    assert any(
+        b.text == "Карточка сигнала (JSON)" and b.callback_data == "ui:eventfile:" + event["event_id"]
+        for row in markup.inline_keyboard
+        for b in row
+    )
     request = update(callback="ui:eventfile:" + event["event_id"])
     request.effective_message.reply_document = AsyncMock()
     await deck.handle(request, None)
@@ -497,7 +505,7 @@ async def test_all_visible_readonly_panels_have_working_callbacks_and_bounded_da
                         not data
                         or data in seen
                         or data.startswith(mutating)
-                        or data.startswith(("ui:statsfile:", "ui:stats:", "ui:input:", "ui:cancel:"))
+                        or data.startswith(("ui:input:", "ui:cancel:"))
                     ):
                         continue
                     assert len(data.encode()) <= 64

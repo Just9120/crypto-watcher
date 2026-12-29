@@ -970,7 +970,7 @@ class ControlDeck:
                     if action == "eventmute"
                     else [
                         [("Монета", copied[2][0][1])],
-                        [("Полные исходные данные", "ui:eventfile:" + parts[1])],
+                        [("Карточка сигнала (JSON)", "ui:eventfile:" + parts[1])],
                     ]
                 )
                 if not back:
