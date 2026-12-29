@@ -310,6 +310,13 @@ async def case(*, source_revision, bootstrap_only=False, warm_start=True, first_
                 market.instruments[inst.key] = inst
                 market.tickers[inst.key] = {"turnover24h": "2000000", "lastPrice": "100"}
                 stream_inventory.extend((kind, symbol, tf, f"{inst.key}/{tf}") for tf in TIMEFRAMES)
+            market.metadata_at[kind] = time.monotonic()
+            market.tickers_at[kind] = time.monotonic()
+        retired_condition = "condition:linear/000RETIREDUSDT/5m:price:UP"
+        with store.db:
+            c.history.put(
+                retired_condition, {"last_ms": BASE - 3_600_001, "non_signal_bars": 2, "blocked": False}
+            )
         owner = store.snapshot()
         store.update(
             owner.revision,
@@ -723,6 +730,7 @@ async def case(*, source_revision, bootstrap_only=False, warm_start=True, first_
             ),
             priority_stage_times=bool(priority_deliveries)
             and all(valid_priority_timing(d["timing"], d["adapter_ack_ms"]) for d in priority_deliveries),
+            retired_condition_removed=c.history.get(retired_condition) is None,
             ordinary_telegram=bool(telegram_outside),
             telegram_queue_drains=result["telegram_pending"] == 0 and before_second["telegram"] == 0,
         )
