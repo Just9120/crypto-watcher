@@ -322,9 +322,11 @@ def diagnostic_summary(data: dict[str, Any]) -> str:
     last_ack = priority_acks.get("last_ack", {})
     if last_ack:
         late = priority_acks.get("last_late_ack")
-        text = "срок нарушен" if last_ack["state"] == "LATE" else "в срок"
+        text = {"LATE": "срок нарушен", "ON_TIME": "в срок"}.get(last_ack.get("state"), "срок неизвестен")
+        lag = last_ack.get("lag_ms")
+        duration = f", {amount(lag / 1000)} с" if type(lag) is int else ""
         lines.append(
-            f"Telegram · последний приоритетный ACK: {text}, {amount(last_ack['lag_ms'] / 1000)} с. "
+            f"Telegram · последний приоритетный ACK: {text}{duration}. "
             f"Просрочено {amount(priority_acks.get('late_acks'))} из "
             f"{amount(priority_acks.get('measured_acks'))} измеренных ACK."
         )

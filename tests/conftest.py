@@ -40,6 +40,24 @@ def legacy_radar_database(tmp_path):
 
 
 @pytest.fixture
+def legacy_settled_database(tmp_path):
+    """Disposable copy produced by bfc4c7a after eight horizon jobs were processed."""
+    path = tmp_path / "legacy-settled.sqlite3"
+    fixture = Path(__file__).with_name("fixtures") / "legacy-settled-bfc4c7a.sqlite3.gz"
+    path.write_bytes(gzip.decompress(fixture.read_bytes()))
+    return path
+
+
+@pytest.fixture
+def legacy_settled_store(legacy_settled_database):
+    instance = Store(legacy_settled_database, 100001)
+    try:
+        yield instance
+    finally:
+        instance.close()
+
+
+@pytest.fixture
 def legacy_radar_store(legacy_radar_database):
     instance = Store(legacy_radar_database, 100001, readonly=True)
     try:

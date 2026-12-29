@@ -8,21 +8,16 @@ import pytest
 from cryptowatcher import episode_cohort_index, packet_store
 from cryptowatcher import record_relocation as relocation
 from cryptowatcher.events import History
-from cryptowatcher.outcomes import OutcomeWorker
 from cryptowatcher.record_blocks import KINDS, Coordinate
-from cryptowatcher.sources import Sources
 from cryptowatcher.storage import StateError, Store, encode
 from tests.catalogue_fixture import move_events
-from tests.legacy_market import MINUTE, NOW, future, observe
+from tests.legacy_market import load_legacy_records
 from tests.test_bounded_storage import bounded
 
 
 def fragmented(store):
     bounded(store)
-    worker = OutcomeWorker(store)
-    observe(store, worker)
-    Sources(store).put("spot/BTCUSDT/1m", future())
-    worker.work(NOW + 61 * MINUTE, batch=200)
+    load_legacy_records(store)
     move_events(store, ("event", "outcome"))
     relocation.install(store)
     return [

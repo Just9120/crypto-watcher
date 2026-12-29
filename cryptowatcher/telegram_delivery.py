@@ -137,17 +137,19 @@ class TelegramDelivery:
         }
         if status["priority"]:
             deadline_ms = close_ms + PRIORITY_ACK_SLO_MS
-            late = ack_ms > deadline_ms
+            admitted_ms = candidate.get("priority_admitted_ms", close_ms)
+            valid_clock = type(admitted_ms) is int and 0 < close_ms <= admitted_ms <= ack_ms
+            late = valid_clock and ack_ms > deadline_ms
             previous_failure = next(
                 (attempt["result"] for attempt in reversed(candidate["attempts"][:-1])),
                 None,
             )
             slo = {
-                "state": "LATE" if late else "ON_TIME",
+                "state": ("LATE" if late else "ON_TIME") if valid_clock else "INVALID_CLOCK",
                 "close_ms": close_ms,
                 "deadline_ms": deadline_ms,
                 "ack_ms": ack_ms,
-                "lag_ms": max(0, ack_ms - close_ms),
+                "lag_ms": ack_ms - close_ms if valid_clock else None,
                 "previous_attempt_result": previous_failure,
             }
             attempts = candidate["attempts"]
@@ -186,13 +188,16 @@ class TelegramDelivery:
             totals = self.store.get_runtime(TELEGRAM_ACK_SLO_KEY, {})
             acknowledgement = {**slo, "delivery_id": candidate["delivery_id"]}
             totals.update(
-                measured_acks=totals.get("measured_acks", 0) + 1,
+                measured_acks=totals.get("measured_acks", 0) + int(valid_clock),
                 acked_tracked_alerts=totals.get("acked_tracked_alerts", 0)
                 + int(candidate.get("priority_admission_tracked") is True),
                 late_acks=totals.get("late_acks", 0) + int(late),
-                max_lag_ms=max(totals.get("max_lag_ms", 0), slo["lag_ms"]),
                 last_ack=acknowledgement,
             )
+            if valid_clock:
+                totals["max_lag_ms"] = max(totals.get("max_lag_ms", 0), ack_ms - close_ms)
+            else:
+                totals["invalid_clock_acks"] = totals.get("invalid_clock_acks", 0) + 1
             if late:
                 totals["last_late_ack"] = acknowledgement
             self.store.db.execute(RUNTIME_UPSERT, (TELEGRAM_ACK_SLO_KEY, encode(totals)))

@@ -2,7 +2,7 @@ import pytest
 
 from cryptowatcher.storage_meter import report
 from tests.legacy_market import NOW
-from tests.test_capacity import bounded
+from tests.test_bounded_storage import bounded
 
 
 @pytest.mark.parametrize("mode", ["hot", "tile", "fallback"])

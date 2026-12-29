@@ -7,8 +7,8 @@ from telegram.error import Forbidden, RetryAfter, TelegramError
 
 from cryptowatcher.digest import Digest, aggregate
 from cryptowatcher.events import History, identity
-from cryptowatcher.outcomes import MINUTE
 from cryptowatcher.storage import Store
+from tests.legacy_market import MINUTE
 
 
 def test_empty_digest_distinguishes_absent_observations_from_zero_return():

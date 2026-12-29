@@ -129,7 +129,9 @@ def test_process_timeout_has_safe_primary_code_and_actions_classification(monkey
     assert result["runtime_state"] == "UNCONFIRMED" and "secret" not in json.dumps(result)
 
 
-def test_real_schema2_archived_backup_restores_every_table_and_domain_value(legacy_radar_store, tmp_path, monkeypatch):
+def test_real_schema2_archived_backup_restores_every_table_and_domain_value(
+    legacy_radar_store, tmp_path, monkeypatch
+):
     store = legacy_radar_store
     original = list(store.db.iterdump())
     scratch = tmp_path / "scratch"

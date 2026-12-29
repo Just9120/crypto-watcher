@@ -12,6 +12,7 @@ from cryptowatcher.config import TIMEFRAMES, InstrumentProfile, OwnerSettings
 from cryptowatcher.events import History
 from cryptowatcher.ingestion import BybitRadar, shards, topic
 from cryptowatcher.market import MarketError
+from cryptowatcher.source_context import at
 from cryptowatcher.sources import Candle
 from cryptowatcher.storage import Store
 from cryptowatcher.universe import classify
@@ -648,6 +649,22 @@ def test_closed_observation_honors_current_scope_before_subscription_reconcile(r
     )
     radar.publish_observation(stream, live=True)
     radar.on_observation.assert_not_called()
+
+
+async def test_discovery_keeps_public_context_without_duplicate_classification_rows(radar, monkeypatch):
+    instrument, _ = classify("spot", metadata(symbol="BTCUSDT"))
+    key = instrument.key
+    rejected = "spot/OLDUSDT"
+    discovery = AsyncMock(side_effect=[({key: instrument}, {rejected: "ineligible"}), ({}, {})])
+    monkeypatch.setattr(ingestion, "discover", discovery)
+    monkeypatch.setattr(radar, "refresh_tickers", AsyncMock())
+    monkeypatch.setattr(radar, "reconcile", AsyncMock())
+    await radar.refresh(radar.store.snapshot().settings)
+    assert discovery.await_count == 2
+    assert radar.quarantine[rejected] == "ineligible"
+    assert at(radar.store, "instrument", key, radar.server_now())["metadata"] == instrument.metadata
+    assert radar.store.get_runtime(f"source:v1:metadata:{key}") is None
+    assert radar.store.get_runtime(f"source:v1:quarantine:{rejected}") is None
 
 
 async def test_rest_refresh_cannot_restore_scope_from_before_owner_change(radar, monkeypatch):
@@ -2401,7 +2418,9 @@ async def test_rest_bootstrap_history_never_queues_live(radar, infrastructure):
     radar._get = AsyncMock(return_value={"time": NOW, "result": {"list": history()}})
     await radar.backfill("spot/BTCUSDT/1m")
     saved = History(radar.store)
-    assert saved.events() and all(not e["live"] for e in saved.events())
+    assert radar.sources.rows("spot/BTCUSDT/1m", 1)
+    assert not saved.events()
+    assert not radar.store.db.execute("SELECT 1 FROM radar_digest_signal LIMIT 1").fetchone()
     assert not saved.items("pending:") and not saved.items("active:")
     await radar.close()
 

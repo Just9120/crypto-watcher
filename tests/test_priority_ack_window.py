@@ -71,3 +71,17 @@ def test_page_accounting_uses_sqlite_pages_once_and_keeps_uncheckpointed_bytes_s
     assert result["working_file_bytes"] == 442
     assert result["snapshot_minus_database_file_bytes"] == 50
     assert page_accounting(storage, {**measured, "total_index_bytes": 350})["state"] == "INCONSISTENT"
+
+
+def test_wave_requires_comparable_timestamps_even_when_total_ack_meets_the_deadline():
+    from scripts.tiered_radar_probe import valid_priority_timing
+
+    receipt = dict(
+        close_ms=100, receipt_ms=101, detection_ms=105, first_send_ms=110, last_send_ms=120, ack_ms=125
+    )
+    assert valid_priority_timing(receipt, 124)
+    assert valid_priority_timing(receipt, 125)
+    assert not valid_priority_timing({**receipt, "receipt_ms": 99}, 125)
+    assert not valid_priority_timing({**receipt, "detection_ms": None}, 125)
+    assert not valid_priority_timing(receipt, 119)
+    assert not valid_priority_timing(receipt, 126)

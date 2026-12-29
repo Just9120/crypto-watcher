@@ -30,7 +30,7 @@ from .detector_config import effective_parameters
 from .market import BybitREST, MarketError, RadarResult, evaluate_composite, finite
 from .source_context import CONTEXT_PREFIX, expire_retired_context, save
 from .sources import WINDOW_SIZE, Candle, Sources
-from .storage import RUNTIME_UPSERT, Store, encode
+from .storage import Store
 from .universe import CLASSIFICATION_VERSION, Instrument, active_instruments, discover, market_result
 from .watchlist import Watchlist
 
@@ -474,35 +474,7 @@ class BybitRadar(BybitREST):
             try:
                 if time.monotonic() - self.metadata_at.get(market, float("-inf")) >= METADATA_REFRESH_SECONDS:
                     instruments, quarantine = await discover(self, market)
-                    records = [
-                        (
-                            f"source:v1:metadata:{key}",
-                            encode(
-                                {
-                                    "classification": CLASSIFICATION_VERSION,
-                                    "metadata": value.metadata,
-                                    "server_ms": self.server_now(),
-                                    "reason": "eligible",
-                                }
-                            ),
-                        )
-                        for key, value in instruments.items()
-                    ]
-                    records += [
-                        (
-                            f"source:v1:quarantine:{key}",
-                            encode(
-                                {
-                                    "classification": CLASSIFICATION_VERSION,
-                                    "reason": reason,
-                                    "server_ms": self.server_now(),
-                                }
-                            ),
-                        )
-                        for key, reason in quarantine.items()
-                    ]
                     with self._timed("discovery_persistence"), self.store.db:
-                        self.store.db.executemany(RUNTIME_UPSERT, records)
                         for key, value in instruments.items():
                             save(
                                 self.store,
@@ -1211,7 +1183,7 @@ class BybitRadar(BybitREST):
             return True  # The next diagnostic pass may try again while this close is current.
         if len(rows) != 1:
             raise MarketError("invalid_close_repair_response")
-        candle = Candle.parse(rows[0], tf, "rest", int(time.time() * 1000), clock)
+        candle = Candle.parse(rows[0], tf, "rest", self.store.clock_ms(), clock)
         if candle.start != start:
             raise MarketError("invalid_close_repair_boundary")
         # A historical event with this candle's identity would consume a later
@@ -1354,7 +1326,7 @@ class BybitRadar(BybitREST):
         clock = int(result["time"])
         raw_rows = self.recovery_rows(result, market, symbol)
         candles = [
-            Candle.parse(row, tf, "rest", int(time.time() * 1000), clock)
+            Candle.parse(row, tf, "rest", self.store.clock_ms(), clock)
             for row in raw_rows
             if int(finite(row[0])) + step <= clock
         ]
@@ -1429,7 +1401,7 @@ class BybitRadar(BybitREST):
         rows = self.recovery_rows(result, market, symbol)
         candles = sorted(
             [
-                Candle.parse(row, tf, "rest-history", int(time.time() * 1000), int(result["time"]))
+                Candle.parse(row, tf, "rest-history", self.store.clock_ms(), int(result["time"]))
                 for row in rows
             ],
             key=lambda c: c.start,
@@ -1582,7 +1554,7 @@ class BybitRadar(BybitREST):
                     ],
                     tf,
                     "websocket",
-                    int(time.time() * 1000) if received_ms is None else received_ms,
+                    self.store.clock_ms() if received_ms is None else received_ms,
                     int(message["ts"]),
                 )
                 if int(finite(row["end"])) != candle.end - 1:
@@ -1684,7 +1656,7 @@ class BybitRadar(BybitREST):
         while True:
             async with asyncio.timeout(65):
                 raw = await websocket.recv()
-            received_ms = int(time.time() * 1000)
+            received_ms = self.store.clock_ms()
             batch = [(json.loads(raw), received_ms)]
             buffered_bytes = len(raw.encode("utf-8")) if isinstance(raw, str) else len(raw)
             # Use one child task for the batch. The expected read-ahead timeout
@@ -1736,7 +1708,7 @@ class BybitRadar(BybitREST):
             async with asyncio.timeout(LIVE_READ_AHEAD_SECONDS):
                 while len(batch) < SUBSCRIPTION_SHARD_TOPICS and buffered_bytes < SUBSCRIPTION_BUFFER_BYTES:
                     raw = await websocket.recv()
-                    received_ms = int(time.time() * 1000)
+                    received_ms = self.store.clock_ms()
                     batch.append((json.loads(raw), received_ms))
                     buffered_bytes += len(raw.encode("utf-8")) if isinstance(raw, str) else len(raw)
         except TimeoutError:
@@ -1815,7 +1787,7 @@ class BybitRadar(BybitREST):
                                     raise TimeoutError("Subscription acknowledgement deadline")
                                 async with asyncio.timeout(remaining):
                                     raw = await websocket.recv()
-                                received_ms = int(time.time() * 1000)
+                                received_ms = self.store.clock_ms()
                                 message = json.loads(raw)
                                 # Subscription responses must not wait for cold source
                                 # reads, detector persistence or historical processing.

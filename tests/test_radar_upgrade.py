@@ -14,9 +14,32 @@ from cryptowatcher.storage import StateError, Store, legacy_source_sha256
 from .test_events import NOW, candidate, delivery, observe, selected
 
 
-async def test_clean_radar_delivers_without_installing_archive_sql(tmp_path):
+def test_upgrade_discards_settled_research_results_and_keeps_live_cards(legacy_settled_database, tmp_path):
+    with closing(Store(legacy_settled_database, 100001, readonly=True)) as source:
+        history = History(source)
+        results = history.items("outcome-head:")
+        assert len(results) == 8
+        assert any(result["state"] == "COMPLETE" and result["metrics"] for _, result in results)
+        source_cards = {event["event_id"] for _, event in history.items("event-head:") if event["live"]}
+        assert source_cards
+        destination = tmp_path / "personal.sqlite"
+        upgrade(source.path, destination, source.owner_id, now_ms=NOW)
+        with closing(Store(destination, source.owner_id, personal_radar=True)) as radar:
+            imported = History(radar)
+            assert {card["event_id"] for card in imported.events()} == source_cards
+            for prefix in ("outcome:", "outcome-head:", "outcome-job:", "outcome-pending:"):
+                assert imported.count(prefix) == 0
+            assert not radar.db.execute("SELECT 1 FROM sqlite_schema WHERE name GLOB 'market_*'").fetchone()
+        assert history.items("outcome-head:") == results
+
+
+async def test_clean_radar_delivers_without_installing_archive_sql(tmp_path, monkeypatch):
     from cryptowatcher.config import OwnerSettings
 
+    def archive_codec(*args, **kwargs):
+        pytest.fail("Live radar accessed the historical record codec")
+
+    monkeypatch.setattr("cryptowatcher.events.Codec", archive_codec)
     path = tmp_path / "personal.sqlite"
     with closing(Store(path, 100001, personal_radar=True)) as radar:
         radar.initialize(OwnerSettings())

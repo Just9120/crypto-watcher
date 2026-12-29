@@ -21,8 +21,8 @@ def future(start=NOW):
     ]
 
 
-def observe(store, worker, now=NOW):
-    engine = EventEngine(store, on_event=worker.admit)
+def observe(store, now=NOW):
+    engine = EventEngine(store)
     candles = [
         Candle.parse(
             [
@@ -43,3 +43,26 @@ def observe(store, worker, now=NOW):
     ]
     engine.observe("spot/BTCUSDT/1m", candles, 1e6, 0.01, now, live=True)
     return engine
+
+
+def load_legacy_records(store):
+    """Replay frozen record values into the legacy codec without evaluating signals or outcomes."""
+    import gzip
+    from contextlib import closing
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    from cryptowatcher.events import History
+    from cryptowatcher.storage import Store
+
+    fixture = Path(__file__).with_name("fixtures") / "legacy-settled-bfc4c7a.sqlite3.gz"
+    with TemporaryDirectory() as temporary:
+        path = Path(temporary) / "source.sqlite3"
+        path.write_bytes(gzip.decompress(fixture.read_bytes()))
+        with closing(Store(path, 100001, readonly=True)) as source, store.db:
+            original, target = History(source), History(store)
+            for kind in ("event", "episode", "outcome"):
+                for _, record in original.items(kind + ":"):
+                    target.version(kind, record)
+            for key, binding in original.items("history:"):
+                target.put(key, binding)

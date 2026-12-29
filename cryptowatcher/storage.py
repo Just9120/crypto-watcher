@@ -286,8 +286,7 @@ class Store:
         self.path = path
         self.owner_id = owner_id
         self.readonly = readonly
-        self.analytics_ranges: dict[tuple[str, int, int, int], tuple[tuple[Any, ...], int]] = {}
-        self.analytics_range_bytes = 0
+        self.personal_radar = personal_radar
         self.reference_cache: dict[tuple[str, str, str | bytes], tuple[str | bytes | OwnerSettings, int]] = {}
         self.reference_cache_bytes = 0
         self.clock_ms = lambda: int(time.time() * 1000)
@@ -563,8 +562,6 @@ class Store:
 
     def close(self) -> None:
         self.db.close()
-        self.analytics_ranges.clear()
-        self.analytics_range_bytes = 0
         self.reference_cache.clear()
         self.reference_cache_bytes = 0
 
@@ -735,6 +732,8 @@ class Store:
 
     def get_runtime(self, key: str, default: Any = None) -> Any:
         row = self.db.execute("SELECT payload_json FROM runtime WHERE key=?", (key,)).fetchone()
+        if self.personal_radar:
+            return json.loads(row[0]) if row else default
         if self.bounded:
             from .catalogue_reader import MISSING, lookup
 

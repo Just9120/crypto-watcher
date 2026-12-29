@@ -49,63 +49,13 @@ python -m cryptowatcher.radar_upgrade --source /data/legacy.sqlite3 --destinatio
 
 Target runtime: Python 3.11/Linux; PTB20.8 с job queue, HTTPx async, websockets17.1 и стандартный SQLite. APSW3.53.4.0 используется для bounded full validation private snapshots; Zstandard0.25.0 — для pre-deploy archives и lossless shared-body decoding. Lockfiles с hashes генерируются uv для Python3.11; `requirements.in` / `requirements-dev.in` — inputs, соответствующие `.txt` — canonical installation locks. Нужны только Telegram Bot API и public Bybit endpoints; Redis/DB server не требуются. Tests используют disposable fixtures и mocked adapters, без API tokens и сети.
 
-Isolated history converter дополнительно использует source-pinned yyjson0.12.0
-helper, собранный отдельной стадией Docker с fixed GCC image digest. Radar runtime
-его не выбирает. Linux dev/CI перед native tests выполняет из root:
+Для чтения прежних форматов базы, проверки копий и сборки Linux-образа используются нативные расширения SQLite и Python. В образ они входят готовыми. Перед локальными нативными тестами на Linux соберите их из корня репозитория:
 
 ```bash
 python scripts/build_native.py
 ```
 
-Команда требует GCC/C99 и проверяет upstream hashes; runtime image уже содержит
-готовый helper и license. `history_rebuild --backend native` требует этот artifact,
-`--backend python` выбирает прежний путь; default `auto` указывает фактический
-backend в результате. Windows local checks используют Python fallback, required
-Linux/image checks проверяют native artifact. Budget и data/recovery gates одинаковы.
-
-Та же команда собирает frozen-image VFS с pinned SQLite3.53.4 headers и
-Zstd1.5.7 decoder. Он выполняет прежний full `integrity_check`/CHECK через
-SQLite extension API, физически запрещает запись source и сохраняет общий
-deadline/CPU1/RAM4GiB. Mutable capture использует Python VFS; frozen source и
-recovery выбирают native helper при наличии Linux artifact. Отсутствующий helper
-оставляет portable Python path; повреждённый или несовместимый установленный
-helper прекращает validation. Frozen-image extension отделён от runtime БД. Native
-corruption/bounds/lifetime/deadline fixtures входят в required Linux suite.
-
-Эта же сборка создаёт `numeric_frame.so` ABI3 для bounded BP1/BR1 flat layout
-и read-only NF/NR/NS2 proof. Transpose только копирует байты без allocations или
-float arithmetic. Python проверяет BF1/checksum/Zstd bounds и OW mask, native
-flatten сохраняет прежние BR1/BP1 shape/identity/length checks, а native proof
-читает до64 current parent/ref rows на frame, проверяет прежние NR/NS2 preimages через
-OpenSSL из Python и NR2 header через pinned Zstd. Extension не пишет данные,
-проверяет до8frames за вызов с временным blob не более1153737B и не сохраняет
-connection/statement/cache; загрузка разрешена только на время
-установки exact artifact. Прежний shared pure cache остаётся1MiB. При отсутствии
-artifact работает portable path; повреждённый installed artifact прекращает
-чтение. Linux CI и image checks требуют корректный artifact, byte-exact parity
-и полный finite structural read в прежнем50s budget.
-
-Сборка также создаёт `frozen_codec.so` для чистых операций над прежними
-NR1/NR2, CJ3, SB2/JS1 и SB3: чтение leases, typed JSON и source values,
-проверка новых source bytes и неизменности сохранённых revisions. Python minor
-и размер указателя проверяются до загрузки Python objects; headers берутся из
-того же pinned runtime image. Formats, SQL ownership/CAS/retention guards и
-размеры caches сохраняются. Отсутствие helper или неподдержанный fast-path
-вход оставляют полный portable путь; повреждённый installed artifact закрывает
-операцию. Linux tests проверяют exact bytes/types/float bits, malformed inputs,
-fresh mutable outputs и reference lifetime, а ASAN/UBSAN — фактические CPython
-materialization paths. Эти проверки не заменяют whole-service throughput,
-shared-VPS capacity и непрерывное наблюдение.
-
-На Linux `packet_io.so` выполняет bounded incremental I/O арены через SQLite C API
-на текущем соединении Store. Закрытие временного BLOB не оставляет записей
-в списке weakrefs CPython. Границы опубликованных байтов, контрольные суммы,
-транзакция и schema арены сохраняются. Сборка образа проверяет чтение и запись
-через extension, локальный portable reader использует SQL slice.
-
-Конвертер также читает сохранённые gzip/Zstandard archives через bounded compressed
-image без дополнительной raw source copy. Explicit encoding/byte cap и полный набор
-source/candidate проверок описаны в [процедуре конвертации](docs/runbooks/delivery.md#изолированная-конвертация-legacy-history-backup).
+Сборка использует GCC и проверяет контрольные суммы исходников. Проверки старых форматов относятся к совместимости и восстановлению. Производительность рабочего радара измеряет [проверка волны закрытий](#проверка-волны-закрытий).
 
 Команды выполняются из root repository. Создать virtual environment:
 

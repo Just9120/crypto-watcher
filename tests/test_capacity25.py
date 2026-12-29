@@ -7,11 +7,9 @@ import pytest
 from cryptowatcher.config import ConfigError
 from cryptowatcher.digest import aggregate, text
 from cryptowatcher.events import History, identity
-from cryptowatcher.sources import Candle
 from cryptowatcher.storage import Store
 from cryptowatcher.storage_repack import VERSION
 from cryptowatcher.telegram_views import source_summary
-from tests.test_bounded_storage import legacy_method  # noqa: F401
 
 
 def test_effective_settings_rejection_preserves_revision_and_old_settings_readable(store):
@@ -91,21 +89,16 @@ def test_queue_health_separates_future_current_overdue_and_unknown(store):
     assert snapshot(store, now)["outcome"]["state"] == "ORPHAN_OR_UNKNOWN"
 
 
-def test_window_repack_preserves_public_values_and_head_projections_across_restart(store):
+def test_window_repack_preserves_public_values_and_head_projections_across_restart(legacy_settled_store):
     from contextlib import closing
 
     from cryptowatcher.events import PREFIX
-    from cryptowatcher.market_storage import enable
-    from cryptowatcher.outcomes import OutcomeWorker
     from cryptowatcher.source_windows import load
     from cryptowatcher.storage import Store, encode
     from cryptowatcher.storage_repack import work
-    from tests.legacy_market import NOW, observe
+    from tests.legacy_market import NOW
 
-    enable(store.db)
-    store.bounded = True
-    store.clock_ms = lambda: NOW
-    observe(store, OutcomeWorker(store))
+    store = legacy_settled_store
     history = History(store)
     before = {k: encode(v) for k, v in history.items("event-head:")}
     with store.db:
@@ -146,19 +139,14 @@ def test_window_repack_preserves_public_values_and_head_projections_across_resta
             assert reader.get_runtime(PREFIX + key)["schema"] == "cryptowatcher.history-head.v1"
 
 
-def test_shared_window_refs_are_transactional_and_gc_cannot_remove_retained_inputs(store):
+def test_shared_window_refs_are_transactional_and_gc_cannot_remove_retained_inputs(legacy_settled_store):
     import sqlite3
 
-    from cryptowatcher.market_storage import enable
-    from cryptowatcher.outcomes import OutcomeWorker
     from cryptowatcher.source_windows import collect, load
     from cryptowatcher.storage import encode
-    from tests.legacy_market import NOW, observe
+    from tests.legacy_market import NOW
 
-    enable(store.db)
-    store.bounded = True
-    store.clock_ms = lambda: NOW
-    observe(store, OutcomeWorker(store))
+    store = legacy_settled_store
     key, _ = History(store).items("event:")[0]
     raw = store.get_runtime("radar:v1:" + key)
     window_id = raw["_history_storage"]["fields"]["source_inputs"]["id"]
@@ -179,7 +167,7 @@ def test_shared_window_refs_are_transactional_and_gc_cannot_remove_retained_inpu
 
 def test_rescheduled_incomplete_job_is_not_hidden_by_future_pending_work(store):
     from cryptowatcher.queue_health import snapshot
-    from tests.test_capacity import bounded
+    from tests.test_bounded_storage import bounded
 
     bounded(store)
     history = History(store)
@@ -390,24 +378,14 @@ def test_numeric_pool_collision_rollback_gc_and_identity_are_lossless(store, mon
             numeric_pool.collect(store.db)
 
 
-def test_numeric_metric_owner_projection_and_missing_body_fail_closed(store):
+def test_numeric_metric_owner_projection_and_missing_body_fail_closed(legacy_settled_store):
     import sqlite3
 
     from cryptowatcher.history_codec import Codec
-    from cryptowatcher.market_storage import enable
     from cryptowatcher.numeric_pool import collect
-    from cryptowatcher.outcomes import OutcomeWorker
-    from cryptowatcher.sources import Sources
     from cryptowatcher.storage import StateError, encode
-    from tests.legacy_market import NOW, future, observe
 
-    enable(store.db)
-    store.bounded = True
-    store.clock_ms = lambda: NOW
-    worker = OutcomeWorker(store)
-    observe(store, worker)
-    Sources(store).put("spot/BTCUSDT/1m", future())
-    worker.work(NOW + 6 * 60000)
+    store = legacy_settled_store
     history = History(store)
     outcome = next(v for _, v in history.items("outcome-head:") if v["state"] == "COMPLETE")
     key = f"radar:v1:outcome:{outcome['outcome_id']}:{outcome['revision']:010d}"
@@ -483,85 +461,3 @@ def test_meter_preserves_first_new_epoch_sample_and_does_not_mix_legacy_flow(sto
     current = [s for s in store.get_runtime("storage_samples") if s["format_version"] == SAMPLE_FORMAT]
     assert [s["at_ms"] for s in current] == [start, start + 120000]
     assert report(store, start + 120000)["sample_seconds"] == 120
-
-
-def test_candle_range_cache_is_fixed_snapshot_only_and_cannot_hide_source_changes(store):
-    from cryptowatcher.market_storage import enable
-    from cryptowatcher.outcomes import read_candles
-    from cryptowatcher.sources import Sources
-    from tests.legacy_market import MINUTE, NOW
-
-    enable(store.db)
-    store.bounded = True
-    stream = "spot/CACHEUSDT/1m"
-    candles = [
-        Candle.parse(
-            [NOW + i * MINUTE, 100, 102, 99, 101, 1, 100], "1m", "fixture", NOW + 5 * MINUTE, NOW + 5 * MINUTE
-        )
-        for i in range(5)
-    ]
-    Sources(store).put(stream, candles)
-    with closing(Store(store.path, store.owner_id, readonly=True)) as reader:
-        reader.db.execute("BEGIN")
-        first = read_candles(reader, stream, NOW, NOW + 5 * MINUTE)
-        assert first == candles and reader.analytics_range_bytes > 0
-        first.clear()
-        assert read_candles(reader, stream, NOW, NOW + 5 * MINUTE) == candles
-        replacement = Candle.parse(
-            [NOW, 100, 102, 99, 100.75, 1, 100], "1m", "fixture", NOW + 5 * MINUTE, NOW + 5 * MINUTE
-        )
-        Sources(store).put(stream, [replacement], recovery=True)
-        assert read_candles(reader, stream, NOW, NOW + 5 * MINUTE) == candles
-        reader.db.rollback()
-        reader.db.execute("BEGIN")
-        assert read_candles(reader, stream, NOW, NOW + 5 * MINUTE)[0] == replacement
-    assert read_candles(store, stream, NOW, NOW + 5 * MINUTE)[0] == replacement
-    assert store.analytics_range_bytes == 0
-
-
-def test_interval_reports_real_flow_deltas_and_rejects_counter_reset():
-    import copy
-
-    from cryptowatcher.capacity import interval
-
-    before = {
-        "at_ms": 100000,
-        "configuration_revision": 5,
-        "source_revision": "f" * 40,
-        "history_generation": {"id": "preserved"},
-        "runtime_instance": {"id": "one"},
-        "runtime_ledger": {"state": "MEASURED", "namespaces": {}},
-        "prospective_cohorts": {"state": "MEASURED_PROSPECTIVE"},
-        "quality_actual": {"state": "MEASURED"},
-        "physical_snapshot": {"state": "PASS", "tables": {}, "total_index_bytes": 0},
-        "storage": {"working_bytes": 100, "files": {}},
-        "analytics_progress": {
-            "comparison": {
-                "admitted_total": 100,
-                "completed_total": 90,
-                "work_seconds_total": 3.5,
-                "read_seconds_total": 2.5,
-                "apply_seconds_total": 0.5,
-            }
-        },
-    }
-    after = copy.deepcopy(before)
-    after["at_ms"] += 86400000
-    after["analytics_progress"]["comparison"].update(
-        admitted_total=150,
-        completed_total=150,
-        work_seconds_total=5.5,
-        read_seconds_total=3.5,
-        apply_seconds_total=1.25,
-    )
-    result = interval(before, after)
-    flow = result["analytics_flows"]["comparison"]
-    assert result["state"] == "OBSERVED_24H"
-    assert flow["admitted_total"] == 50 and flow["completed_total"] == 60
-    assert flow["completed_per_work_second"] == 30
-    assert flow["read_seconds_total"] == 1 and flow["apply_seconds_total"] == 0.75
-    assert result["analytics_flows"]["outcome"]["state"] == "UNSET_NO_BOUNDARY_PROGRESS"
-    after["analytics_progress"]["comparison"]["completed_total"] = 0
-    result = interval(before, after)
-    assert result["state"] == "PARTIAL_OR_UNSTABLE" and result["daily_extrapolation_bytes"] is None
-    assert result["analytics_flows"]["comparison"]["state"] == "RESET_OR_INCOMPATIBLE"

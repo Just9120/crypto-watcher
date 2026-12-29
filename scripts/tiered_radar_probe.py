@@ -133,6 +133,21 @@ def summarize_priority(samples, watched_by_close, seeded, wave_closes):
     )
 
 
+def valid_priority_timing(timing, adapter_ack_ms):
+    if not timing:
+        return False
+    stages = [
+        timing.get(key)
+        for key in ("close_ms", "receipt_ms", "detection_ms", "first_send_ms", "last_send_ms", "ack_ms")
+    ]
+    return (
+        all(type(stamp) is int for stamp in stages)
+        and stages == sorted(stages)
+        and type(adapter_ack_ms) is int
+        and stages[-2] <= adapter_ack_ms <= stages[-1]
+    )
+
+
 def metadata(symbol, market):
     value = dict(
         symbol=symbol,
@@ -706,6 +721,8 @@ async def case(*, source_revision, bootstrap_only=False, warm_start=True, first_
                 and 0 <= d["adapter_ack_ms"] - d["close_ms"] <= PRIORITY_ACK_MS
                 for d in priority_deliveries
             ),
+            priority_stage_times=bool(priority_deliveries)
+            and all(valid_priority_timing(d["timing"], d["adapter_ack_ms"]) for d in priority_deliveries),
             ordinary_telegram=bool(telegram_outside),
             telegram_queue_drains=result["telegram_pending"] == 0 and before_second["telegram"] == 0,
         )

@@ -7,6 +7,7 @@ import json
 import re
 import uuid
 from contextlib import nullcontext
+from functools import cached_property
 from itertools import islice
 from typing import Any, Callable, Iterator
 
@@ -132,8 +133,11 @@ def event_identity(stream: str, family: str, version: str, settings_revision: in
 class History:
     def __init__(self, store: Store) -> None:
         self.store = store
-        self.codec = Codec(store.db, binary_cache=store.cached_bytes)
         self._condition_batch: Any = None
+
+    @cached_property
+    def codec(self) -> Codec:
+        return Codec(self.store.db, binary_cache=self.store.cached_bytes)
 
     def get(self, key: str, default: Any = None) -> Any:
         if self.store.has_radar_cards and key.startswith("episode-head:"):
@@ -142,6 +146,8 @@ class History:
             ).fetchone()
             if movement is not None:
                 return json.loads(movement[0])
+            if self.store.personal_radar:
+                return default
         if self.store.has_radar_cards and key.startswith(("event-head:", "event:")):
             parts = key.split(":")
             if (parts[0] == "event-head" and len(parts) == 2) or (len(parts) == 3 and parts[2].isdecimal()):
@@ -152,6 +158,8 @@ class History:
                     event = json.loads(card[0])
                     if len(parts) == 2 or event["revision"] == int(parts[2]):
                         return event
+                if self.store.personal_radar:
+                    return default
         if self.store.bounded and key.startswith("condition:"):
             from . import condition_state
 
@@ -173,6 +181,8 @@ class History:
 
     def resolve(self, key: str, value: Any, *, omit_fields: frozenset[str] = frozenset()) -> Any:
         """Read both legacy full heads and identity-checked compact heads."""
+        if self.store.personal_radar and not omit_fields:
+            return value
         return self._resolve_with_head(key, value, omit_fields=omit_fields)[0]
 
     def _resolve_with_head(
@@ -425,6 +435,8 @@ class History:
         return self.store.count_runtime(PREFIX + prefix)
 
     def version(self, kind: str, value: dict[str, Any]) -> None:
+        if self.store.personal_radar:
+            raise StateError("Archive revisions are unavailable in a personal radar database")
         from .catalogue_write import scope
 
         with scope(self.store):
@@ -545,7 +557,6 @@ class EventEngine:
         detector: Callable[..., Detection] = evaluate,
         *,
         source_revision: str = "UNSET",
-        on_event: Callable[[dict[str, Any]], None] | None = None,
         watchlist_priority: Callable[[int], tuple[str, ...]] | None = None,
         on_watch_candidate: Callable[[dict[str, Any], list[Candle], OwnerSettings, float], None]
         | None = None,
@@ -556,7 +567,6 @@ class EventEngine:
         self.history = History(store)
         self.detector = detector
         self.source_revision = source_revision
-        self.on_event = on_event
         self.watchlist_priority = watchlist_priority
         self.on_watch_candidate = on_watch_candidate
         with store.db:
@@ -859,11 +869,6 @@ class EventEngine:
                             },
                         )
                     self.history.save_movement(episode)
-                    if self.on_event is not None:
-                        with callback_boundary(self.history):
-                            self.on_event(
-                                event
-                            )  # Source, episode and all consumer intents share the transaction.
 
             if watch_candidate is not None and self.on_watch_candidate is not None:
                 self.on_watch_candidate(watch_candidate, candles, snapshot.settings, liquidity)

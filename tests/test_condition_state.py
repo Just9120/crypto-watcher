@@ -130,30 +130,37 @@ def test_exposed_callbacks_see_prior_writes_and_their_changes_are_not_overwritte
     store, history, _ = state
     checked = []
 
-    def callback(event):
+    def context():
         reader = History(store)
-        if event["detector_id"] == "price":
-            current = reader.get(UP)
-            assert current["last_ms"] == NOW
-            reader.put(UP, {**current, "non_signal_bars": 7})
-            checked.append(True)
+        current = reader.get(UP)
+        assert current["last_ms"] == NOW
+        reader.put(UP, {**current, "non_signal_bars": 7})
+        checked.append(True)
+        return {}, {}
 
-    engine = EventEngine(store, on_event=callback)
-    engine.observe(STREAM, window(), 1e6, 0.01, NOW, live=True)
+    engine = EventEngine(store)
+    engine.observe(STREAM, window(), 1e6, 0.01, NOW, live=True, context_provider=context)
     assert checked and history.get(UP)["non_signal_bars"] == 7
     assert len(engine.history.events()) == 4
 
-    def broken(_):
+    def broken():
         assert History(store).get(UP)["last_ms"] == NOW + 120_000
         raise RuntimeError("callback after publication")
 
-    engine.on_event = broken
-    # A repeated unchanged candle updates liveness without invoking on_event.
-    engine.observe(STREAM, window(NOW + 60_000), 1e6, 0.01, NOW + 60_000, live=True)
+    # A repeated unchanged candle updates liveness without fetching context.
+    engine.observe(STREAM, window(NOW + 60_000), 1e6, 0.01, NOW + 60_000, live=True, context_provider=broken)
     assert len(engine.history.events()) == 4
     before = list(history.scan(""))
     with pytest.raises(RuntimeError, match="callback after publication"):
-        engine.observe(STREAM, window(NOW + 120_000, close=110), 1e6, 0.01, NOW + 120_000, live=True)
+        engine.observe(
+            STREAM,
+            window(NOW + 120_000, close=110),
+            1e6,
+            0.01,
+            NOW + 120_000,
+            live=True,
+            context_provider=broken,
+        )
     assert list(history.scan("")) == before
 
 

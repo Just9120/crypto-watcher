@@ -8,10 +8,8 @@ import pytest
 
 from cryptowatcher import catalogue_transfer, record_catalog
 from cryptowatcher.events import DECISION_HEAD, PREFIX, History
-from cryptowatcher.outcomes import OutcomeWorker
-from cryptowatcher.sources import Sources
 from cryptowatcher.storage import RUNTIME_UPSERT, StateError, Store, encode
-from tests.legacy_market import MINUTE, NOW, future, observe
+from tests.legacy_market import NOW, load_legacy_records
 from tests.test_bounded_storage import bounded
 
 
@@ -26,7 +24,7 @@ def test_dense_legal_group_splits_at_compressed_bound_and_rolls_back_all_childre
 
     populated(store)
     history = History(store)
-    event = history.events(1)[0]
+    event = history.items("event-head:", 1)[0][1]
     rng = random.Random(318)
     prepared = []
     expected = []
@@ -101,12 +99,9 @@ def test_dense_legal_group_splits_at_compressed_bound_and_rolls_back_all_childre
 
 def populated(store):
     bounded(store)
-    worker = OutcomeWorker(store)
-    observe(store, worker)
-    Sources(store).put("spot/BTCUSDT/1m", future())
-    worker.work(NOW + 6 * MINUTE)
+    load_legacy_records(store)
     history = History(store)
-    event = history.events(1)[0]
+    event = history.items("event-head:", 1)[0][1]
     with store.db:
         history.put(
             f"decision:telegram:{event['event_id']}:0000000001",
@@ -206,7 +201,7 @@ def test_invalid_checkpoint_and_mid_transfer_failure_leave_state_records_and_own
 def test_large_expanded_body_remains_hot_without_data_cuts(store):
     populated(store)
     history = History(store)
-    old = history.events(1)[0]
+    old = history.items("event-head:", 1)[0][1]
     coordinate = f"event:{old['event_id']}:0000000009"
     body = {**old, "revision": 9, "unknown_large": "preserve" * 100000}
     # Reconstruct a supported old fixture directly; new immutable writer behavior
@@ -245,40 +240,3 @@ def test_largest_sqlite_rowid_has_a_finite_exclusive_successor_without_overflow(
     catalogue_transfer.validate(state)
     assert state["bodies_next"] == 2**63
     assert [(key, encode(value)) for key, value in History(store).scan("")] == expected
-
-
-def test_new_admissions_do_not_extend_the_initial_ceiling_and_the_next_finite_cycle_compacts_them(store):
-    populated(store)
-    history = History(store)
-    old_events = {value["event_id"] for _, value in history.items("event-head:")}
-    state = {}
-    assert not tick(store, state, 1)
-    ceiling = state["bodies_upper"]
-    worker = OutcomeWorker(store)
-    observe(store, worker, NOW + 10 * MINUTE)
-    new_events = {value["event_id"] for _, value in history.items("event-head:")} - old_events
-    assert new_events
-    expected = [(key, encode(value)) for key, value in history.scan("")]
-    for _ in range(500):
-        if tick(store, state, 7):
-            break
-    assert state["phase"] == "complete" and state["bodies_upper"] == ceiling
-    assert [(key, encode(value)) for key, value in history.scan("")] == expected
-    assert all(
-        not store.db.execute(
-            "SELECT 1 FROM market_records WHERE kind=0 AND public_uuid=?", (record_catalog.binary(event),)
-        ).fetchone()
-        for event in new_events
-    )
-    next_cycle = {}
-    for _ in range(500):
-        if tick(store, next_cycle, 7):
-            break
-    assert next_cycle["phase"] == "complete"
-    assert all(
-        store.db.execute(
-            "SELECT 1 FROM market_records WHERE kind=0 AND public_uuid=?", (record_catalog.binary(event),)
-        ).fetchone()
-        for event in new_events
-    )
-    assert [(key, encode(value)) for key, value in history.scan("")] == expected

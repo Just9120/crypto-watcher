@@ -68,21 +68,15 @@ def test_native_full_catalogue_checks_owner_masks_and_head_uniqueness(store, tmp
     assert store.path.read_bytes() == original
 
 
-def test_native_full_validation_includes_source_tiles_cells_and_their_counters(store, tmp_path):
-    from cryptowatcher.market_storage import enable
-    from cryptowatcher.outcomes import OutcomeWorker
-    from cryptowatcher.sources import Sources
+def test_native_full_validation_includes_source_tiles_cells_and_their_counters(
+    legacy_settled_store, tmp_path
+):
     from cryptowatcher.storage_repack import work
-    from tests.legacy_market import MINUTE, NOW, future, observe
+    from tests.legacy_market import NOW
     from tests.test_numeric_price_blocks import activate, population
 
     assert available(), "Build canonical native helper before Linux tests"
-    enable(store.db)
-    store.bounded = True
-    worker = OutcomeWorker(store)
-    observe(store, worker)
-    Sources(store).put("spot/BTCUSDT/1m", future())
-    worker.work(NOW + 6 * MINUTE)
+    store = legacy_settled_store
     for tick in range(100):
         state = work(store, NOW + tick, seconds=1)
         if state["state"] == "COMPLETE":

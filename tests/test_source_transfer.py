@@ -211,21 +211,15 @@ def test_cell_owners_keep_a_full_record_checksum_and_release_only_descriptor_own
 
 
 def test_repack10_selects_source_adapters_only_in_explicit_work_and_is_restartable_and_idempotent(
-    store, tmp_path
+    legacy_settled_store, tmp_path
 ):
 
     from cryptowatcher.events import History
     from cryptowatcher.history_codec import MARKER
-    from cryptowatcher.outcomes import OutcomeWorker
-    from cryptowatcher.sources import Sources
     from cryptowatcher.storage_repack import work
-    from tests.legacy_market import MINUTE, NOW, future, observe
+    from tests.legacy_market import NOW
 
-    bounded(store)
-    worker = OutcomeWorker(store)
-    observe(store, worker)
-    Sources(store).put("spot/BTCUSDT/1m", future())
-    worker.work(NOW + 6 * MINUTE)
+    store = legacy_settled_store
     original = encode(History(store).items("event:") + History(store).items("outcome:"))
     source_count = store.db.execute("SELECT COUNT(*) FROM market_candles").fetchone()[0]
 

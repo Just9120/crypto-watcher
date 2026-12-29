@@ -1213,3 +1213,30 @@ def test_finite_source_overflow_does_not_abort_other_detector_events(store):
     assert any(e["detector_id"] == "price" for e in engine.history.events())
     assert engine.history.diagnostics()["detector_errors"]
     assert all(json.loads(encode(e)) for e in engine.history.events())
+
+
+async def test_ack_after_clock_regression_preserves_delivery_without_counting_it_on_time(store):
+    from cryptowatcher.telegram_views import diagnostic_summary
+
+    engine = EventEngine(store, selected("composite"), watchlist_priority=lambda at: ("spot/BTCUSDT",))
+    observe(engine)
+    pending = candidate(engine.history)
+    now = NOW + 5000
+
+    async def acknowledge(*args, **kwargs):
+        nonlocal now
+        now = NOW - 1
+        return SimpleNamespace(message_id=7)
+
+    bot = SimpleNamespace(send_message=AsyncMock(side_effect=acknowledge))
+    await delivery(store).send_due(bot, now, clock=lambda: now)
+    receipt = engine.history.get("outbox:telegram:" + pending["delivery_id"])
+    assert receipt["state"] == "DELIVERED"
+    assert receipt["ack_slo"]["state"] == "INVALID_CLOCK"
+    assert receipt["ack_slo"]["lag_ms"] is None
+    totals = store.get_runtime("telegram_ack_slo")
+    assert totals["measured_acks"] == totals["late_acks"] == 0
+    assert totals["invalid_clock_acks"] == 1
+    assert "срок неизвестен" in diagnostic_summary({"telegram_ack_slo": totals})
+    await delivery(store).send_due(bot, NOW + 2000)
+    bot.send_message.assert_awaited_once()

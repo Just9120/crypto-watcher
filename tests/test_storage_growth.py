@@ -14,8 +14,6 @@ from cryptowatcher.record_codec import binary_payload, pack_binary, pack_binary_
 from cryptowatcher.storage import encode
 from tests.legacy_market import DAY, MINUTE, NOW
 
-from .test_bounded_storage import legacy_method  # noqa: F401
-
 
 def test_typed_records_keep_exact_numeric_types_unicode_and_legacy_bytes():
     rng = random.Random(1729)
