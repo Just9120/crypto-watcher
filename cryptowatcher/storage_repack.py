@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
-from .storage import Store, encode, json_payload
+from .storage import RUNTIME_UPSERT, Store, encode, json_payload
+
+if TYPE_CHECKING:
+    from .catalogue_service import ServiceMeter, ServiceTurn
 
 VERSION = 22
 
@@ -140,6 +143,7 @@ async def async_work(
     *,
     defer_compaction: bool = False,
     measure: Callable[[str, Callable[[], Any]], Any] | None = None,
+    catalogue_service: ServiceMeter | None = None,
 ) -> dict[str, Any]:
     """Advance a finite queue without one long transaction or event-loop stall.
 
@@ -155,7 +159,7 @@ async def async_work(
     for _ in range(slices):
 
         def advance() -> dict[str, Any]:
-            return work(store, now_ms, defer_compaction=True) if defer_compaction else work(store, now_ms)
+            return work(store, now_ms, defer_compaction=defer_compaction, catalogue_service=catalogue_service)
 
         state = measure("storage_repack", advance) if measure else advance()
         from .catalogue_repack import busy
@@ -414,6 +418,7 @@ def work(
     seconds: float = 0.04,
     *,
     defer_compaction: bool = False,
+    catalogue_service: ServiceMeter | None = None,
 ) -> dict[str, Any]:
     from . import (
         catalogue_compaction,
@@ -708,6 +713,11 @@ def work(
             now_ms=now_ms,
         )
 
+    def advance_catalogue() -> ServiceTurn | None:
+        if catalogue_service is None:
+            return catalogue_repack.maintenance(store, state, now_ms, batch, deadline)
+        return catalogue_repack.maintenance(store, state, now_ms, batch, deadline, service=catalogue_service)
+
     with store.db:
         if not store.db.in_transaction:
             store.db.execute("BEGIN")
@@ -742,11 +752,12 @@ def work(
         # Interleaved slices still advance the durable cursor for other work.
         # A context reservation does not use the regular catalogue turn.
         ran_catalogue_first = False
+        catalogue_turn = None
         if reserve_inbox_turn and time.monotonic() < deadline:
             if context_age > catalogue_age:
                 advance_context()
             else:
-                catalogue_repack.maintenance(store, state, now_ms, batch, deadline)
+                catalogue_turn = advance_catalogue()
                 ran_catalogue_first = True
             state["reserved_inbox_turn"] = True
         # One shared deadline, with a durable rotating first phase. A slow SQL
@@ -845,7 +856,7 @@ def work(
             elif phase == 11:
                 catalogue_repack.initial(store, state, batch, deadline)
             elif phase == 12 and not ran_catalogue_first:
-                catalogue_repack.maintenance(store, state, now_ms, batch, deadline)
+                catalogue_turn = advance_catalogue()
             elif phase == 13 and state.get("numeric_transfer_complete"):
                 search_categories = ("numeric_details", "quality_numeric")
                 before = dict(
@@ -1000,5 +1011,11 @@ def work(
             state["source_column_initial_reclaim_complete"] = True
         if episode_projection:
             state["episode_projection_pending"] = episode_cohort_index.pending(store.db)
-        store.put_runtime("storage_repack", state)
+        if catalogue_service is not None and catalogue_turn is not None:
+            store.db.execute(RUNTIME_UPSERT, ("storage_repack", encode(state)))
+            started = time.perf_counter_ns()
+            store.db.commit()
+            catalogue_service.committed(catalogue_turn, time.perf_counter_ns() - started)
+        else:
+            store.put_runtime("storage_repack", state)
     return state

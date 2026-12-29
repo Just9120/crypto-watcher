@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 from collections.abc import Generator
 from typing import Any
 
-from . import priority_ack, runtime_resources
+from . import catalogue_service, priority_ack, runtime_resources
 from .backup_space import measure as measure_backup_space
 from .config import (
     CLOSED_CANDLE_GRACE_MS,
@@ -974,6 +974,12 @@ def snapshot(store: Store, *, deep: bool = False, cohorts: bool = False) -> dict
         store.db.execute("PRAGMA temp_store=FILE")
     store.db.execute("BEGIN")
     try:
+        catalogue_captured_ms = time.time_ns() // 1_000_000
+        repack = store.get_runtime("storage_repack", {})
+        runtime = store.get_runtime("runtime_instance")
+        catalogue = catalogue_service.snapshot(
+            store, repack or {}, catalogue_captured_ms, (runtime or {}).get("id")
+        )
         storage = report(store)
         backup_space = measure_backup_space(store.path, storage)
         blockers = stable_reason(store)
@@ -1030,10 +1036,11 @@ def snapshot(store: Store, *, deep: bool = False, cohorts: bool = False) -> dict
             "priority_ack_window": priority_window,
             "stability_blockers": blockers,
             "ingestion": store.get_runtime("ingestion"),
-            "repack": store.get_runtime("storage_repack"),
+            "repack": repack,
+            "catalogue_service": catalogue,
             "analytics": store.get_runtime("analytics"),
             "queues": queue_snapshot(store, int(time.time() * 1000)),
-            "runtime_instance": store.get_runtime("runtime_instance"),
+            "runtime_instance": runtime,
             "analytics_progress": {
                 name: store.get_runtime("analytics_progress:" + name, {})
                 for name in ("outcome", "comparison", "analytics-gap")
@@ -1140,6 +1147,15 @@ def interval(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
         else {"state": "UNMEASURED", "reason": "RUNTIME_IDENTITY_CHANGED"},
         "analytics_flows": {},
         "priority_ack_window": ack_window,
+        "catalogue_service": catalogue_service.interval(
+            before.get("catalogue_service", {}),
+            after.get("catalogue_service", {}),
+            same_runtime=compatible
+            and same_config
+            and same_source
+            and same_instance
+            and bool((before.get("runtime_instance") or {}).get("id")),
+        ),
         "limitations": [
             "Boundary stability alone cannot prove stability between samples; inspect observation log",
             "WAL size is checkpoint-sensitive; DB and journals measured separately",

@@ -18,9 +18,11 @@ from .detectors import freshness
 from .events import (
     PREFIX,
     TELEGRAM_ACK_SLO_KEY,
+    TELEGRAM_OPEN,
     TELEGRAM_PENDING,
     TELEGRAM_PRIORITY,
     History,
+    complete_telegram_candidate,
     telegram_pending_binding,
     telegram_pending_key,
 )
@@ -98,23 +100,30 @@ class TelegramDelivery:
                 await self.audit_task
         self.audit_pending.clear()
 
+    def _predecessor(self, candidate: dict[str, Any]) -> dict[str, Any] | None:
+        identity = candidate.get("priority_predecessor_id")
+        record = self.history.get("outbox:telegram:" + identity) if identity else None
+        return record if record and record["state"] in TELEGRAM_OPEN else None
+
     def finish(self, candidate: dict[str, Any], state: str, now_ms: int) -> None:
-        if candidate["state"] == "IN_FLIGHT" and candidate["attempts"][-1]["result"] == "IN_FLIGHT":
-            candidate["attempts"][-1]["result"] = "AMBIGUOUS_AFTER_RESTART"
-        candidate.update(state=state, completed_ms=now_ms)
-        self.history.put("outbox:telegram:" + candidate["delivery_id"], candidate)
-        self.history.delete(candidate["pending_key"])
+        complete_telegram_candidate(self.history, candidate, state, now_ms)
         episode = self.history.get("episode-head:" + candidate["episode_id"])
         if episode["pending_notification"] == candidate["delivery_id"]:
-            episode["pending_notification"] = None
+            predecessor = self._predecessor(candidate)
+            episode["pending_notification"] = predecessor["delivery_id"] if predecessor else None
         if state.startswith("DELIVERED"):
             snapshot = candidate["episode_snapshot"]
-            episode["last_notified"] = {
-                **candidate["notification_state"],
-                "delivery_id": candidate["delivery_id"],
-                "at_ms": now_ms,
-                "available_cutoff_ms": snapshot["available_at_ms"],
-            }
+            sequence = snapshot["notification_sequence"]
+            previous = episode["last_notified"] or {}
+            cutoff = previous.get("available_cutoff_ms", 0)
+            if sequence > previous.get("notification_sequence", 0) and snapshot["available_at_ms"] >= cutoff:
+                episode["last_notified"] = {
+                    **candidate["notification_state"],
+                    "delivery_id": candidate["delivery_id"],
+                    "at_ms": now_ms,
+                    "available_cutoff_ms": snapshot["available_at_ms"],
+                    "notification_sequence": sequence,
+                }
         episode["revision"] += 1
         episode["available_at_ms"] = now_ms
         self.history.version("episode", episode)
@@ -237,10 +246,7 @@ class TelegramDelivery:
                     with self.store.db:
                         self.history.delete(pending)
                     continue
-                if (
-                    candidate["state"] not in ("PENDING", "RETRY", "IN_FLIGHT")
-                    or candidate["pending_key"] != pending
-                ):
+                if candidate["state"] not in TELEGRAM_OPEN or candidate["pending_key"] != pending:
                     continue
                 settings = self.store.snapshot()
                 events = [
@@ -277,6 +283,17 @@ class TelegramDelivery:
                 target = self.history.get("target:telegram", {"state": "READY"})
                 if target["state"] == "BLOCKED" or candidate["next_attempt_ms"] > clock():
                     continue
+                if not candidate.get("priority"):
+                    episode = self.history.get("episode-head:" + candidate["episode_id"])
+                    next_id = episode["pending_notification"]
+                    if next_id and next_id != candidate["delivery_id"]:
+                        successor = self.history.get("outbox:telegram:" + next_id)
+                        if (
+                            successor
+                            and successor.get("priority_predecessor_id") == candidate["delivery_id"]
+                            and not successor["attempts"]
+                        ):
+                            continue
                 with self.store.db:
                     if candidate["state"] == "IN_FLIGHT":
                         candidate["attempts"][-1]["result"] = "AMBIGUOUS_AFTER_RESTART"

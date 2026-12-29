@@ -162,7 +162,8 @@ class Controller:
     def __init__(self, infrastructure: Infrastructure, store: Store, market: BybitREST) -> None:
         self.infrastructure = infrastructure
         self.store = store
-        store.put_runtime("runtime_instance", {"id": uuid.uuid4().hex, "started_ms": int(time.time() * 1000)})
+        runtime_id = uuid.uuid4().hex
+        store.put_runtime("runtime_instance", {"id": runtime_id, "started_ms": int(time.time() * 1000)})
         self.market = market
         self.history = History(store)
         self.ui = ControlDeck(self)
@@ -182,8 +183,10 @@ class Controller:
         self.analytics_lock = asyncio.Lock()
         self.retention_lock = asyncio.Lock()
         self.repack_lock = asyncio.Lock()
+        from .catalogue_service import ServiceMeter
         from .shared_record_worker import Worker as SharedRecordWorker
 
+        self.catalogue_service = ServiceMeter(runtime_id)
         self.shared_records = SharedRecordWorker(store, scalar_units=True)
         self.recovery_lock = asyncio.Lock()
         self.maintenance_started_at = time.time()
@@ -926,6 +929,7 @@ class Controller:
                         self.market.server_now(),
                         slices=1,
                         measure=self.market._measure,
+                        catalogue_service=self.catalogue_service,
                         **({"defer_compaction": True} if defer_compaction else {}),
                     )
                     compaction_slices += 1
@@ -939,6 +943,7 @@ class Controller:
                         "compaction_deferred_for_retention": defer_compaction,
                         "compaction_slices": compaction_slices,
                         "retention_slices": retention_slices,
+                        "catalogue_service": self.catalogue_service.snapshot(),
                     },
                 )
             except Exception as exc:

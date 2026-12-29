@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from . import catalogue_lifecycle, catalogue_queue, catalogue_transfer, packet_store, record_catalog
+from .catalogue_service import ServiceMeter, ServiceTurn
 from .storage import StateError, Store
 
 FLAGS = ("record_catalogue_runtime", "catalogue_queue_runtime")
@@ -101,12 +102,28 @@ def initial(store: Store, state: dict[str, Any], batch: int, deadline: float) ->
         state.setdefault("catalogue_queue_upper", catalogue_queue.ceiling(store.db))
 
 
-def maintenance(store: Store, state: dict[str, Any], now_ms: int, batch: int, deadline: float) -> None:
+def maintenance(
+    store: Store,
+    state: dict[str, Any],
+    now_ms: int,
+    batch: int,
+    deadline: float,
+    *,
+    service: ServiceMeter | None = None,
+) -> ServiceTurn | None:
     if "catalogue_transfer" not in state:
-        return
+        return None
     progress = state.setdefault("catalogue_queue", {})
     before = progress.get("queue_rows_examined", 0)
-    catalogue_queue.advance(store, progress, min(batch, 256), deadline)
+
+    def advance() -> None:
+        catalogue_queue.advance(store, progress, min(batch, 256), deadline)
+
+    if service is None:
+        advance()
+        turn = None
+    else:
+        turn = service.measure(store.db, advance)
     if time.monotonic() < deadline:
         packet_store.collect(store.db, min(batch, 32))
     if "catalogue_queue_upper" in state and catalogue_queue.through(store.db, state["catalogue_queue_upper"]):
@@ -119,6 +136,7 @@ def maintenance(store: Store, state: dict[str, Any], now_ms: int, batch: int, de
         if previous is not None:
             value["last_progress_ms"] = previous
     state["catalogue_maintenance"] = value
+    return turn
 
 
 def status(store: Store, now_ms: int) -> dict[str, Any]:
