@@ -10,34 +10,27 @@ from pathlib import Path
 OWNER = "233382575"
 
 
-PACKET_INDEX_FIXTURE = """
+RADAR_STARTUP_FIXTURE = """
+import sys
+from importlib.util import find_spec
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import os
-import sqlite3
+from cryptowatcher.config import OwnerSettings
+from cryptowatcher.storage import Store
 
-from cryptowatcher.record_catalog import install_packet_index
-
-directory = Path('/data/sqlite')
-assert os.environ.get('SQLITE_TMPDIR') == str(directory)
-directory.mkdir(exist_ok=True)
-with TemporaryDirectory(dir=directory) as workspace:
-    with closing(sqlite3.connect(Path(workspace) / 'catalogue.db')) as db:
-        db.execute('PRAGMA temp_store=FILE')
-        db.execute('PRAGMA cache_size=-256')
-        db.execute('''CREATE TABLE market_records (
-            kind INTEGER NOT NULL, public_uuid BLOB NOT NULL, revision INTEGER NOT NULL,
-            packet INTEGER NOT NULL, PRIMARY KEY (kind, public_uuid, revision)
-        ) WITHOUT ROWID''')
-        db.execute('''WITH RECURSIVE numbers(n) AS (
-            SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < 200000
-        ) INSERT INTO market_records
-        SELECT 1, CAST(printf('%032x', n) AS BLOB), 1, n * 65537 % 199999 FROM numbers''')
-        db.commit()
-        install_packet_index(db)
-        index = db.execute("SELECT name FROM pragma_index_info('market_record_packet')").fetchall()
-        assert index == [('packet',)]
+for retired in ("storage_repack", "catalogue_service", "episode_cohort_index", "shared_record_worker"):
+    assert find_spec("cryptowatcher." + retired) is None, retired
+with TemporaryDirectory(dir=sys.argv[1]) as workspace:
+    path = Path(workspace) / 'radar.sqlite3'
+    with closing(Store(path, 233382575, personal_radar=True)) as store:
+        store.initialize(OwnerSettings())
+        store.mute('spot/BTCUSDT', 2000000000)
+        store.set_enabled(False)
+    with closing(Store(path, 233382575, personal_radar=True)) as reopened:
+        assert reopened.has_radar_cards and reopened.snapshot().revision == 1
+        assert reopened.muted('spot/BTCUSDT', 100) and not reopened.enabled()
+        assert not reopened.db.execute("SELECT 1 FROM sqlite_schema WHERE name GLOB 'market_*'").fetchone()
 """
 
 
@@ -119,7 +112,14 @@ def main() -> None:
         version = json.loads(run(args.image, directory, "-m", "cryptowatcher", "--version"))
         assert version["source_revision"] == args.revision
         assert run(args.image, directory, "-c", "import os; print(os.getuid())").strip() == "10001"
-        run(args.image, directory, "-c", PACKET_INDEX_FIXTURE, temporary_size="1m")
+        run(
+            args.image,
+            directory,
+            "-c",
+            RADAR_STARTUP_FIXTURE,
+            "/data",
+            temporary_size="1m",
+        )
         expected_installers = {
             line.split("==", 1)[0]: line.split("==", 1)[1].split()[0]
             for line in Path("requirements-bootstrap.txt").read_text().splitlines()

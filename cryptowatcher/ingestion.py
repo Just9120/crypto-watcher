@@ -334,9 +334,6 @@ class BybitRadar(BybitREST):
                 "closed_ws_source",
                 "observation",
                 "recovery_source",
-                "referenced_recovery_response",
-                "storage_repack",
-                "retention",
                 "ticker_persistence",
                 "discovery_persistence",
                 "status_snapshot",
@@ -2129,7 +2126,7 @@ class BybitRadar(BybitREST):
                 "diagnostic_failures": dict(self._diagnostic_failures),
                 "work_timing": {
                     "schema": "cryptowatcher.ingestion-work.v1",
-                    "basis": "process-lifetime exclusive thread CPU and synchronous active wall; nested stages are subtracted from parents; includes source/observation/recovery writes, referenced response, repack/retention, ticker/metadata persistence including commit, status snapshot and diagnostics; excludes wire parsing, discovery requests/processing outside persistence, REST/async waits, recovery selection/retirement and shared readonly preparation; current diagnostic call completes after its counter snapshot",
+                    "basis": "process-lifetime exclusive thread CPU and synchronous active wall; nested stages are subtracted from parents; includes source/observation/recovery writes, ticker/metadata persistence including commit, status snapshot and diagnostics; excludes wire parsing, discovery requests/processing outside persistence, REST/async waits, recovery selection/retirement and shared readonly preparation; current diagnostic call completes after its counter snapshot",
                     "stages": {name: dict(value) for name, value in self._work_timing.items()},
                 },
                 "scope_synced": self.scope_synced(),
