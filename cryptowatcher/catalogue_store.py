@@ -4,21 +4,13 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Generator
+from contextlib import closing
 from heapq import merge
 from itertools import groupby
 from typing import Any
 
+from . import runtime_rows
 from .storage import json_payload
-
-
-def upper(prefix: str) -> str | None:
-    for index in range(len(prefix) - 1, -1, -1):
-        codepoint = ord(prefix[index]) + 1
-        if codepoint < 0x110000:
-            if 0xD800 <= codepoint <= 0xDFFF:
-                codepoint = 0xE000
-            return prefix[:index] + chr(codepoint)
-    return None
 
 
 def hot_rows(
@@ -29,22 +21,9 @@ def hot_rows(
     after: str | None,
     before: str | None,
 ) -> Generator[tuple[str, Any, bool], None, None]:
-    sql = "SELECT key,payload_json FROM runtime WHERE key>=?"
-    parameters: tuple[Any, ...] = (prefix,)
-    for endpoint, operation in ((upper(prefix), "<"), (after, ">"), (before, "<")):
-        if endpoint is not None:
-            sql += " AND key" + operation + "?"
-            parameters += (endpoint,)
-    sql += " ORDER BY key " + ("DESC" if reverse else "ASC")
-    if limit is not None:
-        sql += " LIMIT ?"
-        parameters += (limit,)
-    cursor = db.execute(sql, parameters)
-    try:
-        for key, payload in cursor:
+    with closing(runtime_rows.rows(db, prefix, reverse, limit, after, before)) as rows:
+        for key, payload in rows:
             yield key, json_payload(payload), True
-    finally:
-        cursor.close()
 
 
 def scan(
@@ -58,13 +37,7 @@ def scan(
     after: str | None = None,
     before: str | None = None,
 ) -> Generator[tuple[str, Any], None, None]:
-    if (
-        not isinstance(prefix, str)
-        or type(reverse) is not bool
-        or (limit is not None and (type(limit) is not int or not 0 <= limit < 2**63))
-        or any(value is not None and not isinstance(value, str) for value in (after, before))
-    ):
-        raise ValueError("Invalid mixed runtime scan bounds")
+    runtime_rows.validate(prefix, reverse, limit, after, before)
     if limit == 0:
         return
     hot = hot_rows(db, prefix, reverse, limit, after, before)
@@ -101,15 +74,7 @@ def scan(
 
 
 def count(db: sqlite3.Connection, prefix: str, *, bounded: bool) -> int:
-    if not isinstance(prefix, str):
-        raise ValueError("Invalid mixed runtime count prefix")
-    sql = "SELECT COUNT(*) FROM runtime WHERE key>=?"
-    parameters: tuple[Any, ...] = (prefix,)
-    endpoint = upper(prefix)
-    if endpoint is not None:
-        sql += " AND key<?"
-        parameters += (endpoint,)
-    hot = db.execute(sql, parameters).fetchone()[0]
+    hot = runtime_rows.count(db, prefix)
     if not bounded:
         return hot
     from . import catalogue_reader

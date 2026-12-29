@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from . import runtime_rows
 from .config import ArchivedOwnerSettings, ConfigError, OwnerSettings, instrument_key, normalize_pair, number
 from .packet_io import Connection as PacketConnection
 
@@ -33,8 +34,10 @@ def read_transaction(store: Store) -> Iterator[None]:
             store.db.execute("ROLLBACK")
 
 
-def read_snapshot(path: Any, owner: int, read: Callable[[Store], Any]) -> Any:
-    store = Store(path, owner, readonly=True)
+def read_snapshot(
+    path: Any, owner: int, read: Callable[[Store], Any], *, personal_radar: bool = False
+) -> Any:
+    store = Store(path, owner, readonly=True, personal_radar=personal_radar)
     try:
         store.db.execute("PRAGMA query_only=ON")
         with read_transaction(store):
@@ -750,6 +753,11 @@ class Store:
         after: str | None = None,
         before: str | None = None,
     ) -> Iterator[tuple[str, Any]]:
+        if self.personal_radar:
+            with closing(runtime_rows.rows(self.db, prefix, reverse, limit, after, before)) as rows:
+                for key, payload in rows:
+                    yield key, json.loads(payload)
+            return
         from .catalogue_store import scan
 
         yield from scan(
@@ -777,6 +785,8 @@ class Store:
                     self.db.execute(RUNTIME_UPSERT, (key, encode(payload)))
 
     def count_runtime(self, prefix: str) -> int:
+        if self.personal_radar:
+            return runtime_rows.count(self.db, prefix)
         from .catalogue_store import count
 
         return count(self.db, prefix, bounded=self.bounded)

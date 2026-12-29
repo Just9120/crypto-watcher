@@ -168,7 +168,11 @@ class ControlDeck:
 
     async def data(self) -> dict[str, Any]:
         return await asyncio.to_thread(
-            read_snapshot, self.c.store.path, self.c.store.owner_id, diagnostic_snapshot
+            read_snapshot,
+            self.c.store.path,
+            self.c.store.owner_id,
+            diagnostic_snapshot,
+            personal_radar=self.c.store.personal_radar,
         )
 
     async def document(self, update: Update, value: Any, name: str) -> None:

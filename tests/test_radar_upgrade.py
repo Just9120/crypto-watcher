@@ -202,3 +202,23 @@ def test_upgrade_rejects_active_writer_and_partial_intent(store, tmp_path):
         upgrade(store.path, destination, store.owner_id)
     assert not destination.exists()
     assert store.snapshot().revision == 1
+
+
+def test_working_state_scans_without_archive_reader(tmp_path, monkeypatch):
+    from cryptowatcher import catalogue_store
+
+    def archive_access(*args, **kwargs):
+        pytest.fail("Working radar reached the legacy catalogue")
+
+    monkeypatch.setattr(catalogue_store, "scan", archive_access)
+    monkeypatch.setattr(catalogue_store, "count", archive_access)
+    with closing(Store(tmp_path / "radar.sqlite", 100001, personal_radar=True)) as store:
+        for key in ("test:a", "test:b", "test:c", "test:d", "unrelated"):
+            store.put_runtime(key, {"key": key})
+        assert store.count_runtime("test:") == 4
+        assert list(store.scan_runtime("test:", 1, reverse=True, after="test:a", before="test:d")) == [
+            ("test:c", {"key": "test:c"})
+        ]
+        assert list(store.scan_runtime("test:", 0)) == []
+        with pytest.raises(ValueError):
+            list(store.scan_runtime("test:", -1))
