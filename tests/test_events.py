@@ -1,4 +1,6 @@
+import asyncio
 import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -588,6 +590,167 @@ async def test_priority_arrival_during_ordinary_timeout_gets_the_next_send(state
     assert sent["attempts"][-1]["result"] == "ACKNOWLEDGED"
     retry = candidate(engine.history)
     assert retry["state"] == "RETRY" and retry["attempts"][0]["acknowledgement"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_same_episode_priority_update_bypasses_frozen_ordinary_attempt(state, interrupted):
+    if interrupted:
+        from tests.test_bounded_storage import bounded
+        from tests.test_catalogue_repack import complete
+
+        bounded(state)
+        complete(state)
+    followed = set()
+    engine = EventEngine(state, selected("composite"), retain_enrichment=followed.__contains__)
+    observe(engine, tf="5m")
+    first = candidate(engine.history)
+    followed.add(first["episode_id"])
+    send = AsyncMock(side_effect=asyncio.CancelledError() if interrupted else RetryAfter(120))
+    bot = SimpleNamespace(send_message=send)
+    if interrupted:
+        with pytest.raises(asyncio.CancelledError):
+            await delivery(state).send_due(bot, NOW + 2_000)
+    else:
+        await delivery(state).send_due(bot, NOW + 2_000)
+    first_key = "outbox:telegram:" + first["delivery_id"]
+    frozen = engine.history.get(first_key)
+    assert not frozen["priority"] and frozen["state"] == ("IN_FLIGHT" if interrupted else "RETRY")
+
+    with closing(Store(state.path, state.owner_id)) as writer:
+        restarted = EventEngine(writer, selected("composite"), retain_enrichment=followed.__contains__)
+        update_close = NOW + 60_000
+        observe(restarted, update_close, tf="1m")
+        observe(restarted, update_close, tf="1m")  # Duplicate source cannot create another admission.
+        (priority,) = [value for _, value in restarted.history.items("outbox:telegram:") if value["priority"]]
+        assert priority["priority_predecessor_id"] == first["delivery_id"]
+        assert priority["reason"] == "new_timeframe" and priority["priority_close_ms"] == update_close
+        assert restarted.history.get(first_key) == frozen
+
+        send.reset_mock(side_effect=True)
+        send.return_value = SimpleNamespace(message_id=2)
+        transport = delivery(writer)
+        await transport.send_due(bot, update_close + 1_999)
+        send.assert_not_called()  # The due restart receipt cannot take the first slot.
+        await transport.send_due(bot, update_close + 2_000)
+        assert send.await_args_list[0].args[1].endswith(":new_timeframe")
+        acknowledged = restarted.history.get("outbox:telegram:" + priority["delivery_id"])
+        assert acknowledged["ack_slo"]["state"] == "ON_TIME"
+        assert acknowledged["ack_slo"]["lag_ms"] == 2_000
+        if not interrupted:
+            assert send.await_count == 1
+            await transport.send_due(bot, NOW + 122_000)
+        assert send.await_count == 2 and send.await_args_list[1].args[1] == frozen["text"]
+        receipt = restarted.history.get(first_key)
+        assert receipt["state"] == "DELIVERED"
+        assert receipt["attempts"][0]["result"] == (
+            "AMBIGUOUS_AFTER_RESTART" if interrupted else "RetryAfter"
+        )
+        episode = restarted.history.get("episode-head:" + first["episode_id"])
+        assert episode["last_notified"]["delivery_id"] == priority["delivery_id"]
+        assert episode["last_notified"]["timeframes"] == ["1m", "5m"]
+        assert episode["pending_notification"] is None
+        assert not restarted.history.items("pending:telegram:")
+        assert writer.get_runtime("telegram_ack_slo")["admitted_priority_alerts"] == 1
+
+
+async def test_repeated_confirmation_does_not_promote_pending_ordinary_signal(state):
+    followed = set()
+    settings = state.snapshot()
+    state.update(settings.revision, settings.settings.changed(alert_detectors=("price", "composite")))
+    active_families = ["price", "composite"]
+    engine = EventEngine(
+        state, lambda *args: selected(*active_families)(*args), retain_enrichment=followed.__contains__
+    )
+    observe(engine, tf="5m")
+    active_families[:] = ["composite"]
+    engine.observe("spot/BTCUSDT/1m", window(), 1e6, 0.01, NOW + 1_000, live=True)
+    first = candidate(engine.history)
+    assert first["notification_state"]["timeframes"] == ["1m", "5m"]
+    assert first["notification_state"]["families"] == ["composite", "price"]
+    followed.add(first["episode_id"])
+    send = AsyncMock(side_effect=RetryAfter(120))
+    await delivery(state).send_due(SimpleNamespace(send_message=send), NOW + 2_000)
+    active_families[:] = ["price"]
+    observe(engine, NOW + 60_000)
+    confirmation = engine.history.events(1)[0]
+    assert confirmation["episode_id"] == first["episode_id"] and confirmation["detector_id"] == "price"
+    assert engine.history.get("decision:telegram:" + confirmation["event_id"])["reason"] == "delivery_pending"
+    assert not engine.history.items("pending:telegram:!:")
+    assert state.get_runtime("telegram_ack_slo") is None
+
+
+async def test_failed_priority_successor_leaves_ordinary_retry_serviceable(state):
+    followed = set()
+    engine = EventEngine(state, selected("composite"), retain_enrichment=followed.__contains__)
+    observe(engine, tf="5m")
+    first = candidate(engine.history)
+    followed.add(first["episode_id"])
+    send = AsyncMock(side_effect=[RetryAfter(120), RetryAfter(180), SimpleNamespace(message_id=3)])
+    bot = SimpleNamespace(send_message=send)
+    transport = delivery(state)
+    await transport.send_due(bot, NOW + 2_000)
+    observe(engine, NOW + 60_000, tf="1m")
+    await transport.send_due(bot, NOW + 62_000)
+    await transport.send_due(bot, NOW + 122_000)
+    assert [call.args[1].split(":")[-1] for call in send.await_args_list] == [
+        "first_detection",
+        "new_timeframe",
+        "first_detection",
+    ]
+    await transport.send_due(bot, NOW + 242_000)  # Priority renewal has expired.
+    ordinary = engine.history.get("outbox:telegram:" + first["delivery_id"])
+    assert ordinary["state"] == "DELIVERED"
+    assert (
+        engine.history.get("episode-head:" + first["episode_id"])["last_notified"]["delivery_id"]
+        == first["delivery_id"]
+    )
+    assert not engine.history.items("pending:telegram:")
+
+
+async def test_priority_ack_reconciles_next_update_while_ordinary_retry_is_still_pending(state):
+    followed = set()
+    engine = EventEngine(state, selected("composite"), retain_enrichment=followed.__contains__)
+    observe(engine, tf="15m")
+    ordinary = candidate(engine.history)
+    followed.add(ordinary["episode_id"])
+    close = NOW + 180_000
+    clock = [NOW + 2_000]
+    sent = []
+
+    async def send(owner, timeframe, **options):
+        sent.append(timeframe)
+        if len(sent) == 1:
+            raise RetryAfter(250)
+        if sent == ["15m", "1m"]:
+            clock[0] = close + 3_000
+            engine.observe("spot/BTCUSDT/3m", window(close, "3m"), 1e6, 0.01, clock[0], live=True)
+            clock[0] = close + 4_000
+        return SimpleNamespace(message_id=len(sent))
+
+    transport = TelegramDelivery(
+        state,
+        state.owner_id,
+        lambda event, outbox, now: event["timeframe"],
+        lambda event: None,
+        engine.reconcile_notifications,
+    )
+    bot = SimpleNamespace(send_message=send)
+    await transport.send_due(bot, clock[0], clock=lambda: clock[0])
+    observe(engine, close, tf="1m")
+    clock[0] = close + 2_000
+    await transport.send_due(bot, clock[0], clock=lambda: clock[0])
+    (binding,) = engine.history.items("pending:telegram:!:")
+    successor = engine.history.get("outbox:telegram:" + binding[1]["delivery_id"])
+    assert successor["priority_predecessor_id"] == ordinary["delivery_id"]
+    assert successor["priority_close_ms"] == close
+    clock[0] = close + 6_000
+    await transport.send_due(bot, clock[0], clock=lambda: clock[0])
+    clock[0] = NOW + 252_000
+    await transport.send_due(bot, clock[0], clock=lambda: clock[0])
+    assert sent == ["15m", "1m", "3m", "15m"]
+    episode = engine.history.get("episode-head:" + ordinary["episode_id"])
+    assert episode["last_notified"]["delivery_id"] == successor["delivery_id"]
+    assert not engine.history.items("pending:telegram:")
 
 
 @pytest.mark.parametrize("lag", [59_000, 60_000, 61_000])

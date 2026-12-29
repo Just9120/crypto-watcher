@@ -599,7 +599,13 @@ async def test_maintenance_yields_disk_to_startup_and_live_recovery(store, infra
     ):
         await controller.repack_job(None)
         await controller.backfill_job(None)
-        repack.assert_awaited_once_with(store, radar.server_now(), slices=1, measure=radar._measure)
+        repack.assert_awaited_once_with(
+            store,
+            radar.server_now(),
+            slices=1,
+            measure=radar._measure,
+            catalogue_service=controller.catalogue_service,
+        )
         backfill.assert_awaited_once()
     await radar.close()
 
@@ -653,11 +659,12 @@ async def test_successful_expiry_only_defers_packing_for_a_real_remaining_due_ba
         ) as repack,
     ):
         await controller.repack_job(None)
-    assert repack.await_args.kwargs == (
-        {"slices": 1, "defer_compaction": True, "measure": radar._measure}
-        if deferred
-        else {"slices": 1, "measure": radar._measure}
-    )
+    assert repack.await_args.kwargs == {
+        "slices": 1,
+        "measure": radar._measure,
+        "catalogue_service": controller.catalogue_service,
+        **({"defer_compaction": True} if deferred else {}),
+    }
     await radar.close()
 
 
@@ -707,11 +714,12 @@ async def test_existing_maintenance_prioritizes_expiry_yields_and_keeps_other_wo
     assert telemetry["expired_events"] == (0 if stop == "empty" else expected)
     assert repack.await_count == (0 if stop == "live" else 1)
     if repack.await_count:
-        assert repack.await_args.kwargs == (
-            {"slices": 1, "measure": radar._measure}
-            if stop == "empty"
-            else {"slices": 1, "defer_compaction": True, "measure": radar._measure}
-        )
+        assert repack.await_args.kwargs == {
+            "slices": 1,
+            "measure": radar._measure,
+            "catalogue_service": controller.catalogue_service,
+            **({"defer_compaction": True} if stop != "empty" else {}),
+        }
     assert not controller.retention_lock.locked()
     await radar.close()
 
@@ -923,7 +931,11 @@ async def test_repack_boost_keeps_startup_freshness_and_coverage_guards(
             if condition in ("ready", "warming", "boundary", "coverage_boundary", "source_deadline_boundary")
             else 1
         )
-        assert all(call.kwargs == {"slices": 1, "measure": radar._measure} for call in repack.await_args_list)
+        assert all(
+            call.kwargs
+            == {"slices": 1, "measure": radar._measure, "catalogue_service": controller.catalogue_service}
+            for call in repack.await_args_list
+        )
         assert store.get_runtime("repack_worker")["compaction_slices"] == repack.await_count
     assert store.get_runtime("repack_worker")["state"] == "OK"
     await radar.close()
@@ -935,7 +947,7 @@ async def test_steady_repack_yields_and_new_live_work_preempts_extra_slices(
     controller, radar, _ = steady_repack(store, infrastructure, monkeypatch)
     entered = asyncio.Event()
 
-    def one_slice(*args):
+    def one_slice(*args, **kwargs):
         entered.set()
         return {"state": "IN_PROGRESS"}
 
@@ -958,7 +970,7 @@ async def test_steady_repack_stops_burst_on_deadline_completion_or_lost_readines
     controller, radar, wall = steady_repack(store, infrastructure, monkeypatch)
     clock = [0.0]
 
-    def one_slice(*args):
+    def one_slice(*args, **kwargs):
         if stop == "deadline":
             clock[0] += 0.201
         elif stop == "recovery":

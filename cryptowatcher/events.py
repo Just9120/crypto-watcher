@@ -28,6 +28,19 @@ DECISION_HEAD = "_cw_decision_revision"
 TELEGRAM_PENDING = "pending:telegram:"
 TELEGRAM_PRIORITY = TELEGRAM_PENDING + "!:"
 TELEGRAM_ACK_SLO_KEY = "telegram_ack_slo"
+TELEGRAM_OPEN = ("PENDING", "RETRY", "IN_FLIGHT")
+
+
+def notification_change(previous: dict[str, Any] | None, current: dict[str, Any]) -> str:
+    if previous is None:
+        return "first_detection"
+    if set(current["families"]) - set(previous["families"]):
+        return "new_detector"
+    if set(current["timeframes"]) - set(previous["timeframes"]):
+        return "new_timeframe"
+    if current["strength"] >= previous["strength"] * 1.5:
+        return "strengthening"
+    return "unchanged_episode"
 
 
 def track_priority_admission(store: Store, candidate: dict[str, Any], now_ms: int) -> None:
@@ -50,6 +63,14 @@ def telegram_pending_binding(candidate: dict[str, Any]) -> dict[str, Any]:
             if type(candidate.get(field)) is int:
                 binding[field] = candidate[field]
     return binding
+
+
+def complete_telegram_candidate(history: History, candidate: dict[str, Any], state: str, now_ms: int) -> None:
+    if candidate["state"] == "IN_FLIGHT" and candidate["attempts"][-1]["result"] == "IN_FLIGHT":
+        candidate["attempts"][-1]["result"] = "AMBIGUOUS_AFTER_RESTART"
+    candidate.update(state=state, completed_ms=now_ms)
+    history.put("outbox:telegram:" + candidate["delivery_id"], candidate)
+    history.delete(candidate["pending_key"])
 
 
 # SQL summaries use these small fields; public readers dereference the immutable record.
@@ -937,7 +958,9 @@ class EventEngine:
             if watch_candidate is not None and self.on_watch_candidate is not None:
                 self.on_watch_candidate(watch_candidate, candles, snapshot.settings, liquidity)
 
-    def _notify(self, episode: dict[str, Any], event: dict[str, Any], now_ms: int) -> None:
+    def _notify(
+        self, episode: dict[str, Any], event: dict[str, Any], now_ms: int, *, require_priority: bool = False
+    ) -> bool:
         previous = episode["last_notified"]
         if previous and previous.get("settings_revision") != event["settings_revision"]:
             previous = None
@@ -958,26 +981,10 @@ class EventEngine:
             "strength": strength,
             "settings_revision": event["settings_revision"],
         }
-        reason = (
-            "first_detection"
-            if previous is None
-            else "new_detector"
-            if set(families) - set(previous["families"])
-            else "new_timeframe"
-            if set(timeframes) - set(previous["timeframes"])
-            else "strengthening"
-            if strength >= previous["strength"] * 1.5
-            else "unchanged_episode"
-        )
+        reason = notification_change(previous, notification_state)
         decision_id = event["event_id"]
         watched = (
             self.watchlist_priority(now_ms) if self.watchlist_priority is not None else settings.instruments()
-        )
-        priority = episode["instrument"] in watched or (
-            reason != "unchanged_episode"
-            and episode["started_ms"] < event["market_observation_ms"]
-            and self.retain_enrichment is not None
-            and self.retain_enrichment(episode["episode_id"])
         )
         candidate_id = episode["pending_notification"]
         candidate = self.history.get("outbox:telegram:" + candidate_id) if candidate_id else None
@@ -986,12 +993,54 @@ class EventEngine:
             and candidate["settings_revision"] != event["settings_revision"]
             and candidate["state"] in ("PENDING", "RETRY")
         ):
-            candidate.update(state="OBSOLETE_CONFIGURATION", completed_ms=now_ms)
-            self.history.put("outbox:telegram:" + candidate_id, candidate)
-            self.history.delete(candidate["pending_key"])
+            complete_telegram_candidate(self.history, candidate, "OBSOLETE_CONFIGURATION", now_ms)
+            # The ordinary retry under the same obsolete settings must not
+            # outlive the successor. A genuine in-flight ACK can still land.
+            predecessor_id = candidate.get("priority_predecessor_id")
+            if predecessor_id:
+                predecessor = self.history.get("outbox:telegram:" + predecessor_id)
+                if predecessor and predecessor["state"] in ("PENDING", "RETRY"):
+                    complete_telegram_candidate(self.history, predecessor, "OBSOLETE_CONFIGURATION", now_ms)
             episode["pending_notification"] = None
             candidate_id = None
             candidate = None
+        # A repeat of the signal already queued under the same settings cannot
+        # promote an ordinary notification or start a priority successor.
+        signal = {
+            "families": [event["detector_id"]],
+            "timeframes": [event["timeframe"]],
+            "strength": event["strength"],
+        }
+        if candidate is not None and candidate["state"] not in TELEGRAM_OPEN:
+            candidate = None
+        pending_state = (
+            candidate["notification_state"]
+            if candidate is not None and candidate["settings_revision"] == event["settings_revision"]
+            else None
+        )
+        change = notification_change(pending_state or previous, signal)
+        adds_priority = (
+            change != "unchanged_episode"
+            and notification_change(previous, signal) != "unchanged_episode"
+            and (
+                episode["instrument"] in watched
+                or (
+                    episode["started_ms"] < event["market_observation_ms"]
+                    and self.retain_enrichment is not None
+                    and self.retain_enrichment(episode["episode_id"])
+                )
+            )
+        )
+        coalesce = (
+            candidate is not None
+            and pending_state is not None
+            and candidate["state"] == "PENDING"
+            and not candidate["attempts"]
+            and now_ms <= candidate["created_ms"] + 2000
+        )
+        bypass = candidate is not None and adds_priority and not coalesce and not candidate.get("priority")
+        if require_priority and (not bypass or reason == "unchanged_episode"):
+            return False
         if not self.store.enabled():
             reason = "alerts_disabled"
         elif self.store.muted(episode["instrument"], now_ms / 1000) or (
@@ -999,24 +1048,20 @@ class EventEngine:
             and self.store.muted(event["symbol"], now_ms / 1000)
         ):
             reason = "muted"
-        elif candidate and candidate["state"] in ("PENDING", "RETRY", "IN_FLIGHT"):
-            reason = (
-                "coalesced"
-                if candidate["state"] == "PENDING" and now_ms <= candidate["created_ms"] + 2000
-                else "delivery_pending"
-            )
+        elif candidate is not None and not bypass:
+            reason = "coalesced" if coalesce else "delivery_pending"
             if reason == "coalesced":
                 candidate["episode_snapshot"] = json.loads(encode(episode))
                 candidate["event_ids"] = sorted(set((*candidate["event_ids"], event["event_id"])))
                 candidate["event_revisions"][event["event_id"]] = event["revision"]
                 candidate["notification_state"] = notification_state
                 was_priority = candidate.get("priority") is True
-                if priority and not was_priority:
+                if adds_priority and not was_priority:
                     self.history.delete(candidate["pending_key"])
                     candidate["priority"] = True
                     candidate["pending_key"] = telegram_pending_key(candidate)
                     track_priority_admission(self.store, candidate, now_ms)
-                if priority:
+                if adds_priority:
                     for field, stamp in (
                         ("priority_close_ms", event["market_observation_ms"]),
                         ("priority_fresh_until_ms", event["fresh_until_ms"]),
@@ -1029,6 +1074,9 @@ class EventEngine:
                     self.history.put(candidate["pending_key"], telegram_pending_binding(candidate))
                 self.history.put("outbox:telegram:" + candidate_id, candidate)
         elif reason != "unchanged_episode":
+            predecessor = candidate_id if bypass else None
+            if bypass:
+                reason = change
             episode["notification_sequence"] += 1
             candidate_id = identity(f"telegram/{episode['episode_id']}/{episode['notification_sequence']}")
             episode["pending_notification"] = candidate_id
@@ -1042,7 +1090,7 @@ class EventEngine:
                 "event_revisions": {event["event_id"]: event["revision"]},
                 "notification_state": notification_state,
                 "reason": reason,
-                "priority": priority,
+                "priority": adds_priority,
                 "state": "PENDING",
                 "created_ms": now_ms,
                 "priority_close_ms": event["market_observation_ms"],
@@ -1050,7 +1098,9 @@ class EventEngine:
                 "next_attempt_ms": now_ms + 2000,
                 "attempts": [],
             }
-            if priority:
+            if predecessor is not None:
+                candidate["priority_predecessor_id"] = predecessor
+            if adds_priority:
                 track_priority_admission(self.store, candidate, now_ms)
             candidate["pending_key"] = telegram_pending_key(candidate)
             self.history.put("outbox:telegram:" + candidate_id, candidate)
@@ -1059,11 +1109,16 @@ class EventEngine:
             decision_id,
             {"event_id": decision_id, "reason": reason, "delivery_id": candidate_id, "at_ms": now_ms},
         )
+        return True
 
     def reconcile_notifications(self, episode_id: str, now_ms: int) -> None:
         # Observations arriving during network I/O remain eligible after the older ack.
         episode = self.history.get("episode-head:" + episode_id)
-        if episode["state"] != "ACTIVE" or episode["pending_notification"]:
+        if episode["state"] != "ACTIVE":
+            return
+        pending_id = episode["pending_notification"]
+        pending = self.history.get("outbox:telegram:" + pending_id) if pending_id else None
+        if pending and pending.get("priority"):
             return
         notified = episode["last_notified"]
         cutoff = notified.get("available_cutoff_ms", 0) if notified else 0
@@ -1084,11 +1139,17 @@ class EventEngine:
         ]
         if eligible:
             newest_first = sorted(eligible, key=lambda event: event["detection_ms"], reverse=True)
+            require_priority = bool(pending and pending["settings_revision"] == settings.revision)
+            changed = False
             with self.store.db:
                 # Keep each fresh confirmation associated with the follow-up ACK.
-                # The newest opens the notification; the rest join that candidate.
+                # When an ordinary retry is restored, only a new priority
+                # signal can open a successor. The rest may then coalesce.
                 for event in newest_first:
-                    self._notify(episode, event, now_ms)
-                episode["revision"] += 1
-                episode["available_at_ms"] = now_ms
-                self.history.version("episode", episode)
+                    if self._notify(episode, event, now_ms, require_priority=require_priority):
+                        changed = True
+                        require_priority = False
+                if changed:
+                    episode["revision"] += 1
+                    episode["available_at_ms"] = now_ms
+                    self.history.version("episode", episode)
