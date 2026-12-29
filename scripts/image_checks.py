@@ -41,50 +41,6 @@ with TemporaryDirectory(dir=directory) as workspace:
 """
 
 
-LIGHT_TRANSITION_FIXTURE = """
-import json
-from contextlib import closing
-from pathlib import Path
-from cryptowatcher.storage import Store, StateError, encode
-from cryptowatcher.reset_history import LIGHT_POLICY, prepare, private_state, verify_private
-owner=233382575
-source=Path('/data/light-legacy.db')
-with closing(Store(Path('/data/fresh.db'),owner,readonly=True)) as original:
-    original.backup(source)
-with closing(Store(source,owner)) as legacy:
-    payload=legacy.snapshot().settings.payload()
-    payload['candle_retention_days']=35
-    payload.pop('active_detectors')
-    with legacy.db:
-        legacy.db.execute('UPDATE owner_settings SET settings_json=?',(encode(payload),))
-    generation=legacy.get_runtime('history_generation')['id']
-    preserved=private_state(legacy)
-recovery=Path('/data/light-private.json')
-candidate=Path('/data/light-fresh.db')
-proof=prepare(source,candidate,recovery,owner,expected_generation=generation,
-              discard_test_history=True,light_radar_transition=True)
-assert proof['state']=='PASS' and proof['private_restore']=='PASS'
-assert set(proof['configuration_changes'])=={'candle_retention_days','active_detectors'}
-assert json.loads(recovery.read_bytes())==preserved
-assert verify_private(candidate,recovery,owner)['state']=='PASS'
-with closing(Store(candidate,owner,readonly=True)) as current:
-    assert current.snapshot().settings.candle_retention_days==3
-    assert len(current.snapshot().settings.active_detectors)==5
-    assert current.snapshot().settings.price_move_min==7 and not current.enabled()
-    assert current.get_runtime('history_generation')['model']==LIGHT_POLICY
-    generation=current.get_runtime('history_generation')['id']
-try:
-    prepare(candidate,Path('/data/light-repeat.db'),Path('/data/light-repeat.json'),
-            owner,expected_generation=generation,discard_test_history=True)
-except StateError:
-    pass
-else:
-    raise AssertionError('Valid light history reset was not rejected')
-assert not Path('/data/light-repeat.db').exists()
-print(json.dumps({'state':'PASS','model':LIGHT_POLICY}))
-"""
-
-
 def run(
     image: str,
     directory: Path,
@@ -426,55 +382,6 @@ else:
 """,
             validation=True,
         )
-        rebuilt = json.loads(
-            run(
-                args.image,
-                directory,
-                "-c",
-                r"""
-import hashlib,json,subprocess,sys,time
-from pathlib import Path
-from cryptowatcher.config import OwnerSettings
-from cryptowatcher.events import History
-from cryptowatcher.storage import Store,check_integrity
-work=Path('/tmp/rebuild-fixture');work.mkdir(mode=0o700)
-source=work/'source.sqlite3';target=work/'candidate.sqlite3'
-s=Store(source,233382575);s.initialize(OwnerSettings());h=History(s)
-inputs=[{'start':i,'close':100,'provenance':'fixture_'*30} for i in range(24)]
-with s.db:
-    for i in range(20):
-        for kind in ('event','outcome'):
-            key=f'fixture-{i}'
-            value={'schema':f'cryptowatcher.{kind}.v1',kind+'_id':key,
-                'revision':1,'event_id':key,'event_revision':1,'episode_id':'episode',
-                'market_observation_ms':1800000000000,'available_at_ms':1800000000001,
-                'market_type':'spot','symbol':'BTCUSDT','detector_id':'price',
-                'timeframe':'1m','direction':'UP','strength':2,'state':'COMPLETE',
-                'horizon_min':60,'methodology_version':'1','classification':'CONTINUATION',
-                'metrics':{'price_return_pct':2},'source_inputs':inputs,
-                'settings_snapshot':s.snapshot().settings.payload()}
-            h.put(f'{kind}:{key}:0000000001',value);h.put(f'{kind}-head:{key}',value)
-s.db.execute('PRAGMA journal_mode=DELETE')
-check_integrity(s.db,deadline=time.monotonic()+30);s.close()
-expected=hashlib.sha256(source.read_bytes()).hexdigest()
-r=subprocess.run([sys.executable,'-m','cryptowatcher.history_rebuild',
-    '--source',str(source),'--destination',str(target),'--owner-id','233382575',
-    '--qualified-source-sha256',expected,'--timeout-seconds','30','--backend','native'],
-    capture_output=True,text=True,check=True)
-value=json.loads(r.stdout)
-assert hashlib.sha256(source.read_bytes()).hexdigest()==expected
-assert value['heads_converted']==40 and value['candidate_bytes']<source.stat().st_size
-assert value['conversion_backend']=='native-v1'
-print(json.dumps(value))
-""",
-                validation=True,
-                temporary_size="2g",
-            )
-        )
-        assert rebuilt["status"] == "ISOLATED_CANDIDATE_PASS"
-        assert rebuilt["candidate_full_integrity"] == "PASS"
-        assert rebuilt["immutable_rows_and_resolved_heads"] == "PASS"
-        assert rebuilt["production_migration"] == "NOT_RUN"
         run(
             args.image,
             directory,
@@ -508,62 +415,62 @@ print(json.dumps(value))
                 OWNER,
             )
         )["live"]
-        reset = json.loads(
-            run(
-                args.image,
-                directory,
-                "-B",
-                "-m",
-                "cryptowatcher.reset_history",
-                "--source",
-                "/data/store.db",
-                "--candidate",
-                "/data/fresh.db",
-                "--private-recovery",
-                "/data/private.json",
-                "--owner-id",
-                OWNER,
-                "--receipt",
-                "/data/reset.json",
-            )
+        # Recreate the pre-radar layout on a disposable copy of the imported owner state.
+        run(
+            args.image,
+            directory,
+            "-c",
+            """import sqlite3
+from contextlib import closing
+with closing(sqlite3.connect('/data/restore.db')) as db, db:
+    for table in ('radar_movement', 'radar_signal_card', 'radar_digest_signal'):
+        db.execute(f'DROP TABLE {table}')
+""",
         )
-        assert reset["state"] == "PASS" and reset["private_restore"] == "PASS"
-        capacity = json.loads(
+        hash_source = (
+            "import hashlib; from pathlib import Path; "
+            "print(hashlib.sha256(Path('/data/restore.db').read_bytes()).hexdigest())"
+        )
+        original_database = run(args.image, directory, "-c", hash_source).strip()
+        run(
+            args.image,
+            directory,
+            "-m",
+            "cryptowatcher.radar_upgrade",
+            "--source",
+            "/data/restore.db",
+            "--destination",
+            "/data/fresh.db",
+            "--owner-id",
+            OWNER,
+        )
+        assert run(args.image, directory, "-c", hash_source).strip() == original_database
+        run(
+            args.image,
+            directory,
+            "-c",
+            """from contextlib import closing
+from pathlib import Path
+from cryptowatcher.storage import Store
+with closing(Store(Path('/data/fresh.db'), 233382575, personal_radar=True)) as radar:
+    assert radar.snapshot().settings.price_move_min == 7
+    assert not radar.enabled() and radar.muted('BTCUSDT', 100)
+    assert radar.has_radar_cards and radar.snapshot().settings.custom_pairs == ()
+""",
+        )
+        storage = json.loads(
             run(
                 args.image,
                 directory,
                 "-m",
                 "cryptowatcher",
-                "capacity",
+                "storage",
                 "--database",
                 "/data/fresh.db",
-                "--capacity-ledger",
-                "--capacity-cohorts",
             )
         )
-        assert capacity["runtime_ledger"]["state"] == "MEASURED"
-        assert capacity["source_revision"] == args.revision
-        assert capacity["storage"]["history_generation"]["id"]
-        run(
-            args.image,
-            directory,
-            "-B",
-            "-c",
-            """import json
-from pathlib import Path
-from cryptowatcher.storage import Store
-from cryptowatcher.reset_history import verify_private
-from cryptowatcher.storage_meter import report,measure_indexes
-s=Store(Path('/data/fresh.db'),233382575)
-assert s.bounded and s.snapshot().settings.price_move_min==7 and not s.enabled()
-assert s.muted('BTCUSDT',100) and s.snapshot().settings.custom_pairs==()
-assert verify_private(s.path,Path('/data/private.json'),233382575)['state']=='PASS'
-indexes=measure_indexes(s,5)
-assert indexes['state']=='PASS' and indexes['total_index_bytes']>0
-assert report(s)['working_bytes']<1024*1024
-s.close()
-""",
-        )
+        assert storage["files"]["database"] > 0
+        assert storage["working_bytes"] == sum(storage["files"].values())
         disk = json.loads(
             run(
                 args.image,
@@ -581,147 +488,11 @@ s.close()
         )["backup"]
         assert disk["phase"] == "COMPLETE" and disk["validation_mode"] == "DISK_STREAMING"
         assert disk["bytes"] > 0 and len(disk["sha256"]) == 64
-        light = json.loads(run(args.image, directory, "-B", "-c", LIGHT_TRANSITION_FIXTURE))
-        assert light == {"state": "PASS", "model": "EPISODE_ORIGIN_V2_72H"}
-        # Execute the same canonical fixture with the actual product SQLite/codecs.
-        # Only this disposable source file is mounted; no production data or APIs.
-        (directory / "measure.py").write_bytes(
-            Path(__file__).with_name("measure_market_storage.py").read_bytes()
-        )
-        measurement = json.loads(
-            run(
-                args.image,
-                directory,
-                "-B",
-                "-c",
-                "import runpy,sys; sys.argv=['measure','--database','/data/measured.db','--instruments','5']; "
-                "runpy.run_path('/data/measure.py',run_name='__main__')",
-            )
-        )
-        assert measurement["events"] == 200 and measurement["all_outcomes_complete"]
-        assert measurement["analytics_equality"] == "PASS" and measurement["indexes"]["state"] == "PASS"
-        print(json.dumps({"image_storage_measurement": measurement}, sort_keys=True))
-        for mode, validation_flag in (
-            ("COMPRESSED_RAM", "--compressed-validation"),
-            ("NATIVE_DISK_FRAMED", "--framed-archive-validation"),
-        ):
-            archive_path = f"/data/measured-{mode}.sqlite3.zst"
-            restore_path = f"/data/measured-{mode}-restored.db"
-            archived_schema2 = json.loads(
-                run(
-                    args.image,
-                    directory,
-                    "-m",
-                    "cryptowatcher",
-                    "backup",
-                    "--database",
-                    "/data/measured.db",
-                    "--destination",
-                    archive_path,
-                    "--validation-directory",
-                    "/validation",
-                    validation_flag,
-                    "--archive-backup",
-                    validation=True,
-                )
-            )["backup"]
-            assert archived_schema2["phase"] == "COMPLETE"
-            assert archived_schema2["validation_mode"] == mode
-            assert archived_schema2["archive_encoding"] == "ZSTD"
-            if mode == "NATIVE_DISK_FRAMED":
-                assert archived_schema2["source_validation"]["status"] == "integrity_ok"
-                assert archived_schema2["source_validation"]["snapshot_sha256"] == archived_schema2["sha256"]
-                assert archived_schema2["integrity_basis"] == (
-                    "FULL_NATIVE_DISK_CHECK_AND_INDEPENDENT_EQUAL_RAW_SHA256"
-                )
-                assert archived_schema2["raw_snapshot_removed"] is True
-                assert archived_schema2["temporary_raw_bytes"] == archived_schema2["bytes"]
-                assert archived_schema2["sqlite_cache_kib"] == 128 * 1024
-                assert archived_schema2["mmap_limit_bytes"] == 3 * 1024**3
-            run(
-                args.image,
-                directory,
-                "-c",
-                "import hashlib,zstandard; from pathlib import Path; "
-                "from contextlib import closing; from cryptowatcher.storage import Store; "
-                f"source=Path({archive_path!r}); restored=Path({restore_path!r}); "
-                "with_source=source.open('rb'); with_target=restored.open('xb'); "
-                "zstandard.ZstdDecompressor().copy_stream(with_source,with_target); "
-                "with_source.close(); with_target.close(); "
-                f"assert hashlib.sha256(source.read_bytes()).hexdigest()=={archived_schema2['archive_sha256']!r}; "
-                f"assert hashlib.sha256(restored.read_bytes()).hexdigest()=={archived_schema2['sha256']!r}; "
-                "a=Store(Path('/data/measured.db'),233382575,readonly=True); "
-                "b=Store(restored,233382575,readonly=True); "
-                "assert a.db.execute('PRAGMA user_version').fetchone()[0]==2; "
-                "assert list(a.db.iterdump())==list(b.db.iterdump()); "
-                "assert a.snapshot()==b.snapshot(); a.close(); b.close()",
-            )
-            if mode == "NATIVE_DISK_FRAMED":
-                # The real capture directory must remain private to UID10001.
-                # Remove only this complete disposable receipt as that UID;
-                # the host runner cannot traverse the required 0700 directory.
-                run(
-                    args.image,
-                    directory,
-                    "-c",
-                    "import json,stat; from pathlib import Path; "
-                    f"p=Path({archive_path + '.capture'!r}); r=p/'receipt.json'; "
-                    "assert p.resolve()==p and stat.S_IMODE(p.stat().st_mode)==0o700; "
-                    "assert stat.S_IMODE(r.stat().st_mode)==0o600; "
-                    "assert sorted(x.name for x in p.iterdir())==['receipt.json']; "
-                    "v=json.loads(r.read_text()); "
-                    "assert v['state']=='COMPLETE' and v['raw_snapshot_removed'] is True; "
-                    "r.unlink(); p.rmdir(); assert not p.exists()",
-                )
-        # Qualify the actual old layout/CW2 -> mixed views/CW3 transition with
-        # product Python/SQLite, full disk backup and restart. No API requests.
-        run(
-            args.image,
-            directory,
-            "-B",
-            "-c",
-            """import runpy
-from contextlib import ExitStack,closing
-from pathlib import Path
-from unittest.mock import patch
-from cryptowatcher.storage import Store
-from cryptowatcher.market_storage import encoded
-from cryptowatcher.record_codec import pack_binary_v2
-from cryptowatcher.analytics import cohort_rows
-from cryptowatcher.storage_repack import work
-from cryptowatcher.storage_lifecycle import body_links
-m=runpy.run_path('/data/measure.py')
-with ExitStack() as legacy:
-    # These installers depend on the normalized tables intentionally absent
-    # in this old-writer fixture. Restore every real installer before upgrade.
-    for name in ('expiry_index','quality_layout','reference_layout','quality_packets','quality_meter'):
-        legacy.enter_context(patch('cryptowatcher.'+name+'.install'))
-    legacy.enter_context(patch('cryptowatcher.record_codec.pack_binary',pack_binary_v2))
-    legacy.enter_context(patch('cryptowatcher.quality_summary.encode_facts',encoded))
-    legacy.enter_context(patch('cryptowatcher.quality_packets.pack',lambda db,facts,cohort:encoded(facts)))
-    legacy.enter_context(patch('cryptowatcher.quality_packets.collect',lambda db,batch:0))
-    legacy.enter_context(patch('cryptowatcher.quality_summary.provenance_links',lambda s,day,cohort,chunk,packed:body_links(s,f'quality:{day}:{cohort}:{chunk}',packed)))
-    old=m['measure'](Path('/data/upgrade.db'),1)
-with closing(Store(Path('/data/upgrade.db'),233382575)) as s:
-    before=list(cohort_rows(s))
-    private=tuple(s.db.execute('SELECT * FROM owner_settings').fetchone())
-    for _ in range(1000):
-        if work(s,1800000000000,batch=32,seconds=1)['state']=='COMPLETE':break
-    assert s.get_runtime('storage_repack')['state']=='COMPLETE'
-    assert list(cohort_rows(s))==before and tuple(s.db.execute('SELECT * FROM owner_settings').fetchone())==private
-    assert not s.db.execute('SELECT 1 FROM market_expiry_legacy').fetchone()
-    assert not s.db.execute('SELECT 1 FROM market_quality_legacy').fetchone()
-    assert s.backup(Path('/data/upgrade-backup.db'),timeout_seconds=30)['phase']=='COMPLETE'
-with closing(Store(Path('/data/upgrade-backup.db'),233382575,readonly=True)) as restored:
-    assert list(cohort_rows(restored))==before
-print('Mixed storage upgrade/public analytics/private readback/restart/full disk backup: PASS')
-""",
-        )
         source.write_text('{"version":99,"chats":{}}')
         run(args.image, directory, *migration, success=False)
         assert source.read_text() == '{"version":99,"chats":{}}'
     print(
-        "Image non-root / offline migration / full validation / backup hash / isolated rebuild / bounded reset and disk backup / restart / liveness: PASS"
+        "Image non-root / offline migration / full validation / backup hash / personal radar upgrade / disk backup / restart / liveness: PASS"
     )
 
 

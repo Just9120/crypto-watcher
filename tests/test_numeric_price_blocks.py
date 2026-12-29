@@ -1,4 +1,3 @@
-import random
 from contextlib import closing
 
 import pytest
@@ -6,28 +5,16 @@ import pytest
 from cryptowatcher import metric_codec, metric_price_codec, numeric_pool, quality_packets
 from cryptowatcher import numeric_blocks as blocks
 from cryptowatcher.storage import Store, encode
-from tests.test_metric_price_codec import outcome
+from tests.legacy_price_records import frozen, records
 from tests.test_numeric_blocks import owner, setup
 from tests.test_quality_packets import fact, save
 
 
 def population(store):
-    rng = random.Random(4502)
     values, candidates, ids = [], [], []
     with store.db:
-        for _ in range(64):
-            reference = rng.randrange(1000000, 10000000)
-            close = reference + rng.randrange(-2000, 2001)
-            prices = [
-                float(str(n) + "e-2")
-                for n in (
-                    reference,
-                    close,
-                    max(reference, close) + rng.randrange(1, 2000),
-                    min(reference, close) - rng.randrange(1, 2000),
-                )
-            ]
-            body, _view = metric_codec.canonical(outcome(prices, "UP"))
+        for prices, metrics in records()["decimal_cases"][:64]:
+            body, _view = metric_codec.canonical(metrics[0])
             values.append(body)
             candidate = metric_price_codec.encode(metric_codec.pack(body), prices)
             assert candidate is not None
@@ -91,7 +78,7 @@ def test_whole_block_choice_keeps_exact_fingerprints_ids_leases_views_and_reopen
         assert [encode(numeric_pool.load(reader.db, i)) for i in ids] == list(map(encode, values))
     with store.db:
         # Legacy-style raw admissions also coexist in the same NB2 writer.
-        extra = numeric_pool.intern(store.db, outcome([100.0, 101.0, 102.0, 99.0], "UP"))
+        extra = numeric_pool.intern(store.db, frozen()["metrics"])
         numeric_pool.adjust(store.db, {extra}, "detail_refs", 1)
         for key in owners:
             store.db.execute("DELETE FROM runtime WHERE key=?", (key,))

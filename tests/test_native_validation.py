@@ -73,8 +73,8 @@ def test_native_full_validation_includes_source_tiles_cells_and_their_counters(s
     from cryptowatcher.outcomes import OutcomeWorker
     from cryptowatcher.sources import Sources
     from cryptowatcher.storage_repack import work
+    from tests.legacy_market import MINUTE, NOW, future, observe
     from tests.test_numeric_price_blocks import activate, population
-    from tests.test_outcomes import MINUTE, NOW, future, observe
 
     assert available(), "Build canonical native helper before Linux tests"
     enable(store.db)

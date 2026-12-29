@@ -7,13 +7,12 @@ from contextlib import closing
 import pytest
 
 from cryptowatcher import catalogue_transfer, record_catalog
-from cryptowatcher.analytics import cohorts
 from cryptowatcher.events import DECISION_HEAD, PREFIX, History
 from cryptowatcher.outcomes import OutcomeWorker
 from cryptowatcher.sources import Sources
 from cryptowatcher.storage import RUNTIME_UPSERT, StateError, Store, encode
+from tests.legacy_market import MINUTE, NOW, future, observe
 from tests.test_bounded_storage import bounded
-from tests.test_outcomes import MINUTE, NOW, future, observe
 
 
 @pytest.mark.parametrize("fail_second", [False, True])
@@ -122,11 +121,10 @@ def populated(store):
         )
         history.put("decision:telegram:" + event["event_id"], {DECISION_HEAD: 1})
     expected = [(key, encode(value)) for key, value in history.scan("")]
-    expected_cohorts = cohorts(store)
     record_catalog.install(store.db, store.cached_text, store.cached_bytes)
     with store.db:
         store.db.execute("INSERT INTO market_meta VALUES('record_catalogue_runtime','1')")
-    return expected, expected_cohorts
+    return expected
 
 
 def tick(store, state, batch=7):
@@ -142,7 +140,7 @@ def tick(store, state, batch=7):
 def test_finite_transfer_preserves_every_public_service_revision_cohort_and_reopens_after_vacuum(
     store, rebuild
 ):
-    expected, expected_cohorts = populated(store)
+    expected = populated(store)
     state = {}
     rebuilt = False
     for index in range(500):
@@ -161,7 +159,6 @@ def test_finite_transfer_preserves_every_public_service_revision_cohort_and_reop
     assert state["bodies_moved"] > 0 and state["aliases_moved"] > 0
     assert rebuilt is rebuild
     assert [(key, encode(value)) for key, value in History(store).scan("")] == expected
-    assert cohorts(store) == expected_cohorts
     before = list(store.db.iterdump())
     with store.db:
         store.db.execute("BEGIN IMMEDIATE")
@@ -169,7 +166,6 @@ def test_finite_transfer_preserves_every_public_service_revision_cohort_and_reop
     assert list(store.db.iterdump()) == before
     with closing(Store(store.path, store.owner_id, readonly=True)) as reader:
         assert [(key, encode(value)) for key, value in History(reader).scan("")] == expected
-        assert cohorts(reader) == expected_cohorts
         assert not reader.db.execute("PRAGMA foreign_key_check").fetchall()
 
 
@@ -233,7 +229,7 @@ def test_large_expanded_body_remains_hot_without_data_cuts(store):
 
 
 def test_largest_sqlite_rowid_has_a_finite_exclusive_successor_without_overflow(store):
-    expected, _ = populated(store)
+    expected = populated(store)
     with store.db:
         key = next(key for key, _ in expected if key.startswith("event:"))
         store.db.execute("UPDATE runtime SET rowid=? WHERE key=?", (-(2**63), PREFIX + key))

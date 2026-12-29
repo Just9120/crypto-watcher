@@ -53,7 +53,7 @@ def test_finite_parent_regroup_preserves_all_public_private_references_and_reope
 def test_expiry_priority_keeps_initial_reclaim_and_defers_only_later_live_compaction(store):
     from cryptowatcher.catalogue_repack import busy
     from cryptowatcher.storage_repack import work
-    from tests.test_outcomes import NOW
+    from tests.legacy_market import NOW
 
     records = fragmented(store)
     expected = public(store)
@@ -470,7 +470,7 @@ def test_live_bundle_checkpoint_can_advance_during_independent_meter_rebuild(sto
     from cryptowatcher.capacity import stable_reason
     from cryptowatcher.catalogue_repack import busy
     from cryptowatcher.storage_repack import work
-    from tests.test_outcomes import NOW
+    from tests.legacy_market import NOW
 
     records = fragmented(store)
     for _ in range(500):

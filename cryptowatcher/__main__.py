@@ -15,11 +15,10 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from . import __version__
-from .config import ConfigError, Infrastructure, OwnerSettings
-from .events import History
+from .config import ConfigError, Infrastructure, OwnerSettings, validated_owner_settings
 from .lease import RuntimeLease
 from .logging_utils import configure_logging
-from .storage import IntegrityError, StateError, Store, encode, migrate_legacy
+from .storage import IntegrityError, StateError, Store, encode, legacy_source_sha256, migrate_legacy
 
 
 def main() -> int:
@@ -33,21 +32,20 @@ def main() -> int:
             "migrate",
             "diagnostics",
             "storage",
-            "storage-indexes",
-            "capacity",
             "health",
             "backup",
             "state-check",
-            "export",
-            "analytics",
-            "context",
-            "enable-shared-storage",
-            "shared-storage-status",
         ),
         default="run",
     )
     parser.add_argument("--version", action="store_true")
     parser.add_argument("--database", type=Path)
+    parser.add_argument(
+        "--log-file", type=Path, action="append", default=[], help="Application log to include in storage"
+    )
+    parser.add_argument(
+        "--temp-file", type=Path, action="append", default=[], help="Temporary file to include in storage"
+    )
     parser.add_argument("--legacy", type=Path)
     parser.add_argument("--backup-dir", type=Path)
     parser.add_argument("--timeout-seconds", type=float, default=900)
@@ -57,21 +55,6 @@ def main() -> int:
     parser.add_argument("--archive-backup", action="store_true")
     parser.add_argument("--framed-archive-validation", action="store_true")
     parser.add_argument("--owner-id", type=int)
-    parser.add_argument("--format", choices=("ndjson", "csv"), default="ndjson")
-    parser.add_argument("--start-ms", type=int, default=0)
-    parser.add_argument("--end-ms", type=int, default=9_999_999_999_999_999)
-    parser.add_argument("--detector")
-    parser.add_argument("--detector-version")
-    parser.add_argument("--market", choices=("spot", "linear"))
-    parser.add_argument("--groups")
-    parser.add_argument("--event-id")
-    parser.add_argument("--cutoff-ms", type=int)
-    parser.add_argument("--capacity-ledger", action="store_true")
-    parser.add_argument("--capacity-cohorts", action="store_true")
-    parser.add_argument("--expected-source")
-    parser.add_argument("--expected-generation")
-    parser.add_argument("--expected-configuration-revision", type=int)
-    parser.add_argument("--expected-private-sha256")
     args = parser.parse_args()
     if args.version:
         revision = os.getenv("SOURCE_REVISION", "UNSET")
@@ -82,16 +65,8 @@ def main() -> int:
     load_dotenv(override=False)
     configure_logging(os.environ.get("TELEGRAM_BOT_TOKEN", ""))
     try:
-        activation_values = (
-            args.expected_source,
-            args.expected_generation,
-            args.expected_configuration_revision,
-            args.expected_private_sha256,
-        )
-        if args.command != "enable-shared-storage" and any(value is not None for value in activation_values):
-            raise ConfigError("expected identity flags require enable-shared-storage")
-        if (args.capacity_ledger or args.capacity_cohorts) and args.command != "capacity":
-            raise ConfigError("capacity flags require capacity command")
+        if (args.log_file or args.temp_file) and args.command != "storage":
+            raise ConfigError("log-file and temp-file require storage")
         if args.validation_directory is not None and args.command not in ("state-check", "backup"):
             raise ConfigError("validation-directory is only supported for state-check and backup")
         if args.compressed_validation and args.validation_directory is None:
@@ -109,33 +84,6 @@ def main() -> int:
             args.command != "backup" or not (args.compressed_validation or args.framed_archive_validation)
         ):
             raise ConfigError("archive-backup requires backup and compressed-validation")
-        if args.command == "enable-shared-storage":
-            if (
-                args.database is None
-                or args.destination is None
-                or args.owner_id is None
-                or any(value is None for value in activation_values)
-            ):
-                raise ConfigError(
-                    "enable-shared-storage requires database, destination, owner and every expected identity"
-                )
-            from .shared_activation import activate
-
-            print(
-                encode(
-                    activate(
-                        args.database,
-                        args.destination,
-                        owner=args.owner_id,
-                        expected_source=args.expected_source,
-                        expected_generation=args.expected_generation,
-                        expected_revision=args.expected_configuration_revision,
-                        expected_private=args.expected_private_sha256,
-                        timeout_seconds=args.timeout_seconds,
-                    )
-                )
-            )
-            return 0
         if args.command == "migrate":
             if (
                 args.database is None
@@ -157,86 +105,21 @@ def main() -> int:
         if args.command in (
             "diagnostics",
             "storage",
-            "storage-indexes",
-            "capacity",
             "health",
             "backup",
             "state-check",
-            "export",
-            "analytics",
-            "context",
-            "shared-storage-status",
         ):
             database = args.database or Path(os.environ.get("DATABASE_FILE", "/data/cryptowatcher.sqlite3"))
             owner = args.owner_id or int(os.environ.get("OWNER_USER_ID", "0"))
             store = Store(database, owner, readonly=True)
             try:
-                if args.command == "shared-storage-status":
-                    from .shared_activation import status as shared_status
+                if args.command == "storage":
+                    from .diagnostics import file_inventory, measure_indexes, storage_report
 
-                    print(encode(shared_status(store)))
-                    return 0
-                if args.command == "capacity":
-                    from .capacity import snapshot as capacity_snapshot
-
-                    print(
-                        encode(
-                            capacity_snapshot(store, deep=args.capacity_ledger, cohorts=args.capacity_cohorts)
-                        )
-                    )
-                    return 0
-                if args.command == "export":
-                    from .export import Selection, csv_summary, ndjson
-
-                    selection = Selection(
-                        args.start_ms, args.end_ms, args.detector, args.detector_version, args.market
-                    )
-                    selection.validate()
-                    if args.format == "csv" and store.bounded:
-                        from .quality_summary import period_metadata
-
-                        # Preserve the period receipt for existing CLI callers.
-                        print(
-                            encode({"selection_period": period_metadata(args.start_ms, args.end_ms)}),
-                            file=sys.stderr,
-                        )
-                    stream = (
-                        ndjson(store, selection) if args.format == "ndjson" else csv_summary(store, selection)
-                    )
-                    output = (
-                        os.fdopen(
-                            os.open(args.destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600),
-                            "w",
-                            encoding="utf-8",
-                            newline="",
-                        )
-                        if args.destination
-                        else sys.stdout
-                    )
-                    try:
-                        for chunk in stream:
-                            output.write(chunk)
-                    finally:
-                        if args.destination:
-                            output.close()
-                    return 0
-                if args.command == "analytics":
-                    from .analytics import GROUPS, cohorts
-
-                    groups = tuple(args.groups.split(",")) if args.groups else GROUPS
-                    print(encode(cohorts(store, groups, cutoff_ms=args.cutoff_ms)))
-                    return 0
-                if args.command == "context":
-                    from .analytics import decision_context
-
-                    if args.event_id is None or args.cutoff_ms is None:
-                        raise ConfigError("context requires event-id and cutoff-ms")
-                    print(encode(decision_context(History(store), args.event_id, args.cutoff_ms)))
-                    return 0
-                if args.command in ("storage", "storage-indexes"):
-                    from .storage_meter import measure_indexes, report
-
-                    print(encode(report(store) if args.command == "storage" else measure_indexes(store)))
+                    report = storage_report(store)
+                    report["file_inventory"] = file_inventory(database, args.log_file, args.temp_file)
+                    report["page_breakdown"] = measure_indexes(store)
+                    print(encode(report))
                     return 0
                 snapshot = store.snapshot()
                 heartbeat = store.get_runtime("heartbeat", {})
@@ -261,8 +144,12 @@ def main() -> int:
                         owner_id, revision, payload = owner_row
                         if owner_id != store.owner_id:
                             raise StateError("Validated snapshot owner mismatch")
-                        snapshot = Snapshot(revision, OwnerSettings.from_payload(json.loads(payload)))
-                        imported = validated.execute("SELECT source_sha256 FROM legacy_import").fetchone()
+                        version = validated.execute("PRAGMA user_version").fetchone()
+                        if version is None:
+                            raise StateError("Validated database schema unavailable")
+                        schema = version[0]
+                        snapshot = Snapshot(revision, validated_owner_settings(json.loads(payload), schema))
+                        imported = legacy_source_sha256(validated)
                         preference = validated.execute(
                             "SELECT enabled FROM delivery_preferences WHERE chat_id=?", (owner_id,)
                         ).fetchone()
@@ -271,13 +158,13 @@ def main() -> int:
                         json.dumps(
                             {
                                 "status": "integrity_ok",
-                                "schema": store.db.execute("PRAGMA user_version").fetchone()[0],
+                                "schema": schema,
                                 "owner_id": store.owner_id,
                                 "configuration_revision": snapshot.revision,
                                 "settings_sha256": hashlib.sha256(
                                     encode(snapshot.settings.payload()).encode()
                                 ).hexdigest(),
-                                "legacy_sha256": imported[0] if imported else None,
+                                "legacy_sha256": imported,
                                 "alerts_enabled": enabled,
                                 "validation_mode": "COMPRESSED_RAM"
                                 if args.compressed_validation
@@ -335,7 +222,7 @@ def main() -> int:
         from .ingestion import BybitRadar
 
         with RuntimeLease(infrastructure.database):
-            store = Store(infrastructure.database, infrastructure.owner_id)
+            store = Store(infrastructure.database, infrastructure.owner_id, personal_radar=True)
             try:
                 store.initialize(infrastructure.defaults, legacy=infrastructure.legacy_state)
                 controller = Controller(infrastructure, store, BybitRadar(store))

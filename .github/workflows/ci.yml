@@ -63,9 +63,18 @@ jobs:
       - run: python -m pip install --require-hashes -r requirements-dev.txt
       - run: uv pip check --python "$(command -v python)"
       - run: python scripts/build_native.py
-      # Same mandatory full joint proof, limits and revision as validation.
-      # Independent of the full suite/image; no production access or live SLO.
-      - run: python scripts/qualify_numeric_boundary.py
+      - name: Replay two candle waves with a local SQLite database and simulated transports
+        env:
+          SOURCE_REVISION: ${{ github.sha }}
+        run: python -m scripts.tiered_radar_probe --report-directory "$RUNNER_TEMP/radar-wave"
+      - name: Preserve wave counts, delivery receipts and resource measurements
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: radar-wave-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/radar-wave/result.json
+          if-no-files-found: warn
+          retention-days: 14
   ci-required:
     needs: [select, documentation, validation, storage-boundary]
     if: always()

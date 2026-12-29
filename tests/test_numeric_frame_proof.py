@@ -16,8 +16,9 @@ from cryptowatcher import numeric_frame_proof as proof
 from cryptowatcher import numeric_frame_work as work
 from cryptowatcher import numeric_frames, numeric_search
 from cryptowatcher.storage import Store
-from scripts import qualify_numeric_boundary as boundary
 from tests.test_numeric_frames import prepared, publish
+
+from . import legacy_numeric_fixture as boundary
 
 
 @pytest.fixture

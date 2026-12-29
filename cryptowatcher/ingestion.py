@@ -28,7 +28,7 @@ from .config import (
 )
 from .detector_config import effective_parameters
 from .market import BybitREST, MarketError, RadarResult, evaluate_composite, finite
-from .source_context import save
+from .source_context import CONTEXT_PREFIX, expire_retired_context, save
 from .sources import WINDOW_SIZE, Candle, Sources
 from .storage import RUNTIME_UPSERT, Store, encode
 from .universe import CLASSIFICATION_VERSION, Instrument, active_instruments, discover, market_result
@@ -291,6 +291,7 @@ class BybitRadar(BybitREST):
         self.quarantine: dict[str, str] = {}
         self.tickers: dict[str, dict[str, Any]] = {}
         self.metadata_at: dict[str, float] = {}
+        self._context_cursor = CONTEXT_PREFIX
         self.tickers_at: dict[str, float] = {}
         self.ticker_locks = {market: asyncio.Lock() for market in ("spot", "linear")}
         self.ticker_server_ms: dict[str, int] = {}
@@ -456,6 +457,16 @@ class BybitRadar(BybitREST):
         self._fast_bootstrap.clear()
         self._started = False
         await super().close()
+
+    def expire_retired_sources(self, now_ms: int) -> None:
+        self.sources.expire_retired_window(self.streams, now_ms)
+        self._context_cursor = expire_retired_context(
+            self.store,
+            self._context_cursor,
+            self.instruments,
+            self.metadata_at.keys() - self.market_errors.keys(),
+            now_ms,
+        )
 
     async def refresh(self, settings: OwnerSettings) -> None:
         revision = self.store.snapshot().revision
@@ -1250,22 +1261,6 @@ class BybitRadar(BybitREST):
         self._pending[stream] = (priority, self._sequence)
         self._work_ready.set()
 
-    def prioritize_outcome_candle(self, stream: str, start: int, end: int, now: int) -> None:
-        """Prioritize a due gap if live recovery can supply the closed candles."""
-        minute = 60_000
-        closed_end = now // minute * minute
-        if not stream.endswith("/1m") or not start < end <= closed_end or start % minute or end % minute:
-            return
-        queued = self._pending.get(stream)
-        current_minute = end == closed_end and end - start == minute
-        queued_live_window = (
-            queued is not None and queued[0] < 20 and closed_end - start <= MINIMUM_LIVE_WINDOW * minute
-        )
-        if current_minute or queued_live_window:
-            # Keep the existing worker and limiter. A wider gap only
-            # reorders an already queued live fetch.
-            self.request_recovery(stream, priority=-1)
-
     def restore_current_window(self, stream: str) -> bool:
         """Reuse a complete closed local window, without producing an observation."""
         self.sources.load(stream)
@@ -1341,11 +1336,7 @@ class BybitRadar(BybitREST):
         has_gap = any(b - a != step for a, b in zip(ordered, ordered[1:]))
         # A short calculation tail cannot repair an older hole retained in
         # memory. Recover the existing bounded window for that stream only.
-        needed = (
-            self._calculation_window_size(settings, stream)
-            if self.store.bounded and not has_gap
-            else WINDOW_SIZE
-        )
+        needed = self._calculation_window_size(settings, stream) if not has_gap else WINDOW_SIZE
         current_close = self.server_now() // step * step
         if ordered and window[ordered[-1]].end < current_close - needed * step:
             # A contiguous old window can still be separated from the short
@@ -1395,17 +1386,16 @@ class BybitRadar(BybitREST):
     def record_gap(self, stream: str, start: int, end: int) -> None:
         tf = stream.rsplit("/", 1)[1]
         step = int(tf[:-1]) * 60_000
-        retention_start = (
-            (self.server_now() - self.store.snapshot().settings.candle_retention_days * 86_400_000 + step - 1)
-            // step
-        ) * step
-        start = max(start, retention_start)
+        # Only REST data inside the calculation window can change a current signal.
+        window_size = self._calculation_window_size(self.store.snapshot().settings, stream)
+        earliest = (self.server_now() // step - window_size) * step
+        start = max(start, earliest)
         if start > end:
             return
         previous = self._history.get(stream, {})
         gap = {
             "state": "PENDING",
-            "start": min(start, previous.get("start", start)),
+            "start": max(earliest, min(start, previous.get("start", start))),
             "end": max(end, previous.get("end", end)),
         }
         self._history[stream] = gap
@@ -1415,13 +1405,21 @@ class BybitRadar(BybitREST):
         gap = self._history[stream]
         market, symbol, tf = stream.split("/")
         step = int(tf[:-1]) * 60_000
+        needed = self._calculation_window_size(self.store.snapshot().settings, stream)
+        earliest = (self.server_now() // step - needed) * step
+        if gap["end"] < earliest:
+            self._history.pop(stream)
+            self._history_errors.pop(stream, None)
+            self.store.put_runtime(f"source:v1:gap:{stream}", {**gap, "state": "OUTSIDE_WINDOW"})
+            return
+        gap["start"] = max(gap["start"], earliest)
         result = await self._get(
             "/v5/market/kline",
             {
                 "category": market,
                 "symbol": symbol,
                 "interval": tf[:-1],
-                "limit": 1000,
+                "limit": min(needed, (gap["end"] - gap["start"]) // step + 1),
                 "start": gap["start"],
                 "end": gap["end"],
             },
@@ -2125,6 +2123,9 @@ class BybitRadar(BybitREST):
             self._diagnostic_failed("SNAPSHOT_WRITE_FAILED", exc)
 
     def _persist_diagnostics(self) -> None:
+        from .diagnostics import sample_storage
+
+        sample_storage(self.store)
         self.store.put_runtime(
             "ingestion",
             {

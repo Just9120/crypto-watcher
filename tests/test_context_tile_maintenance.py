@@ -12,12 +12,13 @@ from cryptowatcher import context_tiles as tiles
 from cryptowatcher.capacity import stable_reason
 from cryptowatcher.context_integrity import restore
 from cryptowatcher.market_storage import DAY, read_context, save_context
+from cryptowatcher.outcomes import OutcomeWorker
 from cryptowatcher.storage import StateError, Store, encode
 from cryptowatcher.storage_meter import report
 from cryptowatcher.storage_repack import VERSION, async_work, work
+from tests.legacy_market import MINUTE, observe
 from tests.test_catalogue_repack import complete
 from tests.test_context_tiles import BASE, setup, values
-from tests.test_outcomes import MINUTE, OutcomeWorker, observe
 
 
 def tick(store, state, *, batch=64, now=BASE):

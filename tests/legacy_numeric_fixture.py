@@ -1,39 +1,24 @@
-# ruff: noqa: E402
-"""Finite offline joint numeric/shared read geometry, not capacity or live SLO.
-
-Only an owned temporary database is materialized. Repeated actual metric bytes
-test coordinate counts and full authentication, not independent market entropy.
-The original guarded schema is restored before a new current reader is opened.
-The operating-system file cache is not evicted or claimed to be cold.
-"""
+"""Small synthetic fixtures for verifying legacy storage readers and corruption handling."""
 
 from __future__ import annotations
 
-import argparse
 import base64
 import hashlib
 import json
-import os
 import sqlite3
 import struct
-import sys
-import tempfile
 import time
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+import zstandard
 
-import zstandard  # noqa: E402
-
-from cryptowatcher import (  # noqa: E402
+from cryptowatcher import (
     numeric_block_codec as nc,
 )
 from cryptowatcher import (
     numeric_blocks,
-    numeric_frame_native,
     numeric_frame_work,
     numeric_frames,
     owner_slots,
@@ -41,15 +26,16 @@ from cryptowatcher import (
 from cryptowatcher import (
     numeric_frame_codec as fc,
 )
-from cryptowatcher.config import OwnerSettings  # noqa: E402
-from cryptowatcher.market_storage import enable  # noqa: E402
-from cryptowatcher.numeric_search import signature as search_seal  # noqa: E402
-from cryptowatcher.storage import Store  # noqa: E402
-from cryptowatcher.storage_repack import work  # noqa: E402
+from cryptowatcher.config import OwnerSettings
+from cryptowatcher.market_storage import enable
+from cryptowatcher.numeric_search import signature as search_seal
+from cryptowatcher.storage import Store
+from cryptowatcher.storage_repack import work
 
+ROOT = Path(__file__).resolve().parents[1]
 SEED = ROOT / "tests/fixtures/numeric_boundary_seed.json"
 SEED_SHA256 = "dde144b2bbfb42d20ae138580b635296b91c55d9ff38ca7d10470fb44502aa4b"
-FRAME_COUNT = 129_572
+FRAME_COUNT = 16
 READ_SECONDS = 50
 
 
@@ -89,12 +75,7 @@ def schema(db: sqlite3.Connection) -> list[tuple[Any, ...]]:
 
 
 def materialize(path: Path, count: int, *, defer_validation: bool = False) -> dict[str, Any]:
-    """Build owned rows; the joint builder may defer full CHECK to its final DB.
-
-    Standalone callers retain the original full validation. The canonical joint
-    command always performs full integrity/FK after restoring both schemas;
-    there is no CLI switch to omit that final superset check.
-    """
+    """Build a small legacy database. The joint fixture validates the combined schema."""
     if type(defer_validation) is not bool:
         raise ValueError("Invalid numeric fixture validation selection")
     if type(count) is not int or not 0 < count <= FRAME_COUNT:
@@ -105,6 +86,10 @@ def materialize(path: Path, count: int, *, defer_validation: bool = False) -> di
     with closing(Store(path, 233382575)) as store:
         store.initialize(OwnerSettings())
         enable(store.db)
+        with store.db:
+            store.db.execute(
+                "UPDATE owner_settings SET settings_json=json_set(settings_json,'$.detail_retention_days',30)"
+            )
         store.bounded = True
         for _ in range(1000):
             state = work(store, 1_800_000_000_000, seconds=0.04)
@@ -197,49 +182,3 @@ def measure(path: Path) -> dict[str, Any]:
         return dict(
             measurement=value, seconds=time.perf_counter() - start, cpu_seconds=time.process_time() - cpu
         )
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
-    if sys.platform != "linux" or not numeric_frame_native.available():
-        raise RuntimeError("Full qualification requires the built Linux native artifact")
-    import resource
-
-    affinity = os.sched_getaffinity(0)
-    os.sched_setaffinity(0, {min(affinity)})
-    resource.setrlimit(resource.RLIMIT_AS, (4 * 1024**3, 4 * 1024**3))
-    cache = ROOT / ".cache-g1"
-    cache.mkdir(exist_ok=True)
-    from scripts import qualify_shared_boundary as shared
-
-    try:
-        with tempfile.TemporaryDirectory(prefix="numeric-boundary-", dir=cache) as temporary:
-            path = Path(temporary) / "fixture.sqlite3"
-            built = shared.materialize(path, FRAME_COUNT, shared.GROUP_COUNT)
-            result = shared.measure(path)
-        report = dict(
-            kind="STRUCTURAL_READ_GEOMETRY_ONLY_NOT_CAPACITY_OR_LIVE_SLO",
-            verified_cpu_count=len(os.sched_getaffinity(0)),
-            memory_address_limit_bytes=resource.getrlimit(resource.RLIMIT_AS)[0],
-            temporary_database_removed=not Path(temporary).exists(),
-            **built,
-            **result,
-        )
-        print(json.dumps(report), flush=True)
-        value = result["measurement"]
-        if (
-            value["state"] != "MEASURED"
-            or value["numeric_frames"]["state"] != "MEASURED"
-            or value["numeric_frames"].get("frames") != FRAME_COUNT
-            or value["shared_records"]["state"] != "MEASURED"
-            or value["shared_records"].get("packets_checked") != built["shared_packets"]
-            or result["seconds"] > READ_SECONDS
-        ):
-            raise RuntimeError("Complete joint boundary exceeded its existing 50-second budget")
-    finally:
-        os.sched_setaffinity(0, affinity)
-
-
-if __name__ == "__main__":
-    main()

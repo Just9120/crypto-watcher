@@ -13,10 +13,7 @@ import zstandard
 
 from cryptowatcher import native_disk_backup as framed_backup
 from cryptowatcher.compressed_validation import QualificationError
-from cryptowatcher.market_storage import enable
-from cryptowatcher.outcomes import OutcomeWorker
 from cryptowatcher.storage import Store
-from tests.test_outcomes import NOW, observe
 
 
 def environment(tmp_path, monkeypatch):
@@ -26,11 +23,10 @@ def environment(tmp_path, monkeypatch):
     return scratch, tmp_path / "backup.sqlite3.zst"
 
 
-def test_schema2_full_source_and_independent_persisted_backup_equal_every_table(store, tmp_path, monkeypatch):
-    enable(store.db)
-    store.bounded = True
-    store.clock_ms = lambda: NOW
-    observe(store, OutcomeWorker(store))
+def test_schema2_full_source_and_independent_persisted_backup_equal_every_table(
+    legacy_radar_store, tmp_path, monkeypatch
+):
+    store = legacy_radar_store
     original = list(store.db.iterdump())
     scratch, destination = environment(tmp_path, monkeypatch)
     proof = framed_backup.backup(

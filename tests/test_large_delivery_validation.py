@@ -12,12 +12,9 @@ import pytest
 import zstandard
 
 from cryptowatcher import validation
-from cryptowatcher.market_storage import enable
-from cryptowatcher.outcomes import OutcomeWorker
 from cryptowatcher.storage import Store
 from scripts import deploy_receiver as receiver
 from scripts.deliver_release import delivery_result
-from tests.test_outcomes import NOW, future, observe
 
 
 def environment(tmp_path, monkeypatch, *, state_mode="COMPRESSED_RAM", state_schema=1, schema=1):
@@ -132,16 +129,8 @@ def test_process_timeout_has_safe_primary_code_and_actions_classification(monkey
     assert result["runtime_state"] == "UNCONFIRMED" and "secret" not in json.dumps(result)
 
 
-def test_real_schema2_archived_backup_restores_every_table_and_domain_value(store, tmp_path, monkeypatch):
-    enable(store.db)
-    store.bounded = True
-    store.clock_ms = lambda: NOW
-    worker = OutcomeWorker(store)
-    observe(store, worker)
-    from cryptowatcher.sources import Sources
-
-    Sources(store).put("spot/BTCUSDT/1m", future())
-    worker.work(NOW + 6 * 60_000)
+def test_real_schema2_archived_backup_restores_every_table_and_domain_value(legacy_radar_store, tmp_path, monkeypatch):
+    store = legacy_radar_store
     original = list(store.db.iterdump())
     scratch = tmp_path / "scratch"
     scratch.mkdir()

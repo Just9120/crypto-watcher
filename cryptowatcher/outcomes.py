@@ -2,21 +2,17 @@
 
 from __future__ import annotations
 
-import asyncio
 import math
-import time
 from dataclasses import asdict
-from typing import Any, Callable
+from typing import Any
 
-from .config import CLOSED_CANDLE_GRACE_MS, OwnerSettings
+from .config import ArchivedOwnerSettings
 from .events import PREFIX, History, identity
-from .queue_health import SLO_MS
 from .sources import Candle, Sources
 from .storage import StateError, Store, encode, json_payload
 
 MINUTE = 60_000
 DAY = 86_400_000
-TAIL_RECHECK_MS = 5000
 METHOD = "2"
 DEFINITION = {
     "version": METHOD,
@@ -193,53 +189,10 @@ def pending_key(due: int, outcome_id: str) -> str:
     return f"outcome-pending:{len(value):04d}:{value}:{outcome_id}"
 
 
-def episode_origin(history: History, event: dict[str, Any]) -> dict[str, Any] | None:
-    """Only an explicit new unit can share an immutable episode origin."""
-    if event.get("outcome_unit") not in (None, "EVENT_REFERENCE", "EPISODE"):
-        raise StateError("Unsupported frozen outcome unit")
-    if event.get("outcome_unit") != "EPISODE":
-        return event  # Untagged frozen v1 data remain event-reference records.
-    episode = history.get("episode-head:" + event["episode_id"])
-    if not episode or not episode.get("origin_event_id"):
-        return None
-    return history.get(f"event:{episode['origin_event_id']}:0000000001")
-
-
-def episode_results(
-    history: History, event: dict[str, Any]
-) -> tuple[dict[str, Any] | None, tuple[int, ...], list[Any]]:
-    """Point reads of frozen unit/horizons/method; never infer v2 from defaults."""
-    from .catalogue_sql import read_snapshot
-
-    with read_snapshot(history.store):
-        origin = episode_origin(history, event)
-        if origin is None:
-            return None, (), []
-        horizons = OwnerSettings.from_payload(origin["settings_snapshot"]).outcome_horizons
-        per_episode = origin.get("outcome_unit") == "EPISODE"
-        method = origin.get("outcome_methodology_version", "2" if per_episode else "1")
-        unit = origin["episode_id"] if per_episode else origin["event_id"]
-        results = [
-            history.get("outcome-head:" + identity(f"outcome/{unit}/{horizon}/{method}"))
-            for horizon in horizons
-        ]
-        return origin, horizons, results
-
-
 class OutcomeWorker:
-    def __init__(
-        self,
-        store: Store,
-        request_gap: Callable[[str, int, int], str | None] | None = None,
-        *,
-        on_outcome: Callable[[dict[str, Any]], None] | None = None,
-        replay_admission: bool = True,
-    ) -> None:
+    def __init__(self, store: Store) -> None:
         self.store = store
         self.history = History(store)
-        self.request_gap = request_gap
-        self.on_outcome = on_outcome
-        self.replay_admission = replay_admission
         with store.db:
             previous = self.history.get("outcome-method:" + METHOD)
             if previous is not None and previous != DEFINITION:
@@ -258,7 +211,7 @@ class OutcomeWorker:
                 raise StateError("Missing frozen episode outcome origin")
             if episode["origin_event_id"] != event["event_id"]:
                 return
-        settings = OwnerSettings.from_payload(event["settings_snapshot"])
+        settings = ArchivedOwnerSettings.decode(event["settings_snapshot"])
         native = f"{event['market_type']}/{event['symbol']}/{event['timeframe']}"
         stream = native.rsplit("/", 1)[0] + "/1m"
         protect(self.history, native, event["source_inputs"])
@@ -304,58 +257,7 @@ class OutcomeWorker:
             self.history.put(pending, {"outcome_id": outcome_id})
             self.history.put(hold, {"start": event["reference_time_ms"], "end": due})
 
-    def bootstrap(self, batch: int = 20) -> None:
-        if not self.replay_admission:
-            return
-        admission = self.history.get("outcome-admission", {"cursor": "", "complete": False})
-        if admission["complete"]:
-            return
-        from .packet_store import atomic
-
-        if self.store.db.in_transaction:
-            with atomic(self.store.db):
-                self._bootstrap(batch)
-        else:
-            with self.store.db:
-                self.store.db.execute("BEGIN IMMEDIATE")
-                with atomic(self.store.db):
-                    self._bootstrap(batch)
-
-    def _bootstrap(self, batch: int) -> None:
-        # Read cursor, frozen revisions and admit jobs in the same writer scope.
-        # A caller's transaction is neither committed nor rolled back here.
-        admission = self.history.get("outcome-admission", {"cursor": "", "complete": False})
-        if admission["complete"]:
-            return
-        prefix = PREFIX + "history:"
-        rows = list(
-            self.store.scan_runtime(
-                prefix, after=admission["cursor"] or prefix, before=prefix + "~", limit=batch
-            )
-        )
-        for row in rows:
-            event_id = row[1]["event_id"]
-            event_key = "event:" + event_id + ":0000000001"
-            event = self.history.metadata(event_key)
-            if event is None:
-                raise StateError("Missing frozen outcome admission event")
-            if event.get("outcome_unit") not in (None, "EVENT_REFERENCE", "EPISODE"):
-                raise StateError("Unsupported frozen outcome unit")
-            # Old event-reference history is readable, not a source of newly
-            # scheduled per-candle studies after this model transition. Existing
-            # frozen jobs still finish against their original v1 definition.
-            if event.get("outcome_unit") == "EPISODE":
-                episode = self.history.metadata("episode-head:" + event["episode_id"])
-                if not episode or not episode.get("origin_event_id"):
-                    raise StateError("Missing frozen episode outcome origin")
-                if episode["origin_event_id"] == event_id:
-                    self.admit(self.history.get(event_key))
-            admission["cursor"] = row[0]
-        admission["complete"] = len(rows) < batch
-        self.history.put("outcome-admission", admission)
-
     def work(self, now_ms: int, batch: int = 20) -> None:
-        self.bootstrap(batch)
         for pending, binding in self.history.items("outcome-pending:", batch):
             job = self.history.get("outcome-job:" + binding["outcome_id"])
             if job is None:
@@ -392,106 +294,6 @@ class OutcomeWorker:
                 "reason": type(exc).__name__,
             }
 
-    def completion_timing(
-        self, job: dict[str, Any], event: dict[str, Any], completed_ms: int
-    ) -> dict[str, Any]:
-        due_ms = job.get("due_ms", event["reference_time_ms"] + job["horizon_min"] * MINUTE)
-        selected_ms = job.get("selected_ms")
-        if selected_ms is None and event.get("outcome_unit") == "EPISODE":
-            # Older pending jobs still have the pool's durable selection receipt.
-            from .episode_pool import selection
-
-            selected_ms = (selection(self.history, event) or {}).get("selected_ms")
-        service_start_ms = max(due_ms, selected_ms) if type(selected_ms) is int else due_ms
-        return {
-            "lag_ms": max(0, completed_ms - due_ms),
-            "due_ms": due_ms,
-            "selected_ms": selected_ms,
-            "service_start_ms": service_start_ms,
-            "service_deadline_ms": service_start_ms + SLO_MS,
-            "service_lag_ms": max(0, completed_ms - service_start_ms),
-            "completed_ms": completed_ms,
-        }
-
-    async def async_work(self, clock: Callable[[], int], batch: int = 256, seconds: float = 2) -> int:
-        from .analytics_worker import BatchTiming, prepare, publish, read_snapshot
-
-        self.bootstrap(20)
-        now_ms = clock()
-        started = time.monotonic()
-        timing = BatchTiming()
-        prepared = await asyncio.to_thread(
-            read_snapshot,
-            self.store.path,
-            self.store.owner_id,
-            lambda store: timing.read(
-                lambda: prepare(
-                    store,
-                    "outcome-pending:",
-                    "outcome-job:",
-                    "outcome_id",
-                    now_ms,
-                    batch,
-                    seconds,
-                    self.calculate,
-                )
-            ),
-        )
-        read_seconds = time.monotonic() - started
-        applied = 0
-        completed_lags = []
-        service_lags = []
-        slowest: dict[str, Any] | None = None
-
-        def apply_prepared(item: Any) -> None:
-            nonlocal applied, slowest
-            job, event, binding, result = item
-            # Owner operations or a restarted worker cannot be overwritten by an old read.
-            if self.history.get("outcome-job:" + job["outcome_id"]) == job:
-                previous_state = job["state"]
-                with timing.applying():
-                    self.apply(job, event, binding, result, clock())
-                applied += 1
-                if result["state"] == "COMPLETE":
-                    completed_ms = clock()
-                    completion = {
-                        **self.completion_timing(job, event, completed_ms),
-                        "outcome_id": job["outcome_id"],
-                        "batch_started_ms": now_ms,
-                        "state_before_batch": previous_state,
-                        "eligible_for_retry_ms": job["next_attempt_ms"],
-                    }
-                    completed_lags.append(completion["lag_ms"])
-                    service_lags.append(completion["service_lag_ms"])
-                    if completion["service_lag_ms"] > SLO_MS:
-                        with self.store.db:
-                            self.history.put(
-                                "outcome-slo-miss:" + job["outcome_id"],
-                                {
-                                    **completion,
-                                    "event_id": job["event_id"],
-                                    "expires_ms": completed_ms + DAY,
-                                },
-                            )
-                    if slowest is None or completion["service_lag_ms"] > slowest["service_lag_ms"]:
-                        slowest = completion
-
-        await publish(prepared, apply_prepared)
-        from .queue_health import completed_batch
-
-        completed_batch(
-            self.store,
-            "outcome",
-            clock(),
-            completed_lags,
-            time.monotonic() - started,
-            service_lags=service_lags,
-            read_seconds=read_seconds,
-            timing=timing,
-            slowest=slowest,
-        )
-        return applied
-
     def apply(
         self,
         job: dict[str, Any],
@@ -500,48 +302,6 @@ class OutcomeWorker:
         result: dict[str, Any],
         now_ms: int,
     ) -> None:
-        reason = None
-        locally_ready = False
-        if result["state"] == "INCOMPLETE" and self.request_gap is not None:
-            locally_ready = bool(result["missing_ranges"])
-            for missing_start, missing_end in result["missing_ranges"]:
-                gap_reason = self.request_gap(job["stream"], missing_start, missing_end)
-                locally_ready = locally_ready and gap_reason is None
-                if gap_reason:
-                    reason = gap_reason
-        end = result.get("window_end_ms")
-        tail_end = (
-            end
-            if (
-                result["state"] == "INCOMPLETE"
-                and self.request_gap is not None
-                and reason in (None, "REFERENCED_RECOVERY_PENDING")
-                and type(end) is int
-                and result["missing_ranges"] == [(end - MINUTE, end)]
-            )
-            else None
-        )
-        if (
-            tail_end is not None
-            and job["state"] == "PENDING"
-            and 0 <= now_ms - tail_end < CLOSED_CANDLE_GRACE_MS
-        ):
-            # The source can still arrive within its normal freshness window.
-            # Its recovery was queued above. Keep the same admitted job and
-            # deadline while waiting briefly for the exact final minute.
-            with self.store.db:
-                self.history.delete(job["pending_key"])
-                job["next_attempt_ms"] = (
-                    now_ms
-                    if locally_ready
-                    else min(now_ms + TAIL_RECHECK_MS, tail_end + CLOSED_CANDLE_GRACE_MS)
-                )
-                job["pending_key"] = pending_key(job["next_attempt_ms"], job["outcome_id"])
-                self.history.put(job["pending_key"], binding)
-                self.history.put("outcome-job:" + job["outcome_id"], job)
-            return
-        if reason:
-            result["recovery_reason"] = reason
         result.update(
             schema="cryptowatcher.outcome.v1",
             outcome_id=job["outcome_id"],
@@ -561,73 +321,16 @@ class OutcomeWorker:
                     revision=1 if previous is None else previous["revision"] + 1, available_at_ms=now_ms
                 )
                 self.history.version("outcome", result)
-                if self.on_outcome is not None:
-                    self.on_outcome(result)
             self.history.delete(job["pending_key"])
             if result["state"] == "COMPLETE":
                 protect(self.history, job["stream"], result["source_inputs"])
                 self.history.delete(job["hold_key"])
                 job.update(state="COMPLETE", completed_ms=now_ms)
             else:
-                # A readonly calculation can predate a candle already committed
-                # before publication. Re-admit on the existing worker cadence;
-                # do not spend another synchronous full calculation here.
-                retry_ms = now_ms + MINUTE
-                # Recovery can still be processing other streams when an already
-                # requested final minute arrives inside the outcome deadline.
-                if tail_end is not None and 0 <= now_ms - tail_end < SLO_MS:
-                    retry_ms = min(now_ms + TAIL_RECHECK_MS, tail_end + SLO_MS)
-                job.update(state=result["state"], next_attempt_ms=now_ms if locally_ready else retry_ms)
+                job.update(state=result["state"], next_attempt_ms=now_ms + MINUTE)
                 job["pending_key"] = pending_key(job["next_attempt_ms"], job["outcome_id"])
                 self.history.put(job["pending_key"], binding)
             if self.store.bounded and result["state"] == "COMPLETE":
                 self.history.delete("outcome-job:" + job["outcome_id"])
             else:
                 self.history.put("outcome-job:" + job["outcome_id"], job)
-
-    def diagnostics(self) -> dict[str, Any]:
-        return {
-            "methodology_version": METHOD,
-            "pending": self.history.count("outcome-pending:"),
-            "comparison_pending": self.history.count("comparison-pending:"),
-            "admission": self.history.get("outcome-admission", {"complete": False}),
-        }
-
-
-class Retention:
-    def __init__(self, store: Store) -> None:
-        self.store, self.history = store, History(store)
-
-    def work(self, now_ms: int, batch: int = 500) -> int:
-        if self.store.bounded:
-            from .storage_lifecycle import BoundedRetention
-
-            return BoundedRetention(self.store).work(now_ms, min(batch, 200))
-        if not self.history.get("outcome-admission", {}).get("complete"):
-            return 0
-        state = self.history.get("retention", {"cursor": ""})
-        prefix = "source:v1:candle:"
-        rows = self.store.db.execute(
-            "SELECT key,payload_json FROM runtime WHERE key>? AND key<? ORDER BY key LIMIT ?",
-            (state["cursor"] or prefix, prefix + "~", batch),
-        ).fetchall()
-        removed = 0
-        holds: dict[str, list[dict[str, int]]] = {}
-        with self.store.db:
-            for row in rows:
-                state["cursor"] = row[0]
-                candle = Candle(**json_payload(row[1]))
-                if candle.end >= now_ms - 90 * DAY or self.history.get("protected:" + row[0]):
-                    continue
-                stream = row[0][len(prefix) :].rsplit(":", 1)[0]
-                if stream not in holds:
-                    holds[stream] = [v for _, v in self.history.items("hold:" + stream + ":")]
-                if any(candle.start < h["end"] and candle.end > h["start"] for h in holds[stream]):
-                    continue
-                self.store.db.execute("DELETE FROM runtime WHERE key=?", (row[0],))
-                removed += 1
-            if len(rows) < batch:
-                state["cursor"] = ""
-            state.update(last_checked_ms=now_ms, last_removed=removed)
-            self.history.put("retention", state)
-        return removed

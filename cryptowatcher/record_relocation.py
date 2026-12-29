@@ -24,9 +24,8 @@ from . import (
     record_masks,
     source_windows,
 )
-from .catalogue_sql import read_snapshot
 from .record_ownership import retain_bodies
-from .storage import StateError, Store, encode
+from .storage import StateError, Store, encode, read_transaction
 
 Binding = tuple[int, int, int | None, int | None, int]
 
@@ -45,7 +44,7 @@ class Record:
 
 
 def capture(store: Store, coordinate: record_blocks.Coordinate) -> Record:
-    with read_snapshot(store):
+    with read_transaction(store):
         return _capture(
             store, coordinate, lambda packet: domain_packets.read(store.db, packet, store.cached_bytes)
         )

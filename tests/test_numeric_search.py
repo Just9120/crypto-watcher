@@ -208,9 +208,9 @@ def test_invalid_numeric_search_checkpoint_is_rejected_before_mutation(store, ba
 
 def test_current_repack_cannot_reinstall_missing_search_marker(store):
     from cryptowatcher.storage_repack import VERSION, work
+    from tests.legacy_market import NOW
     from tests.test_bounded_storage import bounded
     from tests.test_catalogue_repack import complete
-    from tests.test_outcomes import NOW
 
     bounded(store)
     complete(store)

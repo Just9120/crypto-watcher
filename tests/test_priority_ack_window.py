@@ -3,7 +3,6 @@ from contextlib import closing
 from cryptowatcher import priority_ack
 from cryptowatcher.capacity import page_accounting
 from cryptowatcher.storage import Store
-from scripts.observe_capacity import advance
 
 M = priority_ack.MINUTE_MS
 START = 1_800_000_000_000
@@ -57,37 +56,6 @@ def test_expired_retry_cannot_replace_reused_minute_bucket(tmp_path):
         assert len(evidence["buckets"]) == 1
         assert priority_ack.window(evidence, now, now + M)["state"] == "PASS"
         assert priority_ack.window(evidence, START, START + M)["state"] == "UNMEASURED"
-
-
-def test_observer_sample_gap_interrupts_and_final_waits_for_ack_grace():
-    state = {
-        "state": "OBSERVING",
-        "baseline_ms": START,
-        "final_not_before_ms": START + priority_ack.DAY_MS + M,
-        "last_sample_ms": START,
-    }
-    end = START + priority_ack.DAY_MS
-    value = {"at_ms": end, "stability_blockers": []}
-    current = advance(state, value, end / 1000)
-    assert current["state"] == "OBSERVING"
-    assert current["interrupted_samples"] == 1
-    assert current["last_blockers"] == ["OBSERVATION_SAMPLE_GAP_OR_CLOCK"]
-    assert advance(current, {**value, "at_ms": end + M}, (end + M) / 1000)["state"] == "READY_FOR_FINAL"
-
-
-def test_settling_waits_until_last_admission_minute_can_prove_ack():
-    state = {
-        "state": "WAITING_STABLE",
-        "created_at": START / 1000,
-        "stable_samples": 6,
-        "stable_since_ms": START,
-        "last_sample_ms": START + 25 * M,
-    }
-    end = START + 30 * M
-    current = {"at_ms": end, "stability_blockers": [], "priority_ack_window": {}}
-    pending = advance(state, current, end / 1000)
-    assert pending["state"] == "WAITING_STABLE"
-    assert advance(pending, {**current, "at_ms": end + M}, (end + M) / 1000)["state"] == "READY_FOR_BASELINE"
 
 
 def test_page_accounting_uses_sqlite_pages_once_and_keeps_uncheckpointed_bytes_separate():

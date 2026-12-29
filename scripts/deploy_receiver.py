@@ -187,7 +187,8 @@ def extract_bundle(bundle: Path, destination: Path) -> dict[str, Any]:
     require(isinstance(manifest, dict), "Invalid manifest")
     require(manifest.get("schema") == "cryptowatcher.release.v1", "Unknown release schema")
     require(
-        manifest.get("database_schema") == 1 and manifest.get("migration_class") == "NONE",
+        manifest.get("database_schema") == 1
+        and manifest.get("migration_class") in ("NONE", "PERSONAL_RADAR_PREPARED"),
         "Stateful operation needs a new explicit gate",
     )
     require(
@@ -729,6 +730,14 @@ def additive_preflight(container_args: list[str], release: Path, permit: dict[st
     return result
 
 
+def require_prepared_radar(diagnostics: dict[str, Any]) -> None:
+    database = diagnostics.get("database", {})
+    require(
+        database.get("schema") == 1 and database.get("layout") == "personal_radar",
+        "Prepare and verify the separate personal radar database before switching the service",
+    )
+
+
 def usable_poll(poll: dict[str, Any], switch_time: float) -> bool:
     return bool(
         poll.get("at", 0) >= switch_time
@@ -827,6 +836,9 @@ def deploy(revision: str, digest: str, size: int, deadline_epoch: int | None = N
         require(manifest.get("architecture") == target["architecture"], "Target architecture mismatch")
         reset_permit = reset_delivery.load_permit(APP, TARGET, revision, run, require)
         permit = None if reset_permit is not None else new_write_permit(revision)
+        prepared_radar = manifest.get("migration_class") == "PERSONAL_RADAR_PREPARED"
+        if prepared_radar:
+            require(reset_permit is None and permit is None, "Legacy permits cannot switch radar storage")
         if reset_permit is not None:
             require(
                 2 in manifest.get("supported_database_schemas", []),
@@ -909,6 +921,8 @@ def deploy(revision: str, digest: str, size: int, deadline_epoch: int | None = N
         # CLI command overrides image CMD (which starts with python).
         record_phase("READ_DIAGNOSTICS")
         before = json.loads(run([*container_args, "python", "-m", "cryptowatcher", "diagnostics"]))
+        if prepared_radar:
+            require_prepared_radar(before)
         database_size = (APP / "data/sqlite/cryptowatcher.sqlite3").stat().st_size
         budget = database_timeout(database_size)
         ACTIVE_RECORD.update(database_bytes=database_size, database_timeout_seconds=budget)
@@ -989,6 +1003,8 @@ def deploy(revision: str, digest: str, size: int, deadline_epoch: int | None = N
             ACTIVE_RECORD.update(state="POST_CHECK_FAILED")
             raise DeploymentError("Health post-check failed; forward-fix or reviewed recovery required")
         require(diagnostics["heartbeat"].get("revision") == revision, "Running source mismatch")
+        if prepared_radar:
+            require_prepared_radar(diagnostics)
         minimum_configuration = before["configuration_revision"]
         source_state = ACTIVE_RECORD.get("state_validation", {})
         if source_state.get("validation_mode") in ("FRAMED_DISK", "NATIVE_DISK_FRAMED"):

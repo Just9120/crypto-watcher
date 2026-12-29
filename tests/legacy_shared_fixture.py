@@ -1,11 +1,4 @@
-"""Finite combined numeric/shared read geometry, with no capacity or live SLO claim.
-
-The pinned shared seed repeats one owned actual SB2 group. Transiently disabled
-construction triggers are restored exactly before full integrity and a fresh
-current runtime reader. Counts include more groups and descriptors than the
-current 30day scenario, but do not model independent market entropy, a complete
-public domain graph, peak retention or future population/rate changes.
-"""
+"""Small synthetic fixtures for verifying legacy storage readers and corruption handling."""
 
 from __future__ import annotations
 
@@ -19,11 +12,12 @@ from typing import Any
 
 from cryptowatcher import capacity, packet_bundles, packet_store, shared_record_work, shared_records
 from cryptowatcher.storage import Store
-from scripts import qualify_numeric_boundary as numeric
+
+from . import legacy_numeric_fixture as numeric
 
 SEED = numeric.ROOT / "tests/fixtures/shared_boundary_seed.json"
 SEED_SHA256 = "dc3ba212cb60b814a6912d6ef59d35aaee62e5ff6b7d5722fb0a370acf569508"
-GROUP_COUNT = 50_000
+GROUP_COUNT = 16
 
 
 def seed(path: Path = SEED) -> tuple[int, bytes, bytes, list[tuple[int, int]]]:

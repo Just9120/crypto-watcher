@@ -6,11 +6,12 @@ import pytest
 from cryptowatcher import catalogue_queue, catalogue_repack, record_catalog
 from cryptowatcher.capacity import stable_reason
 from cryptowatcher.events import History
+from cryptowatcher.outcomes import OutcomeWorker
 from cryptowatcher.sources import Sources
 from cryptowatcher.storage import StateError, Store, encode
 from cryptowatcher.storage_repack import VERSION, async_work, work
+from tests.legacy_market import MINUTE, NOW, future, observe
 from tests.test_bounded_storage import bounded, legacy_method  # noqa: F401
-from tests.test_outcomes import MINUTE, NOW, OutcomeWorker, future, observe
 
 
 def complete(store, now=NOW):
@@ -324,48 +325,9 @@ async def test_async_repack_continues_live_work_after_finite_initial_complete(st
     assert tick.call_count == 3 and result == idle
 
 
-@pytest.mark.usefixtures("legacy_method")
-def test_deep_capacity_counts_all_cold_records_aliases_pending_and_comparator_samples(store):
-    from collections import Counter
-
-    from cryptowatcher.analytics import ComparisonWorker
-    from cryptowatcher.capacity import boundary_blockers, comparator_sample, namespace, runtime_ledger
-
-    bounded(store)
-    observe(store, OutcomeWorker(store))
-    Sources(store).put("spot/BTCUSDT/1m", future())
-    OutcomeWorker(store).work(NOW + 61 * MINUTE)
-    comparison = ComparisonWorker(store)
-    # Explicitly seed historical research; runtime no longer admits N20.
-    comparison.requeue(History(store).events(1)[0]["event_id"], NOW)
-    comparison.work(NOW + 61 * MINUTE)
-    before = comparator_sample(store)
-    assert before["n"] > 0
-    complete(store)
-    actual = Counter(namespace(key) for key, _ in store.scan_runtime(""))
-    ledger = runtime_ledger(store, seconds=5)
-    assert ledger["state"] == ledger["catalogue"]["state"] == "MEASURED"
-    assert {
-        key: value for key, value in ledger["catalogue"]["public_namespace_records"].items() if value
-    } == actual
-    assert ledger["catalogue"]["public_records_accounted"] == sum(actual.values())
-    assert ledger["revision_multiplicity"]["event"]["revisions"] == actual["event"] > 0
-    assert comparator_sample(store) == before
-    assert "BOUNDARY_CATALOGUE_LEDGER_INCOMPLETE" in boundary_blockers(
-        {
-            "storage": {"catalogue_layout": {"state": "MIXED_DOMAIN_CATALOGUE"}},
-            "runtime_ledger": {"state": "MEASURED"},
-        }
-    )
-    with store.db:
-        store.db.execute("UPDATE market_catalogue_counts SET n=n+1 WHERE kind=0")
-    with pytest.raises(StateError, match="actual catalogue domain count"):
-        runtime_ledger(store, seconds=5)
-
-
 def test_forecast_does_not_annualize_hot_staging_after_the_same_records_are_transferred(store):
     from cryptowatcher.storage_meter import report, sample
-    from tests.test_outcomes import DAY
+    from tests.legacy_market import DAY
 
     bounded(store)
     complete(store)

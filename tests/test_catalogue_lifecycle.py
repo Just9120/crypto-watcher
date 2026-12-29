@@ -9,66 +9,9 @@ from cryptowatcher import catalogue_lifecycle
 from cryptowatcher import record_catalog as catalog
 from cryptowatcher.events import PREFIX, History
 from cryptowatcher.expiry_index import expires, member_deadline, renew
-from cryptowatcher.market_storage import enable
 from cryptowatcher.record_blocks import Coordinate
 from cryptowatcher.storage import RUNTIME_UPSERT, StateError, Store, encode
-from cryptowatcher.storage_lifecycle import BoundedRetention
 from tests.test_record_catalog import DAY, prepare
-
-
-def test_small_expiry_batch_does_not_delete_episode_while_a_later_member_is_retained(store, monkeypatch):
-    enable(store.db)
-    store.bounded = True
-    now = 100 * DAY
-    store.clock_ms = lambda: now
-    history = History(store)
-    episode = str(uuid.UUID(int=500))
-    body = {
-        "episode_id": episode,
-        "revision": 1,
-        "schema": "cryptowatcher.episode.v1",
-        "started_ms": now - 30 * DAY - 20 * 60000,
-        "last_observation_ms": now - 30 * DAY + 10 * 60000,
-        "state": "CLOSED",
-        "instrument": "spot/BTCUSDT",
-        "direction": "UP",
-        "strength": 1.0,
-        "longest_tf_ms": 60000,
-    }
-    with store.db:
-        history.put(f"episode:{episode}:0000000001", body)
-        history.put(
-            "episode-head:" + episode,
-            History._head("episode", body, f"episode:{episode}:0000000001", bounded=True),
-        )
-        # All members belong to a30minute episode, within the runtime's one-hour cap.
-        for number, observed in (
-            (1, now - 30 * DAY - 20 * 60000),
-            (2, now - 30 * DAY - 10 * 60000),
-            (3, now - 30 * DAY + 10 * 60000),
-        ):
-            event = str(uuid.UUID(int=number))
-            value = {
-                "event_id": event,
-                "episode_id": episode,
-                "revision": 1,
-                "market_observation_ms": observed,
-            }
-            history.put(f"event:{event}:0000000001", value)
-            history.put("event-head:" + event, value)
-            history.put(f"history:{observed:016d}:{event}", {"event_id": event})
-            history.put(f"episode-event:{episode}:{observed:016d}:{event}", {"event_id": event})
-    archived = []
-    # Archive correctness has separate tests; this regression isolates indexed expiry ordering.
-    monkeypatch.setattr(
-        "cryptowatcher.quality_summary.archive_event", lambda store, value: archived.append(value["event_id"])
-    )
-    BoundedRetention(store).work(now, batch=1)
-    assert archived == [str(uuid.UUID(int=1))]
-    assert history.get("event-head:" + str(uuid.UUID(int=3))) is not None
-    assert history.get("episode-head:" + episode) == body
-    assert history.get(f"episode:{episode}:0000000001") == body
-    assert store.count_runtime(PREFIX + "episode-event:" + episode + ":") >= 1
 
 
 def retained(store, number, observed, expiry):
@@ -358,36 +301,3 @@ def test_cold_service_expiry_preserves_a_separately_published_retained_head(stor
             assert service(store, coordinate, 131 * DAY) == 2
         assert history.get("episode-head:" + coordinate.identity) is None
         assert history.get(retained_key) is None
-
-
-def test_future_frozen_leases_do_not_starve_later_due_events_in_small_retention_batches(store, monkeypatch):
-    from cryptowatcher.expiry_index import owned_hot
-
-    enable(store.db)
-    store.bounded = True
-    store.clock_ms = lambda: 10 * DAY
-    history = History(store)
-    identities = [str(uuid.UUID(int=i)) for i in (1, 2, 3)]
-    with store.db:
-        for i, event in enumerate(identities):
-            body = {"event_id": event, "revision": 1, "market_observation_ms": (1 + i) * DAY}
-            history.put(f"event:{event}:0000000001", body)
-            history.put("event-head:" + event, body)
-            history.put(f"history:{(1 + i) * DAY:016d}:{event}", {"event_id": event})
-            # A frozen old policy can outlive the newly selected age cutoff.
-            for key in owned_hot(store.db, event):
-                renew(store.db, key, 100 * DAY if i < 2 else 35 * DAY)
-    archived = []
-    monkeypatch.setattr(
-        "cryptowatcher.quality_summary.archive_event", lambda store, value: archived.append(value["event_id"])
-    )
-    retention = BoundedRetention(store)
-    for _ in range(4):
-        retention.work(50 * DAY, batch=2)
-    assert archived == [identities[-1]]
-    assert history.get("event-head:" + identities[-1]) is None
-    assert all(history.get("event-head:" + event) is not None for event in identities[:2])
-    for _ in range(4):
-        retention.work(101 * DAY, batch=2)
-    assert sorted(archived) == sorted(identities)
-    assert history.count("history:") == 0

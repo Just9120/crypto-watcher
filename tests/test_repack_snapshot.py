@@ -10,8 +10,7 @@ from cryptowatcher.quality_summary import encode_facts
 from cryptowatcher.record_codec import pack_binary, pack_binary_v2
 from cryptowatcher.storage import Store, encode
 from cryptowatcher.storage_repack import VERSION, record_rows, work
-
-from .test_outcomes import NOW
+from tests.legacy_market import NOW
 
 
 def bounded(store):

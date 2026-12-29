@@ -1,14 +1,10 @@
 import json
-import math
 import struct
 from contextlib import closing
-from unittest.mock import patch
 
 import pytest
 
-from cryptowatcher.analytics import ComparisonWorker, prior_population
 from cryptowatcher.config import ConfigError
-from cryptowatcher.detectors import DetectorUnavailable, atr14
 from cryptowatcher.digest import aggregate, text
 from cryptowatcher.events import History, identity
 from cryptowatcher.sources import Candle
@@ -16,121 +12,6 @@ from cryptowatcher.storage import Store
 from cryptowatcher.storage_repack import VERSION
 from cryptowatcher.telegram_views import source_summary
 from tests.test_bounded_storage import legacy_method  # noqa: F401
-
-
-def test_prior_population_matches_original_float_bits_with_gaps_and_lookbacks(store):
-    candles = [
-        Candle.parse(
-            [i * 60000, 100, 102 + math.sin(i), 98 - math.cos(i), 100 + math.sin(i / 7), 1, 100],
-            "1m",
-            "fixture",
-            (i + 1) * 60000,
-            (i + 1) * 60000,
-        )
-        for i in range(500)
-        if i not in (71, 72, 201)
-    ]
-    start, reference = 40 * 60000, 480 * 60000
-    for needed in (16, 21, 256):
-        with patch("cryptowatcher.analytics.read_candles", return_value=candles):
-            _, actual, population = prior_population(
-                store, "spot/BTCUSDT/1m", start, reference, needed, 60000
-            )
-        expected = []
-        for i, candle in enumerate(candles):
-            if not start <= candle.end < reference:
-                continue
-            try:
-                value = 100 * atr14(candles[max(0, i - needed + 1) : i + 1]) / candle.close
-            except DetectorUnavailable:
-                continue
-            expected.append((candle, i, value))
-        assert [(c.start, i, struct.pack(">d", v)) for c, i, v in actual] == [
-            (c.start, i, struct.pack(">d", v)) for c, i, v in expected
-        ]
-        assert population == sorted(v for _, _, v in expected)
-
-
-def test_population_cache_is_one_entry_and_only_in_own_read_snapshot(store):
-    with patch("cryptowatcher.analytics.read_candles", return_value=[]) as read:
-        with closing(Store(store.path, store.owner_id, readonly=True)) as reader:
-            reader.db.execute("BEGIN")
-            prior_population(reader, "spot/BTCUSDT/1m", 0, 60000, 16, 60000)
-            prior_population(reader, "spot/BTCUSDT/1m", 0, 60000, 21, 60000)
-            assert read.call_count == 1
-            prior_population(reader, "spot/ETHUSDT/1m", 0, 60000, 16, 60000)
-            prior_population(reader, "spot/BTCUSDT/1m", 0, 60000, 16, 60000)
-            assert read.call_count == 3
-        for _ in range(2):
-            prior_population(store, "spot/BTCUSDT/1m", 0, 60000, 16, 60000)
-        assert read.call_count == 5
-
-
-@pytest.mark.parametrize("step", (60000, 180000, 300000, 900000))
-def test_sparse_population_overlap_keeps_original_bits_and_only_reads_new_tail(store, step):
-    # Sparse arrivals may move more than256 bars while most28day history still
-    # overlaps. Gaps near either boundary must keep the exact original ATR sum.
-    candles = [
-        Candle.parse(
-            [i * step, 100, 102 + math.sin(i), 98 - math.cos(i), 100 + math.sin(i / 7), 1, 100],
-            str(step // 60000) + "m",
-            "fixture",
-            (i + 1) * step,
-            (i + 1) * step,
-        )
-        for i in range(4500)
-        if i not in (700, 701, 1190, 1191, 1999, 2398, 2399, 2700, 2701)
-    ]
-    calls = []
-
-    def read(_store, _stream, lower, reference):
-        calls.append((lower, reference))
-        return [c for c in candles if lower <= c.start < reference]
-
-    with closing(Store(store.path, store.owner_id, readonly=True)) as reader:
-        reader.db.execute("BEGIN")
-        with patch("cryptowatcher.analytics.read_candles", side_effect=read):
-            for n, reference_bar in enumerate((2000, 2400, 2700, 2700, 2650, 4500)):
-                reference = reference_bar * step
-                start = reference - 1200 * step
-                lower = start - 256 * step
-                actual_candles, points, population = prior_population(
-                    reader, "spot/BTCUSDT/" + str(step // 60000) + "m", start, reference, 21, step
-                )
-                complete = [c for c in candles if lower <= c.start < reference]
-                expected = []
-                for i, c in enumerate(complete):
-                    if not start <= c.end < reference:
-                        continue
-                    try:
-                        value = 100 * atr14(complete[max(0, i - 20) : i + 1]) / c.close
-                    except DetectorUnavailable:
-                        continue
-                    expected.append((c.start, i, struct.pack(">d", value)))
-                assert actual_candles == complete
-                assert [(c.start, i, struct.pack(">d", value)) for c, i, value in points] == expected
-                assert population == sorted(value for _, _, value in points)
-                if n in (1, 2):
-                    assert calls[-1] == ((2000 if n == 1 else 2400) * step, reference)
-                elif n == 3:
-                    assert len(calls) == 3
-                else:
-                    assert calls[-1] == (lower, reference)  # first/backward/disjoint
-                assert calls[-1][1] - calls[-1][0] <= 1456 * step
-
-
-def test_population_overlap_reloads_after_source_commit_between_read_snapshots(store):
-    with closing(Store(store.path, store.owner_id, readonly=True)) as reader:
-        reader.db.execute("BEGIN")
-        with patch("cryptowatcher.analytics.read_candles", return_value=[]) as read:
-            prior_population(reader, "spot/BTCUSDT/1m", 0, 1000 * 60000, 16, 60000)
-            reader.db.rollback()
-            with store.db:
-                store.put_runtime("population-new-source-commit", {"generation": 2})
-            reader.db.execute("BEGIN")
-            prior_population(reader, "spot/BTCUSDT/1m", 400 * 60000, 1400 * 60000, 16, 60000)
-            assert read.call_args.args[2:] == ((400 - 256) * 60000, 1400 * 60000)
-            assert read.call_count == 2
 
 
 def test_effective_settings_rejection_preserves_revision_and_old_settings_readable(store):
@@ -189,42 +70,6 @@ def test_recovery_summary_distinguishes_waiting_and_running(store):
     assert "ожидают: 0" in summary and "в работе: 1" in summary
 
 
-def test_archived_intraday_csv_ndjson_and_cohorts_share_explicit_bounds(store):
-    import csv
-    import io
-    import json
-
-    from cryptowatcher.analytics import cohort_rows
-    from cryptowatcher.export import Selection, csv_summary, ndjson
-    from cryptowatcher.outcomes import Retention
-    from tests.test_capacity import bounded
-    from tests.test_outcomes import DAY, MINUTE, NOW, OutcomeWorker, Sources, future, observe
-
-    bounded(store)
-    worker = OutcomeWorker(store)
-    observe(store, worker)
-    Sources(store).put("spot/BTCUSDT/1m", future())
-    worker.work(NOW + 61 * MINUTE, batch=200)
-    selection = Selection(start_ms=NOW - MINUTE, end_ms=NOW + 1)
-    with closing(Store(store.path, store.owner_id, readonly=True)) as reader:
-        before = list(csv.DictReader(io.StringIO("".join(csv_summary(reader, selection)))))
-    n = sum(int(r["sample_size"]) for r in before)
-    assert n > 0
-    for _ in range(100):
-        Retention(store).work(NOW + 31 * DAY)
-        if History(store).count("history:") == 0:
-            break
-    with closing(Store(store.path, store.owner_id, readonly=True)) as reader:
-        after = list(csv.DictReader(io.StringIO("".join(csv_summary(reader, selection)))))
-        exported = [json.loads(line) for line in ndjson(reader, selection)]
-        grouped = list(cohort_rows(reader, start_ms=selection.start_ms, end_ms=selection.end_ms))
-    assert sum(int(r["sample_size"]) for r in after) == sum(r["sample_size"] for r in grouped) == n
-    manifest = exported[0]["selection_period"]
-    assert manifest["archive_start_ms"] == selection.start_ms // DAY * DAY
-    assert all(int(r["archive_start_ms"]) == manifest["archive_start_ms"] for r in after)
-    assert manifest["requested_start_ms"] == selection.start_ms
-
-
 def test_queue_health_separates_future_current_overdue_and_unknown(store):
     from cryptowatcher.queue_health import snapshot
 
@@ -246,63 +91,16 @@ def test_queue_health_separates_future_current_overdue_and_unknown(store):
     assert snapshot(store, now)["outcome"]["state"] == "ORPHAN_OR_UNKNOWN"
 
 
-def test_completed_lag_and_app_restart_cannot_hide_between_samples(store):
-    from cryptowatcher.queue_health import completed_batch
-    from scripts.observe_capacity import advance
-
-    completed_batch(store, "outcome", 100000, [61000], 1)
-    value = {
-        "at_ms": 100000,
-        "stability_blockers": [],
-        "runtime_instance": {"id": "one"},
-        "analytics_progress": {"outcome": store.get_runtime("analytics_progress:outcome")},
-    }
-    state = {"state": "OBSERVING", "baseline_ms": 1000, "baseline_instance": {"id": "one"}}
-    first = advance(state, value, 100)
-    assert first["interrupted_samples"] == 1 and "ANALYTICS_SLO_VIOLATION" in first["last_blockers"]
-    second = advance(first, {**value, "at_ms": 101000}, 101)
-    assert second["interrupted_samples"] == 1
-    changed = advance(second, {**value, "runtime_instance": {"id": "two"}}, 102)
-    assert changed["interrupted_samples"] == 2 and "RUNTIME_INSTANCE_CHANGED" in changed["last_blockers"]
-
-
-def test_sample_failures_are_durable_sanitized_and_never_overwritten(tmp_path):
-    import json
-    import subprocess
-
-    from scripts import observe_capacity as observer
-
-    state = {"state": "OBSERVING"}
-    for _ in range(2):
-        with patch.object(
-            observer, "sample_for_state", side_effect=subprocess.TimeoutExpired("secret command", 15)
-        ):
-            with pytest.raises(subprocess.TimeoutExpired):
-                observer.sample_probe(tmp_path, state, "f" * 40)
-    attempts = sorted(tmp_path.glob("sample-attempt-*.json"))
-    assert len(attempts) == 2
-    for path in attempts:
-        value = json.loads(path.read_text())
-        assert value["decision"] == "ERROR" and value["phase"] == "SAMPLE"
-        assert value["error_class"] == "TimeoutExpired" and value["timeout_seconds"] == 15
-        assert "started_at" in value and "finished_at" in value and "secret" not in path.read_text()
-    pending = tmp_path / "sample-attempt-0003.json"
-    observer.atomic(pending, {"decision": "PENDING"})
-    state["active_sample_attempt"] = pending.name
-    observer.recover_sample(tmp_path, state)
-    assert json.loads(pending.read_text())["decision"] == "INTERRUPTED"
-    assert state["interrupted_samples"] == 1
-
-
 def test_window_repack_preserves_public_values_and_head_projections_across_restart(store):
     from contextlib import closing
 
     from cryptowatcher.events import PREFIX
     from cryptowatcher.market_storage import enable
+    from cryptowatcher.outcomes import OutcomeWorker
     from cryptowatcher.source_windows import load
     from cryptowatcher.storage import Store, encode
     from cryptowatcher.storage_repack import work
-    from tests.test_outcomes import NOW, OutcomeWorker, observe
+    from tests.legacy_market import NOW, observe
 
     enable(store.db)
     store.bounded = True
@@ -352,9 +150,10 @@ def test_shared_window_refs_are_transactional_and_gc_cannot_remove_retained_inpu
     import sqlite3
 
     from cryptowatcher.market_storage import enable
+    from cryptowatcher.outcomes import OutcomeWorker
     from cryptowatcher.source_windows import collect, load
     from cryptowatcher.storage import encode
-    from tests.test_outcomes import NOW, OutcomeWorker, observe
+    from tests.legacy_market import NOW, observe
 
     enable(store.db)
     store.bounded = True
@@ -400,40 +199,6 @@ def test_rescheduled_incomplete_job_is_not_hidden_by_future_pending_work(store):
         history.delete("outcome-job:z")
         history.delete("outcome-pending:z")
     assert snapshot(store, 1000)["outcome"]["state"] == "FUTURE"
-
-
-def test_admission_and_completion_progress_never_commit_outer_transaction(store):
-    from cryptowatcher.queue_health import arrival, completed_batch
-
-    with pytest.raises(RuntimeError), store.db:
-        arrival(store, "outcome")
-        completed_batch(store, "outcome", 100, [50], 2, read_seconds=0.25)
-        raise RuntimeError("rollback")
-    assert store.get_runtime("analytics_progress:outcome") is None
-    with store.db:
-        arrival(store, "outcome")
-        completed_batch(store, "outcome", 100, [50], 2, read_seconds=0.25)
-    value = store.get_runtime("analytics_progress:outcome")
-    assert value["admitted_total"] == value["completed_total"] == 1
-    assert value["read_calculate_seconds"] == 0.25 and value["apply_seconds"] == 1.75
-
-
-def test_bounded_ndjson_filters_keep_selected_event_and_record_counts(store):
-    from cryptowatcher.export import Selection, ndjson
-    from cryptowatcher.market_storage import enable
-    from tests.test_outcomes import NOW, OutcomeWorker, observe
-
-    enable(store.db)
-    store.bounded = True
-    store.clock_ms = lambda: NOW
-    observe(store, OutcomeWorker(store))
-    expected = {e["event_id"] for e in History(store).events(20) if e["detector_id"] == "price"}
-    assert expected
-    with closing(Store(store.path, store.owner_id, readonly=True)) as reader:
-        rows = [json.loads(line) for line in ndjson(reader, Selection(detector="price", market="spot"))]
-    assert {r["record"]["event_id"] for r in rows if r["type"] == "event"} == expected
-    assert rows[-1]["selected_events"] == len(expected)
-    assert rows[-1]["counts"]["event"] == len(expected)
 
 
 def test_source_coordinate_runs_preserve_order_gaps_duplicates_and_revisions():
@@ -538,33 +303,6 @@ def test_namespace_scan_includes_negative_ids_and_counts_reused_tail_ids(store, 
     assert sum(v["records"] for v in runtime_meter.read(store.db).values()) == 5
 
 
-async def test_legacy_retried_outcome_uses_original_due_for_completion_lag(store):
-    from cryptowatcher.market_storage import enable
-    from tests.test_outcomes import NOW, OutcomeWorker, Sources, future, observe
-
-    enable(store.db)
-    store.bounded = True
-    store.clock_ms = lambda: NOW
-    worker = OutcomeWorker(store)
-    observe(store, worker)
-    history = History(store)
-    selected = next(v for _, v in history.items("outcome-job:") if v["horizon_min"] == 5)
-    original_due = selected.pop("due_ms")
-    clock = original_due + 120000
-    selected["next_attempt_ms"] = clock
-    with store.db:
-        for key, _ in history.items("outcome-pending:") + history.items("outcome-job:"):
-            history.delete(key)
-        history.put("outcome-admission", {"complete": True})
-        history.put("outcome-job:" + selected["outcome_id"], selected)
-        history.put(selected["pending_key"], {"outcome_id": selected["outcome_id"]})
-    Sources(store).put("spot/BTCUSDT/1m", future())
-    assert await worker.async_work(lambda: clock) == 1
-    value = store.get_runtime("analytics_progress:outcome")
-    assert value["batch_completed"] == 1 and value["max_completed_due_lag_ms"] == 120000
-    assert value["last_slo_violation_ms"] == clock
-
-
 def test_numeric_metric_candidate_preserves_float_bits_integer_types_and_zero_signs():
     import random
 
@@ -658,8 +396,10 @@ def test_numeric_metric_owner_projection_and_missing_body_fail_closed(store):
     from cryptowatcher.history_codec import Codec
     from cryptowatcher.market_storage import enable
     from cryptowatcher.numeric_pool import collect
+    from cryptowatcher.outcomes import OutcomeWorker
+    from cryptowatcher.sources import Sources
     from cryptowatcher.storage import StateError, encode
-    from tests.test_outcomes import NOW, OutcomeWorker, Sources, future, observe
+    from tests.legacy_market import NOW, future, observe
 
     enable(store.db)
     store.bounded = True
@@ -717,7 +457,7 @@ def test_unsupported_large_metric_shapes_keep_existing_inline_encoding(store):
 def test_meter_preserves_first_new_epoch_sample_and_does_not_mix_legacy_flow(store):
     from cryptowatcher.market_storage import enable
     from cryptowatcher.storage_meter import report, sample
-    from tests.test_outcomes import NOW
+    from tests.legacy_market import NOW
 
     enable(store.db)
     store.bounded = True
@@ -749,7 +489,7 @@ def test_candle_range_cache_is_fixed_snapshot_only_and_cannot_hide_source_change
     from cryptowatcher.market_storage import enable
     from cryptowatcher.outcomes import read_candles
     from cryptowatcher.sources import Sources
-    from tests.test_outcomes import MINUTE, NOW
+    from tests.legacy_market import MINUTE, NOW
 
     enable(store.db)
     store.bounded = True
@@ -777,124 +517,6 @@ def test_candle_range_cache_is_fixed_snapshot_only_and_cannot_hide_source_change
         assert read_candles(reader, stream, NOW, NOW + 5 * MINUTE)[0] == replacement
     assert read_candles(store, stream, NOW, NOW + 5 * MINUTE)[0] == replacement
     assert store.analytics_range_bytes == 0
-
-
-@pytest.mark.usefixtures("legacy_method")
-def test_comparison_admission_finds_ready_canonical_siblings_without_processing_future_work(store):
-    import copy
-
-    from cryptowatcher.analytics_worker import prepare, read_snapshot
-    from cryptowatcher.market_storage import enable
-    from cryptowatcher.outcomes import pending_key
-    from tests.test_outcomes import NOW, OutcomeWorker, observe
-
-    enable(store.db)
-    store.bounded = True
-    store.clock_ms = lambda: NOW
-    worker = OutcomeWorker(store)
-    observe(store, worker)
-    history = History(store)
-    events = history.events(20)
-    assert len(events) == 5
-    # Queue fixtures are explicit: the new producer must not admit N20.
-    comparison = ComparisonWorker(store)
-    for value in events:
-        comparison.requeue(value["event_id"], NOW)
-    anchor, future = events[:2]
-    unrelated = copy.deepcopy(anchor)
-    unrelated.update(event_id=identity("different-instrument"), symbol="OTHERUSDT")
-    with store.db:
-        history.version("event", unrelated)
-        worker.admit(unrelated)
-        comparison.requeue(unrelated["event_id"], NOW)
-        for event, deadline in ((anchor, NOW - 2), (unrelated, NOW - 1), (future, NOW + 60000)):
-            key = "comparison-job:" + event["event_id"]
-            job = history.get(key)
-            history.delete(job["pending_key"])
-            job["next_attempt_ms"] = deadline
-            job["pending_key"] = pending_key(deadline, event["event_id"]).replace(
-                "outcome-pending:", "comparison-pending:"
-            )
-            history.put(key, job)
-            history.put(job["pending_key"], {"event_id": event["event_id"]})
-    first_two = [v["event_id"] for _, v in history.items("comparison-pending:", 2)]
-    assert first_two == [anchor["event_id"], unrelated["event_id"]]
-    prepared = read_snapshot(
-        store.path,
-        store.owner_id,
-        lambda reader: prepare(
-            reader,
-            "comparison-pending:",
-            "comparison-job:",
-            "event_id",
-            NOW,
-            2,
-            2,
-            lambda _, job, event: {"frozen": event["event_id"]},
-        ),
-    )
-    chosen = [e["event_id"] for _, e, _, _ in prepared]
-    assert len(chosen) == len(set(chosen)) == 2 and chosen[0] == anchor["event_id"]
-    assert unrelated["event_id"] not in chosen and future["event_id"] not in chosen
-    assert all(e["symbol"] == anchor["symbol"] and job["next_attempt_ms"] <= NOW for job, e, _, _ in prepared)
-
-
-@pytest.mark.usefixtures("legacy_method")
-def test_grouped_comparison_budget_cannot_starve_the_oldest_due_instrument(store):
-    import copy
-
-    from cryptowatcher.analytics_worker import prepare, read_snapshot
-    from cryptowatcher.market_storage import enable
-    from cryptowatcher.outcomes import pending_key
-    from tests.test_outcomes import NOW, OutcomeWorker, observe
-
-    enable(store.db)
-    store.bounded = True
-    store.clock_ms = lambda: NOW
-    observe(store, OutcomeWorker(store))
-    history = History(store)
-    template = history.events(1)[0]
-    worker = OutcomeWorker(store)
-    comparison = ComparisonWorker(store)
-    oldest = identity("oldest-due-instrument")
-    with store.db:
-        for _, job in history.items("comparison-job:"):
-            history.delete(job["pending_key"])
-            history.delete("comparison-job:" + job["event_id"])
-        for index, symbol in enumerate(("ZZZUSDT", "AAAUSDT", "AABUSDT", "AACUSDT")):
-            event = copy.deepcopy(template)
-            event.update(event_id=oldest if index == 0 else identity(symbol), symbol=symbol)
-            history.version("event", event)
-            worker.admit(event)
-            comparison.requeue(event["event_id"], NOW)
-            key = "comparison-job:" + event["event_id"]
-            job = history.get(key)
-            history.delete(job["pending_key"])
-            job["next_attempt_ms"] = NOW - 60000 + index
-            job["pending_key"] = pending_key(job["next_attempt_ms"], event["event_id"]).replace(
-                "outcome-pending:", "comparison-pending:"
-            )
-            history.put(key, job)
-            history.put(job["pending_key"], {"event_id": event["event_id"]})
-    assert history.items("comparison-pending:", 1)[0][1]["event_id"] == oldest
-    elapsed = [0.0]
-
-    def calculate(reader, job, event):
-        elapsed[0] += 2.0  # One calculation consumes the finite read budget.
-        return {"frozen": event["event_id"]}
-
-    with patch("cryptowatcher.analytics_worker.time.monotonic", lambda: elapsed[0]):
-        prepared = read_snapshot(
-            store.path,
-            store.owner_id,
-            lambda reader: prepare(
-                reader, "comparison-pending:", "comparison-job:", "event_id", NOW, 4, 1, calculate
-            ),
-        )
-    assert len(prepared) == 1
-    assert prepared[0][1]["event_id"] == oldest
-    assert prepared[0][3] == {"frozen": oldest}
-    assert history.count("comparison-pending:") == 4  # Read preparation commits no job changes.
 
 
 def test_interval_reports_real_flow_deltas_and_rejects_counter_reset():

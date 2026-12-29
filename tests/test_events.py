@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sqlite3
 from contextlib import closing
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ from cryptowatcher.detectors import FORMULAS, Detection, evaluate
 from cryptowatcher.events import EventEngine
 from cryptowatcher.render import event_keyboard, notification_text
 from cryptowatcher.sources import Candle
-from cryptowatcher.storage import StateError, Store
+from cryptowatcher.storage import StateError, Store, encode
 from cryptowatcher.telegram_delivery import TelegramDelivery
 
 NOW = 1_800_000_000_000
@@ -105,10 +106,11 @@ def test_atomic_history_identity_markets_settings_and_inputs(state):
     events = history.events()
     assert {e["detector_id"] for e in events} == {"price", "turnover", "breakout", "composite"}
     assert all(
-        e["source_inputs"] and e["settings_revision"] == 1 and e["reference_time_ms"] == NOW for e in events
+        e["candle_close"] == 102 and e["settings_revision"] == 1 and e["reference_time_ms"] == NOW
+        for e in events
     )
     assert all(e["trading_authorized"] is False and e["model_invoked"] is False for e in events)
-    assert all(len(e["source_inputs"]) >= 16 for e in events)  # Frozen ATR methodology inputs too.
+    assert all("source_inputs" not in e and "continuation_threshold_pct" not in e for e in events)
     rows = state.db.execute("SELECT count(*) FROM runtime").fetchone()[0]
     observe(engine)
     assert state.db.execute("SELECT count(*) FROM runtime").fetchone()[0] == rows
@@ -118,6 +120,8 @@ def test_atomic_history_identity_markets_settings_and_inputs(state):
     before = state.snapshot()
     state.update(before.revision, before.settings.changed(price_move_min=1.5))
     observe(engine)
+    assert all(e["settings_revision"] == 1 for e in history.events())
+    observe(engine, NOW + 60_000)
     assert {e["settings_revision"] for e in history.events()} == {1, 2}
     assert history.get("event:" + events[0]["event_id"] + ":0000000001") == events[0]
 
@@ -132,7 +136,8 @@ def test_observation_context_is_resolved_once_only_for_new_events_and_keeps_ever
         return context, enrichment
 
     silent = EventEngine(state, selected())
-    silent.observe("spot/BTCUSDT/1m", window(), 1e6, 0.01, NOW, live=True, context_provider=provide)
+    prior = NOW - 60_000
+    silent.observe("spot/BTCUSDT/1m", window(prior), 1e6, 0.01, prior, live=True, context_provider=provide)
     assert not calls and not silent.history.events()
     engine = EventEngine(state)
     engine.observe("spot/BTCUSDT/1m", window(), 1e6, 0.01, NOW, live=True, context_provider=provide)
@@ -220,6 +225,10 @@ async def test_coalesce_escalation_success_baseline_and_restart(state):
     await transport.send_due(bot, NOW + 1999)
     bot.send_message.assert_not_called()
     await transport.send_due(bot, NOW + 2000)
+    receipt = history.get("outbox:telegram:" + first["delivery_id"])
+    assert receipt["state"] == "DELIVERED" and receipt["attempts"][-1]["message_id"] == 3
+    assert receipt["event_ids"] == first["event_ids"]
+    assert {"episode_snapshot", "notification_state", "text", "text_entities"}.isdisjoint(receipt)
     assert (
         history.get("episode-head:" + first["episode_id"])["last_notified"]["delivery_id"]
         == first["delivery_id"]
@@ -245,10 +254,13 @@ def test_forced_closure_and_two_complete_bars_rearm(state):
     for minutes in range(1, 61):
         observe(engine, NOW + minutes * 60_000)
     history = engine.history
-    episodes = [e for _, e in history.items("episode-head:")]
+    episodes = [
+        history.get("episode-head:" + row[0])
+        for row in state.db.execute("SELECT episode_id FROM radar_movement")
+    ]
     assert any(e.get("close_reason") == "max_lifetime" for e in episodes)
     assert not history.items("active:")
-    assert history.events(1)[0]["observation_reason"] == "awaiting_rearm"
+    assert [card["market_observation_ms"] for card in history.events()] == [NOW]
     observe(engine, NOW + 61 * 60_000, close=100)
     observe(engine, NOW + 62 * 60_000, close=100)
     observe(engine, NOW + 63 * 60_000)
@@ -261,12 +273,17 @@ def test_forced_closure_and_two_complete_bars_rearm(state):
 def test_historical_and_stale_inputs_never_create_live_episode_or_notification(state):
     engine = EventEngine(state, selected("composite"))
     observe(engine, live=False)
-    assert engine.history.events()[0]["live"] is False
+    assert not engine.history.events()
     assert not engine.history.items("active:") and not engine.history.items("pending:")
     old = window()
     engine.observe("linear/BTCUSDT/1m", old, 1e6, 0.01, NOW + 60_001, live=True)
-    assert all(e["live"] is False for e in engine.history.events())
+    assert not engine.history.events()
     assert not engine.history.items("active:")
+    assert not state.db.execute("SELECT 1 FROM radar_digest_signal").fetchone()
+    assert not state.db.execute("SELECT 1 FROM radar_movement").fetchone()
+    observe(engine)
+    observe(engine)
+    assert len(engine.history.events()) == len(engine.history.items("pending:telegram:")) == 1
 
 
 def test_two_complete_recovered_non_signal_bars_rearm_after_restart(state):
@@ -286,30 +303,15 @@ def test_two_complete_recovered_non_signal_bars_rearm_after_restart(state):
         reopened.close()
 
 
-def test_history_revision_conflicts_reference_and_causal_cutoff(state):
+def test_signal_and_movement_do_not_create_research_history(state):
     engine = EventEngine(state, selected("composite"))
     observe(engine)
-    history = engine.history
-    original = history.events(1)[0]
-    revised = {
-        **original,
-        "revision": 2,
-        "available_at_ms": NOW + 100_000,
-        "analytics_update": {"version": "1"},
-    }
-    with state.db:
-        history.version("event", revised)
-        history.version("event", original)  # Reordering never replaces the newer head.
-    assert history.get("event-head:" + original["event_id"])["revision"] == 2
-    assert history.get("event:" + original["event_id"] + ":0000000001") == original
-    with pytest.raises(StateError, match="Conflicting immutable"):
-        with state.db:
-            history.version("event", {**original, "strength": 900})
-    with pytest.raises(StateError, match="reference is immutable"):
-        with state.db:
-            history.version("event", {**revised, "revision": 3, "reference_price": 999})
-    versions = [e for _, e in history.items("event:" + original["event_id"] + ":")]
-    assert [e["revision"] for e in versions if e["available_at_ms"] <= NOW] == [1]
+    card = engine.history.events(1)[0]
+    assert "settings_snapshot" not in card and "source_inputs" not in card
+    assert engine.history.get("event-head:" + card["event_id"]) == card
+    assert engine.history.get("episode-head:" + card["episode_id"])["state"] == "ACTIVE"
+    for prefix in ("event:", "event-head:", "episode:", "episode-event:", "history:"):
+        assert state.count_runtime("radar:v1:" + prefix) == 0
 
 
 @pytest.mark.parametrize("muted", [False, True])
@@ -349,7 +351,7 @@ async def test_real_breakout_alert_invalidation_and_frozen_retry(
     boundary = event["metrics"]["range_high" if direction == "UP" else "range_low"]
     invalid = {
         **event,
-        "source_inputs": [*event["source_inputs"][:-1], {**event["source_inputs"][-1], "close": boundary}],
+        "candle_close": boundary,
     }
     assert breakout_scenario(invalid) is None
     transport = TelegramDelivery(
@@ -427,6 +429,8 @@ async def test_timeout_preserves_only_safe_transport_details(state, monkeypatch,
         "acknowledgement": "UNKNOWN",
         "at_ms": NOW + 2000,
         "result": "TimedOut",
+        "send_ms": NOW + 2000,
+        "failed_ms": NOW + 2000,
         "timeout_elapsed_ms": 5,
         "timeout_phase": phase,
     }
@@ -540,12 +544,10 @@ async def test_confirmation_during_send_gets_followup_with_frozen_revisions(stat
     await transport.send_due(bot, clock[0], clock=lambda: clock[0])
     assert not engine.history.items("pending:") and bot.send_message.await_count == 2
     for tf, event_id in linked.items():
-        records = engine.history.items("decision:telegram:" + event_id + ":")
-        assert [v["reason"] for _, v in records] == [
-            "delivery_pending",
-            "new_timeframe" if tf == timeframes[-1] else "coalesced",
-        ]
-        assert records[-1][1]["delivery_id"] == followup["delivery_id"]
+        decision = engine.history.get("decision:telegram:" + event_id)
+        assert decision["revision"] >= 2
+        assert decision["reason"] == ("new_timeframe" if tf == timeframes[-1] else "coalesced")
+        assert decision["delivery_id"] == followup["delivery_id"]
 
 
 async def test_bounded_retry_batch_does_not_starve_later_ready_delivery(state):
@@ -594,17 +596,9 @@ async def test_priority_arrival_during_ordinary_timeout_gets_the_next_send(state
 
 @pytest.mark.parametrize("interrupted", [False, True])
 async def test_same_episode_priority_update_bypasses_frozen_ordinary_attempt(state, interrupted):
-    if interrupted:
-        from tests.test_bounded_storage import bounded
-        from tests.test_catalogue_repack import complete
-
-        bounded(state)
-        complete(state)
-    followed = set()
-    engine = EventEngine(state, selected("composite"), retain_enrichment=followed.__contains__)
+    engine = EventEngine(state, selected("composite"))
     observe(engine, tf="5m")
     first = candidate(engine.history)
-    followed.add(first["episode_id"])
     send = AsyncMock(side_effect=asyncio.CancelledError() if interrupted else RetryAfter(120))
     bot = SimpleNamespace(send_message=send)
     if interrupted:
@@ -617,7 +611,7 @@ async def test_same_episode_priority_update_bypasses_frozen_ordinary_attempt(sta
     assert not frozen["priority"] and frozen["state"] == ("IN_FLIGHT" if interrupted else "RETRY")
 
     with closing(Store(state.path, state.owner_id)) as writer:
-        restarted = EventEngine(writer, selected("composite"), retain_enrichment=followed.__contains__)
+        restarted = EventEngine(writer, selected("composite"))
         update_close = NOW + 60_000
         observe(restarted, update_close, tf="1m")
         observe(restarted, update_close, tf="1m")  # Duplicate source cannot create another admission.
@@ -658,9 +652,7 @@ async def test_repeated_confirmation_does_not_promote_pending_ordinary_signal(st
     settings = state.snapshot()
     state.update(settings.revision, settings.settings.changed(alert_detectors=("price", "composite")))
     active_families = ["price", "composite"]
-    engine = EventEngine(
-        state, lambda *args: selected(*active_families)(*args), retain_enrichment=followed.__contains__
-    )
+    engine = EventEngine(state, lambda *args: selected(*active_families)(*args))
     observe(engine, tf="5m")
     active_families[:] = ["composite"]
     engine.observe("spot/BTCUSDT/1m", window(), 1e6, 0.01, NOW + 1_000, live=True)
@@ -681,7 +673,7 @@ async def test_repeated_confirmation_does_not_promote_pending_ordinary_signal(st
 
 async def test_failed_priority_successor_leaves_ordinary_retry_serviceable(state):
     followed = set()
-    engine = EventEngine(state, selected("composite"), retain_enrichment=followed.__contains__)
+    engine = EventEngine(state, selected("composite"))
     observe(engine, tf="5m")
     first = candidate(engine.history)
     followed.add(first["episode_id"])
@@ -709,7 +701,7 @@ async def test_failed_priority_successor_leaves_ordinary_retry_serviceable(state
 
 async def test_priority_ack_reconciles_next_update_while_ordinary_retry_is_still_pending(state):
     followed = set()
-    engine = EventEngine(state, selected("composite"), retain_enrichment=followed.__contains__)
+    engine = EventEngine(state, selected("composite"))
     observe(engine, tf="15m")
     ordinary = candidate(engine.history)
     followed.add(ordinary["episode_id"])
@@ -770,12 +762,19 @@ async def test_ack_deadline_uses_candle_close_and_survives_retry_reopen(state, l
     engine.observe("spot/BTCUSDT/1m", window(), 1e6, 0.01, NOW + 3000, live=True)
     queued = candidate(engine.history)
     assert queued["priority"] is True
-    bot = SimpleNamespace(send_message=AsyncMock(side_effect=RetryAfter(1)))
-    await delivery(state).send_due(bot, NOW + 5000)
+    now = NOW + 5000
+
+    async def reject(*args, **kwargs):
+        nonlocal now
+        now = NOW + 5500
+        raise RetryAfter(1)
+
+    bot = SimpleNamespace(send_message=AsyncMock(side_effect=reject))
+    await delivery(state).send_due(bot, now, clock=lambda: now)
     assert candidate(engine.history)["state"] == "RETRY"
     expected = "LATE" if lag > 60_000 else "ON_TIME"
 
-    now = NOW + 6000
+    now = NOW + 6500
 
     async def acknowledge(*args, **kwargs):
         nonlocal now
@@ -787,6 +786,12 @@ async def test_ack_deadline_uses_candle_close_and_survives_retry_reopen(state, l
         await delivery(writer).send_due(bot, now, clock=lambda: now)
         await delivery(writer).send_due(bot, now, clock=lambda: now)
         assert writer.get_runtime("telegram_delivery")["ack_slo"]["state"] == expected
+        timing = writer.get_runtime("telegram_delivery")["ack_slo"]
+        assert timing["detection_ms"] == NOW + 3000
+        assert timing["receipt_ms"] == queued["priority_receipt_ms"]
+        assert timing["first_send_ms"] == NOW + 5000
+        assert timing["last_send_ms"] == NOW + 6500
+        assert timing["attempts"] == 2
         engine = EventEngine(
             writer, selected("composite"), watchlist_priority=lambda at: ("spot/BTCUSDT", "spot/NOREPLYUSDT")
         )
@@ -810,6 +815,13 @@ async def test_ack_deadline_uses_candle_close_and_survives_retry_reopen(state, l
             "ack_ms": NOW + lag,
             "lag_ms": lag,
             "previous_attempt_result": "RetryAfter",
+            "attempts": 2,
+            "receipt_ms": NOW,
+            "detection_ms": NOW + 3000,
+            "first_send_ms": NOW + 5000,
+            "failed_request_ms": 500,
+            "retry_wait_ms": 1000,
+            "last_send_ms": NOW + 6500,
         }
         diagnostics = snapshot(reader)
         assert diagnostics["telegram_delivery"]["priority"] is False
@@ -829,6 +841,26 @@ async def test_ack_deadline_uses_candle_close_and_survives_retry_reopen(state, l
         assert measured["on_time"] == int(lag <= 60_000)
         assert measured["late"] == int(lag > 60_000)
         assert measured["max_lag_ms"] == lag
+
+
+async def test_priority_retry_with_missing_legacy_timestamps_reports_unknown_duration(state):
+    engine = EventEngine(state, selected("composite"), watchlist_priority=lambda _: ("spot/BTCUSDT",))
+    observe(engine)
+    bot = SimpleNamespace(send_message=AsyncMock(side_effect=RetryAfter(1)))
+    await delivery(state).send_due(bot, NOW + 2000)
+    pending = candidate(engine.history)
+    with state.db:
+        previous = pending["attempts"][0]
+        del previous["send_ms"], previous["failed_ms"]
+        engine.history.put("outbox:telegram:" + pending["delivery_id"], pending)
+    bot.send_message.side_effect = None
+    bot.send_message.return_value = SimpleNamespace(message_id=3)
+    with closing(Store(state.path, state.owner_id)) as writer:
+        await delivery(writer).send_due(bot, NOW + 3000)
+        ack = writer.get_runtime("telegram_delivery")["ack_slo"]
+        assert ack["state"] == "ON_TIME" and ack["lag_ms"] == 3000
+        assert ack["first_send_ms"] is None and ack["last_send_ms"] == NOW + 3000
+        assert ack["failed_request_ms"] is None and ack["retry_wait_ms"] is None
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -895,7 +927,9 @@ async def test_new_priority_minute_close_does_not_expire_behind_longer_priority_
     await transport.send_due(bot, clock[0], clock=lambda: clock[0])
     assert calls[:3] == [("ENTRYUSDT", 32_000), ("FASTUSDT", 38_741), ("OLDERUSDT", 39_261)]
     (urgent,) = (
-        value for _, value in engine.history.items("outbox:telegram:") if value.get("text") == "FASTUSDT"
+        value
+        for _, value in engine.history.items("outbox:telegram:")
+        if engine.history.get("event-head:" + value["event_ids"][0])["symbol"] == "FASTUSDT"
     )
     assert urgent["completed_ms"] == NOW + 39_261
 
@@ -1034,8 +1068,8 @@ def test_frozen_formula_replay_and_all_namespaces_backup(state, tmp_path, monkey
     for event in engine.history.events():
         replay = evaluate(
             event["detector_id"],
-            [Candle(**c) for c in event["source_inputs"]],
-            OwnerSettings.from_payload(event["settings_snapshot"]),
+            window(close=108),
+            state.snapshot().settings,
             event["market_type"] + "/" + event["symbol"],
             event["metrics"].get("liquidity_24h", 1e6),
         )
@@ -1076,7 +1110,7 @@ async def test_compact_notification_full_confirmation_set_and_controls(state):
     markup = event_keyboard(event)
     assert markup.inline_keyboard[0][0].url.endswith("/BTC/USDT")
     assert markup.inline_keyboard[1][0].callback_data == "event:" + event["event_id"]
-    assert markup.inline_keyboard[1][1].callback_data == "outcomes:" + event["event_id"]
+    assert len(markup.inline_keyboard[1]) == 1
     assert markup.inline_keyboard[2][0].callback_data == "ui:eventmute:" + event["event_id"]
     assert markup.inline_keyboard[2][1].callback_data == "ui:eventmore:" + event["event_id"]
     assert all(
@@ -1151,7 +1185,7 @@ async def test_audit_copy_uses_primary_payload_and_its_error_does_not_block_prim
 
 def test_first_telegram_for_an_existing_followed_episode_gets_priority(state):
     admitted = set()
-    engine = EventEngine(state, selected("composite"), retain_enrichment=admitted.__contains__)
+    engine = EventEngine(state, selected("composite"))
     state.set_enabled(False)
     observe(engine, NOW - 60_000)
     admitted.add(engine.history.events()[0]["episode_id"])
@@ -1161,3 +1195,21 @@ def test_first_telegram_for_an_existing_followed_episode_gets_priority(state):
     assert pending["episode_id"] in admitted
     assert pending["reason"] == "first_detection"
     assert pending["priority"] is True
+
+
+def test_finite_source_overflow_does_not_abort_other_detector_events(store):
+    engine = EventEngine(store)
+    candles = [
+        Candle.parse(
+            [NOW - (24 - i) * 60_000, 100, 1e308, 99, 102 if i == 23 else 100, 1, 1200 if i == 23 else 400],
+            "1m",
+            "websocket",
+            NOW,
+            NOW,
+        )
+        for i in range(24)
+    ]
+    engine.observe("spot/BTCUSDT/1m", candles, 1e6, 0.01, NOW, live=True)
+    assert any(e["detector_id"] == "price" for e in engine.history.events())
+    assert engine.history.diagnostics()["detector_errors"]
+    assert all(json.loads(encode(e)) for e in engine.history.events())

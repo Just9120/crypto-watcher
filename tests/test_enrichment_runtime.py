@@ -1,18 +1,14 @@
 import asyncio
-import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from cryptowatcher.analytics import ComparisonWorker, as_of, cohorts
 from cryptowatcher.bot import Controller
 from cryptowatcher.enrichment_runtime import Enrichment
 from cryptowatcher.events import EventEngine, History, identity
-from cryptowatcher.export import Selection, ndjson
 from cryptowatcher.ingestion import BybitRadar
 from cryptowatcher.market import MarketError
-from cryptowatcher.outcomes import OutcomeWorker
 from cryptowatcher.render import event_text, notification_text
 from cryptowatcher.source_context import at, save
 from cryptowatcher.storage import Store
@@ -67,7 +63,7 @@ async def test_off_zero_requests_enable_shared_cadence_restart_and_causal_cutoff
     assert snapshot["state"] == "COMPLETE"
     assert snapshot["metrics"]["oi_change_pct_5min"]["value"] == pytest.approx(20)
     assert enriched.context("spot/BTCUSDT", NOW - 1)["state"] == "MISSING"
-    assert enriched.context("linear/BTCUSDT", NOW)["reason"] == "INDEPENDENT_PERPETUAL"
+    assert enriched.context("linear/BTCUSDT", NOW)["mapping"] == "DIRECT_PERPETUAL"
     restarted = Enrichment(store, enriched.market)
     await restarted.work(NOW + 299_999)
     assert enriched.market._get.call_count == 1
@@ -174,14 +170,11 @@ async def test_owner_controls_frozen_event_independent_perpetual_and_no_threshol
     await controller.handle(update("/enrichment on"), None)
     assert store.snapshot().settings.changed(enrichment_enabled=False) == baseline
     await controller.enrichment_job(None)
-    assert not History(store).items("mapping-head:")
-    engine = EventEngine(
-        store, on_event=controller.episode_pool.offer, retain_enrichment=controller.episode_pool.selected
-    )
-    engine.observe("spot/BTCUSDT/1m", history(now=NOW - 60_000), 1e6, 0.01, NOW - 60_000, live=True)
-    controller.episode_pool.advance(NOW)
-    assert controller.episode_pool.follows("spot/BTCUSDT")
-    await controller.enrichment_job(None)
+    assert store.db.execute("SELECT 1 FROM runtime WHERE key GLOB 'source-context:v1:mapping:*'").fetchone()
+    engine = EventEngine(store)
+    direct = controller.enrichment_context("linear/BTCUSDT", NOW)
+    assert direct["mapping"] == "DIRECT_PERPETUAL"
+    assert direct["metrics"]["funding_rate_pct"]["value"] == pytest.approx(0.01)
     value = controller.enrichment_context("spot/BTCUSDT", NOW)
     for market in ("spot", "linear"):
         engine.observe(
@@ -213,10 +206,9 @@ async def test_owner_controls_frozen_event_independent_perpetual_and_no_threshol
     await controller.handle(update(callback="derivatives:spot/BTC"), None)
     await controller.handle(update("/compare"), None)
     assert store.snapshot() == before
-    assert "profile" in cohorts(store, ("profile",))["groups"]
 
 
-async def test_export_contains_frozen_enrichment_method_and_no_future_replacement(enriched, store):
+async def test_reopened_cards_contain_frozen_enrichment_and_no_future_replacement(enriched, store):
     store.update(store.snapshot().revision, store.snapshot().settings.changed(enrichment_enabled=True))
     await enriched.work(NOW)
     frozen = enriched.context("spot/BTCUSDT", NOW)
@@ -228,12 +220,11 @@ async def test_export_contains_frozen_enrichment_method_and_no_future_replacemen
     )
     assert enriched.context("spot/BTCUSDT", NOW + 1)["metrics"]["funding_rate_pct"]["value"] == 50
     reader = Store(store.path, store.owner_id, readonly=True)
-    records = [json.loads(line) for line in ndjson(reader, Selection())]
-    reader.close()
-    events = [r["record"] for r in records if r["type"] == "event"]
-    assert events and all(e["enrichment"] == frozen for e in events)
-    assert any(r["type"] == "methodology" and "oi_change_cadence_ms" in r["record"] for r in records)
-    assert records[-1]["type"] == "complete"
+    try:
+        events = History(reader).events()
+        assert events and all(e["enrichment"] == frozen for e in events)
+    finally:
+        reader.close()
 
 
 async def test_context_plus_all_timeframes_confirmation_fits_telegram_limit(enriched, store):
@@ -254,38 +245,6 @@ async def test_context_plus_all_timeframes_confirmation_fits_telegram_limit(enri
     assert "BYBIT_REST_TICKERS" in details
     assert event["enrichment"] == context
     assert len(text.encode("utf-16-le")) // 2 < 4096
-
-
-def test_explicit_recompare_keeps_old_revision_and_original_event_settings(store):
-    worker = OutcomeWorker(store)
-    engine = EventEngine(store, on_event=worker.admit)
-    engine.observe("spot/BTCUSDT/1m", history(), 1e6, 0.01, NOW, live=True)
-    h = History(store)
-    event = h.events(10)[0]
-    comparator = ComparisonWorker(store)
-    # Reproduce an already-admitted legacy job without restoring runtime admission.
-    with store.db:
-        h.put(
-            "comparison-job:" + event["event_id"],
-            {"event_id": event["event_id"], "event_revision": event["revision"], "pending_key": ""},
-        )
-    assert comparator.requeue(event["event_id"], NOW) == "PENDING"
-    while h.count("comparison-pending:"):
-        comparator.work(NOW)
-    key = identity(f"comparison/{event['event_id']}/1")
-    old = h.get("comparison-head:" + key)
-    assert old["revision"] == 1
-    owner = store.snapshot()
-    assert comparator.requeue(event["event_id"], NOW + 1) == "PENDING"
-    assert comparator.requeue(event["event_id"], NOW + 1) == "ALREADY_PENDING"
-    comparator.work(NOW + 1)
-    new = h.get("comparison-head:" + key)
-    assert new["revision"] == 2 and new["recalculation_requested_ms"] == NOW + 1
-    assert as_of(h, "comparison", key, NOW) == old
-    assert h.get("comparison-job:" + event["event_id"])["event_revision"] == event["revision"]
-    assert h.get("event-head:" + event["event_id"]) == event and store.snapshot() == owner
-    with pytest.raises(ValueError):
-        comparator.requeue("missing", NOW + 2)
 
 
 def test_g3_settings_default_off_readback_backup_and_method_change_fail_closed(store, tmp_path):

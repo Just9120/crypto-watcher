@@ -46,91 +46,116 @@ def test_missing_configuration_fail_closed_without_token_output(monkeypatch, inf
     assert "Invalid TELEGRAM_BOT_TOKEN" in output
 
 
-def test_export_cli_is_readonly_filtered_and_never_overwrites(
-    monkeypatch, infrastructure, store, capsys, tmp_path
-):
-    from .test_export import NOW, populate
-
-    populate(store, 3)
-    assert cli(monkeypatch, infrastructure, "export", "--market", "spot", "--detector", "price") == 0
-    output = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert output[0]["selected_events"] == 3 and output[-1]["type"] == "complete"
-    destination = tmp_path / "summary.csv"
-    assert (
-        cli(monkeypatch, infrastructure, "export", "--format", "csv", "--destination", str(destination)) == 0
+def test_personal_radar_diagnostics_and_storage(monkeypatch, infrastructure, store, capsys):
+    store.put_runtime("analytics", {"state": "FAILED"})
+    store.put_runtime("heartbeat", {"at": time.time(), "components_healthy": True})
+    assert cli(monkeypatch, infrastructure, "health") == 0
+    assert json.loads(capsys.readouterr().out)["live"]
+    assert cli(monkeypatch, infrastructure, "diagnostics") == 0
+    diagnostic = json.loads(capsys.readouterr().out)
+    assert diagnostic["database"]["layout"] == "personal_radar"
+    assert "analytics" not in diagnostic and "outcomes" not in diagnostic
+    assert diagnostic["radar"]["telegram_pending"] == diagnostic["digest"]["pending"] == 0
+    assert diagnostic["ingestion"]["diagnostic_age_seconds"] is None
+    assert cli(monkeypatch, infrastructure, "storage") == 0
+    storage = json.loads(capsys.readouterr().out)
+    assert storage["working_bytes"] == sum(storage["files"].values())
+    pages = storage["page_breakdown"]
+    assert pages["state"] == "PASS"
+    assert pages["tables"]["radar_signal_card"] > 0
+    assert pages["total_index_bytes"] == sum(pages["indexes"].values()) > 0
+    assert pages["total_table_bytes"] == sum(pages["tables"].values())
+    assert pages["other_page_bytes"] >= 0
+    assert pages["logical_database_bytes"] == sum(
+        pages[field]
+        for field in ("total_table_bytes", "total_index_bytes", "free_page_bytes", "other_page_bytes")
     )
-    original = destination.read_bytes()
-    assert b"sample_size" in original
-    assert (
-        cli(monkeypatch, infrastructure, "export", "--format", "csv", "--destination", str(destination)) == 2
-    )
-    assert destination.read_bytes() == original
-    assert cli(monkeypatch, infrastructure, "context", "--event-id", "unknown", "--cutoff-ms", str(NOW)) == 0
-    assert json.loads(capsys.readouterr().out)["event"] is None
+    assert storage["files"]["database"] > 0 and "budget_bytes" not in storage
+    store.put_runtime("heartbeat", {"at": time.time(), "components_healthy": False})
+    assert cli(monkeypatch, infrastructure, "health") == 1
 
 
-def test_export_cli_rejects_invalid_period_and_required_causal_cutoff(
-    monkeypatch, infrastructure, store, capsys
-):
-    assert cli(monkeypatch, infrastructure, "export", "--start-ms", "20", "--end-ms", "10") == 2
-    assert capsys.readouterr().out == ""
-    assert cli(monkeypatch, infrastructure, "context", "--event-id", "unknown") == 2
-    assert "cutoff-ms" in capsys.readouterr().err
+def test_storage_change_survives_restart_and_clock_reset(store, monkeypatch):
+    from contextlib import closing
 
+    from cryptowatcher import diagnostics
+    from cryptowatcher.storage import Store
 
-@pytest.mark.parametrize("format_name", ["csv", "ndjson"])
-def test_export_is_private_at_creation_and_refuses_links(
-    monkeypatch, infrastructure, store, tmp_path, format_name
-):
-    import os
-    import stat
-
-    import cryptowatcher.__main__ as command
-
-    destination = tmp_path / ("private." + format_name)
-    original_open = os.open
-    calls = []
-
-    def inspect_creation(path, flags, mode=0o777, **kwargs):
-        descriptor = original_open(path, flags, mode, **kwargs)
-        if path == destination:
-            calls.append((flags, mode))
-            assert flags & os.O_EXCL and flags & os.O_CREAT
-            assert mode == 0o600
-            if os.name != "nt":
-                assert stat.S_IMODE(os.fstat(descriptor).st_mode) == 0o600
-            assert os.fstat(descriptor).st_size == 0
-        return descriptor
-
-    monkeypatch.setattr(command.os, "open", inspect_creation)
-    previous = os.umask(0)
-    try:
+    stamp = [1_800_000_000_000]
+    monkeypatch.setattr(diagnostics.time, "time_ns", lambda: stamp[0] * 1_000_000)
+    assert diagnostics.storage_report(store)["change"] is None
+    diagnostics.sample_storage(store)
+    baseline = store.get_runtime(diagnostics.STORAGE_SAMPLES)[0]["occupied_page_bytes"]
+    store.put_runtime("test-load", "x" * 120_000)
+    stamp[0] += diagnostics.STORAGE_SAMPLE_MS
+    diagnostics.sample_storage(store)
+    with closing(Store(store.path, store.owner_id, readonly=True)) as reader:
+        delta = diagnostics.storage_report(reader)["change"]
+        assert delta["elapsed_ms"] == diagnostics.STORAGE_SAMPLE_MS
+        assert delta["occupied_page_bytes"] > 0
         assert (
-            cli(
-                monkeypatch,
-                infrastructure,
-                "export",
-                "--format",
-                format_name,
-                "--destination",
-                str(destination),
-            )
-            == 0
+            delta["occupied_page_bytes"]
+            == diagnostics.working_storage(reader)["occupied_page_bytes"] - baseline
         )
-    finally:
-        os.umask(previous)
-    assert len(calls) == 1
-    original = destination.read_bytes()
+        assert delta["working_bytes"] == sum(delta["files"].values())
+    stamp[0] -= 2 * diagnostics.STORAGE_SAMPLE_MS
+    diagnostics.sample_storage(store)
+    assert diagnostics.storage_report(store)["change"] is None
+    assert len(store.get_runtime(diagnostics.STORAGE_SAMPLES)) == 1
+
+
+def test_named_storage_inputs_count_rotation_and_hard_links_once(
+    monkeypatch, infrastructure, store, tmp_path, capsys
+):
+    log = tmp_path / "bot.log"
+    log.write_bytes(b"test logging")
+    rotated = tmp_path / "also.log"
+    try:
+        rotated.hardlink_to(log)
+    except PermissionError:
+        # Restricted Windows sandboxes can still exercise repeated path inputs.
+        rotated = log
+    temporary = tmp_path / "restore.tmp"
+    temporary.write_bytes(b"scratch")
     assert (
-        cli(monkeypatch, infrastructure, "export", "--format", format_name, "--destination", str(destination))
-        == 2
+        cli(
+            monkeypatch,
+            infrastructure,
+            "storage",
+            "--log-file",
+            str(log),
+            "--temp-file",
+            str(temporary),
+            "--temp-file",
+            str(rotated),
+            "--temp-file",
+            str(tmp_path / "expired.tmp"),
+        )
+        == 0
     )
-    assert destination.read_bytes() == original
-    if os.name != "nt":
-        link = tmp_path / "dangling"
-        link.symlink_to(tmp_path / "absent")
-        assert cli(monkeypatch, infrastructure, "export", "--destination", str(link)) == 2
-        assert not (tmp_path / "absent").exists()
+    report = json.loads(capsys.readouterr().out)["file_inventory"]
+    groups = report["groups"]
+    assert groups["application_logs"]["bytes"] == len(b"test logging")
+    assert groups["temporary"] == {"bytes": len(b"scratch"), "duplicates": 1, "missing": 1}
+    assert report["observed_bytes"] == groups["sqlite"]["bytes"] + len(b"test loggingscratch")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "export",
+        "analytics",
+        "context",
+        "capacity",
+        "enable-shared-storage",
+        "shared-storage-status",
+        "storage-indexes",
+    ],
+)
+def test_research_commands_retired(monkeypatch, infrastructure, name):
+    with pytest.raises(SystemExit) as rejected:
+        cli(monkeypatch, infrastructure, name)
+    assert rejected.value.code == 2
 
 
 @pytest.mark.parametrize(

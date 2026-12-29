@@ -1,15 +1,13 @@
 import copy
 import json
 import os
-import sqlite3
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from cryptowatcher.capacity import (
-    explain_forecast,
     interval,
     prospective_cohorts,
     runtime_ledger,
@@ -18,13 +16,13 @@ from cryptowatcher.capacity import (
 )
 from cryptowatcher.events import DECISION_HEAD, PREFIX, EventEngine, History, identity
 from cryptowatcher.market_storage import enable
+from cryptowatcher.outcomes import OutcomeWorker
+from cryptowatcher.sources import Sources
 from cryptowatcher.storage import StateError, Store
 from cryptowatcher.storage_repack import VERSION, async_work, work
-from scripts import observe_capacity as observer
-from scripts.observe_capacity import advance, atomic
+from tests.legacy_market import DAY, NOW, future, observe
 
 from .test_bounded_storage import legacy_method  # noqa: F401, F811 (legacy contract fixture)
-from .test_outcomes import DAY, NOW, OutcomeWorker, Retention, Sources, future, observe
 
 
 @pytest.mark.parametrize("analytics", (None, {}, {"state": "FAILED"}))
@@ -490,207 +488,6 @@ def test_stable_baseline_distinguishes_referenced_backfill_from_normal_pending_h
         assert stable_reason(store) == []
 
 
-def test_forecast_attribution_does_not_add_indexes_twice_and_sampling_is_finite():
-    value = {
-        "page_overhead_factor": 2,
-        "forecast": [{"category": "details", "projected_logical_bytes": 300}],
-        "projected_working_bytes": 1000,
-    }
-    ledger = {"namespaces": {"event": {"payload_bytes": 10}, "outcome": {"payload_bytes": 20}}}
-    result = explain_forecast(value, ledger)
-    assert (
-        sum(v["allocated_logical_forecast_bytes"] for v in result["runtime_namespace_allocation"].values())
-        == 300
-    )
-    assert result["point_bytes"] == 1000
-    state = {"state": "WAITING_STABLE", "created_at": 0}
-    pending = {"at_ms": 1000, "stability_blockers": ["REPACK"]}
-    assert advance(state, pending, 1)["state"] == "WAITING_STABLE"
-    good = {"at_ms": 2000, "stability_blockers": []}
-    state = advance(state, good, 2)
-    assert state["state"] == "WAITING_STABLE"
-    for seconds in range(302, 1802, 300):
-        state = advance(state, {**good, "at_ms": seconds * 1000}, seconds)
-        assert state["state"] == "WAITING_STABLE"
-    assert advance(state, {**good, "at_ms": 1802000}, 1802)["state"] == "READY_FOR_BASELINE"
-    assert advance(state, pending, 12 * 3600 + 1)["state"] == "WAIT_LIMIT_REACHED"
-    observing = {"state": "OBSERVING", "created_at": 0, "baseline_ms": 2000}
-    assert advance(observing, good, 86402)["state"] == "READY_FOR_FINAL"
-
-
-def test_retention_telemetry_is_transactional_and_completed_receipts_expire(store):
-    bounded(store)
-    h = History(store)
-    with store.db:
-        h.put("analytics-gap:completed", {"state": "COMPLETE", "completed_ms": NOW, "id": "completed"})
-        h.put("analytics-gap:pending", {"state": "PENDING", "id": "pending"})
-    retention = Retention(store)
-    retention.work(NOW + DAY - 1)
-    assert h.get("analytics-gap:completed") is not None
-    retention.work(NOW + DAY + 1)
-    assert h.get("analytics-gap:completed") is None and h.get("analytics-gap:pending") is not None
-    totals = store.get_runtime("market_retention_totals")
-    assert totals["removed_services"] >= 1 and totals["runs"] == 2
-    store.db.executescript("""CREATE TEMP TRIGGER interrupt_retention BEFORE UPDATE ON runtime
-        WHEN NEW.key='market_retention_totals' BEGIN SELECT RAISE(ABORT,'Injected telemetry write failure'); END;""")
-    with pytest.raises(sqlite3.IntegrityError):
-        retention.work(NOW + 31 * DAY)
-    assert store.get_runtime("market_retention_totals") == totals
-    assert h.get("analytics-gap:pending") is not None
-
-
-def test_resource_observation_distinguishes_no_quota_from_missing_evidence(tmp_path):
-    from cryptowatcher import runtime_resources
-    from scripts.observe_capacity import host_resources, resource_extrema
-
-    group = tmp_path / "cgroup"
-    group.mkdir()
-    files = {
-        "cpu.stat": "usage_usec 2000000\nthrottled_usec 0\n",
-        "cpu.max": "max 100000\n",
-        "memory.max": "max\n",
-        "memory.current": "2000\n",
-        "memory.events": "oom_kill 0\n",
-        "io.stat": "8:0 rbytes=50 wbytes=80 rios=1 wios=2\n",
-    }
-    for name, contents in files.items():
-        (group / name).write_text(contents, encoding="ascii")
-    baseline = runtime_resources.measure(group)
-    assert baseline["state"] == "MEASURED"
-    assert baseline["memory_limit_bytes"] is None and baseline["cpu_limit_cores"] is None
-    after = {
-        **baseline,
-        "cpu_usage_usec": 5_000_000,
-        "memory_current_bytes": 1000,
-        "io_by_device": {"8:0": {"rbytes": 150, "wbytes": 300, "rios": 3, "wios": 7}},
-    }
-    delta = runtime_resources.interval(baseline, after, 10)
-    assert delta["cpu_average_cores"] == pytest.approx(0.3)
-    assert delta["io_delta_by_device"]["8:0"] == {"rbytes": 100, "wbytes": 220, "rios": 2, "wios": 5}
-    assert runtime_resources.interval(after, baseline, 10)["state"] == "UNMEASURED"
-    assert runtime_resources.measure(tmp_path)["state"] == "UNMEASURED"
-
-    pressure = tmp_path / "pressure"
-    pressure.mkdir()
-    (tmp_path / "meminfo").write_text("MemAvailable: 3210 kB\n", encoding="ascii")
-    (pressure / "cpu").write_text("some avg10=1.20 avg60=0.04 total=100\n", encoding="ascii")
-    for name in ("memory", "io"):
-        (pressure / name).write_text("full avg10=0.25 avg60=0.02 total=500\n", encoding="ascii")
-    host = host_resources(tmp_path)
-    assert host["pressure_avg10"] == {"cpu": 1.2, "memory": 0.25, "io": 0.25}
-    first = {
-        "storage": {"working_bytes": 400},
-        "runtime_resources": baseline,
-        "host_resources": host,
-        "backup_space": {"backup_volume_available_bytes": 15_000},
-    }
-    second = {
-        **first,
-        "storage": {"working_bytes": 600},
-        "runtime_resources": after,
-        "host_resources": {**host, "available_memory_bytes": 3000},
-        "backup_space": {"backup_volume_available_bytes": 12_000},
-    }
-    extrema = resource_extrema(resource_extrema({}, first), second)
-    assert extrema["max_sampled_working_bytes"] == 600
-    assert extrema["max_sampled_cgroup_memory_bytes"] == 2000
-    assert extrema["min_sampled_host_available_memory_bytes"] == 3000
-    assert extrema["min_sampled_backup_volume_available_bytes"] == 12_000
-    assert extrema["max_sampled_host_cpu_pressure_avg10"] == 1.2
-
-
-def test_observer_metadata_write_is_atomic_and_private(tmp_path):
-    path = tmp_path / "status.json"
-    atomic(path, {"state": "WAITING_STABLE"})
-    atomic(path, {"state": "OBSERVING"})
-    assert json.loads(path.read_text(encoding="utf-8"))["state"] == "OBSERVING"
-    assert not path.with_suffix(".tmp").exists()
-    with patch.object(path.__class__, "is_symlink", return_value=True), pytest.raises(ValueError):
-        atomic(path, {"state": "must not write"})
-
-
-def test_baseline_settles_current_queue_without_accepting_the_blocked_probe():
-    initial = {"at_ms": 1000, "stability_blockers": []}
-    pending = {"at_ms": 301000, "stability_blockers": ["ANALYTICS_RECOVERY_PENDING"]}
-    cleared = {"at_ms": 311000, "stability_blockers": [], "measured": "actual later snapshot"}
-    with (
-        patch.object(observer, "probe", side_effect=[pending, cleared]) as probe,
-        patch.object(observer.time, "sleep") as sleep,
-    ):
-        value = observer.sample_for_state("f" * 40, "WAITING_STABLE")
-    assert probe.call_count == 2 and all(not call.kwargs for call in probe.call_args_list)
-    sleep.assert_called_once_with(10)
-    assert value["at_ms"] == cleared["at_ms"] and value["stability_blockers"] == []
-    assert value["baseline_settling_attempts"] == [
-        {"at_ms": pending["at_ms"], "blockers": pending["stability_blockers"]}
-    ]
-    assert "baseline_settling_attempts" not in cleared
-    state = advance({"state": "WAITING_STABLE", "created_at": 0}, initial, 1)
-    assert state["state"] == "WAITING_STABLE" and state["stable_samples"] == 1
-    settled = advance(state, value, 311)
-    assert settled["state"] == "WAITING_STABLE" and settled["stable_since_ms"] == 311000
-    for seconds in range(611, 2111, 300):
-        settled = advance(settled, {"at_ms": seconds * 1000, "stability_blockers": []}, seconds)
-        assert settled["state"] == "WAITING_STABLE"
-    assert (
-        advance(settled, {"at_ms": 2111000, "stability_blockers": []}, 2111)["state"] == "READY_FOR_BASELINE"
-    )
-    # The original wait deadline still takes precedence over a cleared queue.
-    assert advance(state, value, 12 * 3600 + 1)["state"] == "WAIT_LIMIT_REACHED"
-
-
-def test_persistent_queue_cannot_pass_baseline_and_rechecks_are_finite():
-    pending = {"at_ms": 301000, "stability_blockers": ["ANALYTICS_RECOVERY_PENDING"]}
-    with (
-        patch.object(observer, "probe", return_value=pending) as probe,
-        patch.object(observer.time, "sleep") as sleep,
-    ):
-        value = observer.sample_for_state("f" * 40, "WAITING_STABLE")
-    assert probe.call_count == 4 and sleep.call_count == 3
-    assert len(value["baseline_settling_attempts"]) == 3
-    assert value["stability_blockers"] == pending["stability_blockers"]
-    state = advance({"state": "WAITING_STABLE", "stable_samples": 1, "created_at": 0}, value, 301)
-    assert state["state"] == "WAITING_STABLE" and state["stable_samples"] == 0
-
-
-@pytest.mark.parametrize(
-    "blockers",
-    [[], ["REPACK"], ["ANALYTICS_RECOVERY_PENDING", "INGESTION_STALE"]],
-)
-def test_baseline_rechecks_never_ignore_other_blockers(blockers):
-    actual = {"at_ms": 301000, "stability_blockers": blockers}
-    with (
-        patch.object(observer, "probe", return_value=actual) as probe,
-        patch.object(observer.time, "sleep") as sleep,
-    ):
-        value = observer.sample_for_state("f" * 40, "WAITING_STABLE")
-    assert value == actual and probe.call_count == 1
-    sleep.assert_not_called()
-
-
-def test_observed_current_queue_is_an_interruption_without_rechecks():
-    actual = {"at_ms": 301000, "stability_blockers": ["ANALYTICS_RECOVERY_PENDING"]}
-    with (
-        patch.object(observer, "probe", return_value=actual) as probe,
-        patch.object(observer.time, "sleep") as sleep,
-    ):
-        value = observer.sample_for_state("f" * 40, "OBSERVING")
-    assert value == actual and probe.call_count == 1
-    sleep.assert_not_called()
-    state = advance({"state": "OBSERVING", "baseline_ms": 1000}, value, 301)
-    assert state["state"] == "OBSERVING" and state["interrupted_samples"] == 1
-
-
-def test_baseline_recheck_failure_is_not_a_clean_sample():
-    pending = {"at_ms": 301000, "stability_blockers": ["ANALYTICS_RECOVERY_PENDING"]}
-    with (
-        patch.object(observer, "probe", side_effect=[pending, ValueError("Changed revision")]),
-        patch.object(observer.time, "sleep"),
-        pytest.raises(ValueError, match="Changed revision"),
-    ):
-        observer.sample_for_state("f" * 40, "WAITING_STABLE")
-
-
 def test_legacy_capacity_is_explicitly_unmetered_and_flags_do_not_affect_other_commands(
     store, monkeypatch, infrastructure, capsys
 ):
@@ -700,146 +497,3 @@ def test_legacy_capacity_is_explicitly_unmetered_and_flags_do_not_affect_other_c
     value = json.loads(capsys.readouterr().out)
     assert value["state"] == "N/A_LEGACY_LAYOUT"
     assert cli(monkeypatch, infrastructure, "diagnostics", "--capacity-ledger") == 2
-
-
-@pytest.mark.parametrize("compact", [False, True])
-def test_controlled_62week_population_plateaus_and_all_numeric_results_survive(tmp_path, compact):
-    from scripts.rehearse_retention import measure
-
-    value = measure(tmp_path / "rolling-retention.sqlite3", compact=compact)
-    assert len(value["families"]) == 5 and value["markets"] == 2 and len(value["timeframes"]) == 4
-    assert value["episode_numeric_and_membership_equality"] == value["private_equality"] == "PASS"
-    assert value["restarts"] == 1 and not any(value["final_remaining"].values())
-    if compact:
-        assert value["storage_layout"] == f"MIXED_BLOCKS_REPACK{VERSION}"
-        assert value["compaction"]["state"] == "COMPLETE" and value["compaction"]["version"] == VERSION
-        assert value["issued_numeric_ids_after_final_gc"] > 0
-    stable = value["steady_detail_population"][-8:]
-    assert {s["events"] for s in stable} == {50}
-    assert {s["quality_facts"] for s in stable} == {768}  # 48 archived weeks ×4episodes ×4horizons
-    assert {s["quality_memberships"] for s in stable} == {480}
-    assert {s["source_rows"] for s in stable} == {824}  # Current168 +4prior weeks ×164 actually used inputs
-    # Observed file variation fits within already allocated free-page slack.
-    # This is an isolated allocator observation, not a production20GB proof.
-    assert max(s["allocated_bytes"] for s in stable) - min(s["allocated_bytes"] for s in stable) <= max(
-        s["free_bytes"] for s in stable
-    )
-
-
-@pytest.mark.usefixtures("legacy_method")
-def test_twenty_comparators_frozen_versions_retention_boundaries_and_source_leases(store):
-    from cryptowatcher.analytics import ComparisonWorker, cohorts
-    from cryptowatcher.outcomes import DEFINITION, MINUTE
-    from cryptowatcher.quality_packets import unpack as unpack_quality
-
-    from .test_analytics import series
-    from .test_outcomes import Candle
-
-    bounded(store)
-    config = store.snapshot()
-    store.update(config.revision, config.settings.changed(outcome_horizons=(5, 15)))
-    series(store, days=6)
-    worker = OutcomeWorker(store)
-    observe(store, worker)
-    sources = [
-        Candle.parse(
-            [NOW + i * MINUTE, 102, 104, 100, 103, 1, 400],
-            "1m",
-            "fixture",
-            NOW + 16 * MINUTE,
-            NOW + 16 * MINUTE,
-        )
-        for i in range(15)
-    ]
-    Sources(store).put("spot/BTCUSDT/1m", sources, recovery=True)
-    h = History(store)
-    comparison = ComparisonWorker(store)
-    with store.db:
-        for event in h.events(20):
-            comparison.requeue(event["event_id"], NOW)
-    for _ in range(h.count("comparison-pending:")):
-        comparison.work(NOW + 16 * MINUTE)
-    worker.work(NOW + 16 * MINUTE, batch=200)
-    comparisons = [value for _, value in h.items("comparison-head:")]
-    assert max(v["sample_size"] for v in comparisons) == 20
-    event = next(e for e in h.events(20) if e["detector_id"] == "price")
-    original = h.get("outcome-head:" + identity(f"outcome/{event['event_id']}/5/1"))
-    alternate = {
-        **original,
-        "methodology_version": "fixture-2",
-        "outcome_id": identity("alternate-method"),
-        "revision": 1,
-    }
-    with store.db:
-        h.put("outcome-method:fixture-2", {**DEFINITION, "version": "fixture-2"})
-        h.version("outcome", alternate)
-    before = cohorts(store)
-    assert {r["group"]["methodology_version"] for r in before["cohorts"]} == {"1", "fixture-2"}
-    retention = Retention(store)
-    retention.work(NOW + 30 * DAY - 1)
-    assert h.get("comparison-head:" + identity(f"comparison/{event['event_id']}/1"))["sample_size"] == 20
-    for _ in range(100):
-        retention.work(NOW + 30 * DAY + 1)
-        if h.count("history:") == 0:
-            break
-    assert h.count("event-head:") == h.count("outcome-job:") == h.count("hold:") == 0
-    after = cohorts(store)
-    assert after["cohorts"] == before["cohorts"]
-    metric_sets = [
-        f["comparator_metrics"]
-        for r in store.db.execute("SELECT facts FROM market_quality")
-        for f in unpack_quality(store.db, bytes(r[0]))
-    ]
-    assert max(map(len, metric_sets)) == 20
-    # A retry of detail cleanup must not duplicate numeric admissions.
-    facts = store.db.execute("SELECT SUM(n) FROM market_quality").fetchone()[0]
-    retention.work(NOW + 31 * DAY)
-    assert store.db.execute("SELECT SUM(n) FROM market_quality").fetchone()[0] == facts
-    for _ in range(100):
-        retention.work(NOW + 36 * DAY)
-    assert store.db.execute("SELECT COUNT(*) FROM market_candles").fetchone()[0] == 0
-    assert h.count("comparison-job:") == 0
-    for _ in range(100):
-        retention.work(NOW + 400 * DAY)
-    assert store.db.execute("SELECT COUNT(*) FROM market_quality").fetchone()[0] == 0
-
-
-async def test_ownerless_recovery_skips_source_scan_and_terminal_receipt_can_rearm(store, monkeypatch):
-    from cryptowatcher.analytics_recovery import AnalyticsRecovery
-    from cryptowatcher.ingestion import BybitRadar
-    from cryptowatcher.outcomes import MINUTE
-
-    bounded(store)
-    radar = BybitRadar(store)
-    monkeypatch.setattr(radar, "server_now", lambda: NOW + 6 * MINUTE)
-    radar._get = AsyncMock(side_effect=AssertionError("No REST for unused work"))
-    recovery = AnalyticsRecovery(store, radar)
-    h = History(store)
-    stream = "spot/BTCUSDT/1m"
-    hold = "hold:" + stream + ":test-owner"
-    with store.db:
-        h.put(hold, {"start": NOW, "end": NOW + 5 * MINUTE})
-    recovery.request(stream, NOW, NOW + 5 * MINUTE)
-    original = recovery.complete_locally
-    with store.db:
-        h.delete(hold)
-    monkeypatch.setattr(
-        recovery,
-        "complete_locally",
-        lambda *args: (_ for _ in ()).throw(AssertionError("Ownerless source scan")),
-    )
-    await recovery.work(NOW + 6 * MINUTE)
-    job = h.items("analytics-gap:")[0][1]
-    assert job["completion"] == "NO_RETAINED_OWNER" and h.count("analytics-gap-pending:") == 0
-    with store.db:
-        h.put(hold, {"start": NOW, "end": NOW + 5 * MINUTE})
-    monkeypatch.setattr(recovery, "complete_locally", original)
-    recovery.request(stream, NOW, NOW + 5 * MINUTE)
-    assert h.get("analytics-gap:" + job["id"])["state"] == "PENDING"
-    assert h.count("analytics-gap-pending:") == 1
-    Sources(store).put(stream, future())
-    await recovery.work(NOW + 6 * MINUTE)
-    assert h.get("analytics-gap:" + job["id"])["state"] == "COMPLETE"
-    assert h.count("analytics-gap-pending:") == 0
-    radar._get.assert_not_awaited()
-    await radar.close()

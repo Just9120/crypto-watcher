@@ -1,3 +1,4 @@
+import gzip
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -27,6 +28,24 @@ def store(infrastructure: Infrastructure):
     instance.initialize(OwnerSettings())
     yield instance
     instance.close()
+
+
+@pytest.fixture
+def legacy_radar_database(tmp_path):
+    """Schema 2 captured from bfc4c7a with public synthetic candles and test settings."""
+    path = tmp_path / "installed.sqlite"
+    fixture = Path(__file__).with_name("fixtures") / "radar-upgrade-bfc4c7a.sqlite3.gz"
+    path.write_bytes(gzip.decompress(fixture.read_bytes()))
+    return path
+
+
+@pytest.fixture
+def legacy_radar_store(legacy_radar_database):
+    instance = Store(legacy_radar_database, 100001, readonly=True)
+    try:
+        yield instance
+    finally:
+        instance.close()
 
 
 def update(text: str = "/terms", *, owner: bool = True, group: bool = False, callback: str | None = None):

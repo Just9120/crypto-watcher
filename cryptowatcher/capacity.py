@@ -162,7 +162,7 @@ def runtime_ledger(store: Store, seconds: float = 50) -> dict[str, Any]:
         complete = False
     finally:
         store.db.set_progress_handler(None, 0)
-    settings = store.snapshot().settings
+    settings = store.archived_settings()
     public_counts = catalogue.get(
         "public_namespace_records", {key: value["records"] for key, value in counts.items()}
     )
@@ -232,13 +232,13 @@ def _catalogue_episode_membership(
     from functools import lru_cache
 
     from .catalogue_reader import cohort_packets
-    from .config import OwnerSettings
+    from .config import ArchivedOwnerSettings
     from .history_codec import MARKER, SCHEMA
     from .storage import encode
 
     @lru_cache(maxsize=128)
     def horizons(payload: str) -> tuple[int, ...]:
-        return OwnerSettings.from_payload(
+        return ArchivedOwnerSettings.decode(
             history.codec.unpack(json.loads(payload))["settings_snapshot"]
         ).outcome_horizons
 
@@ -357,7 +357,7 @@ def _catalogue_episode_membership(
                 break
             root = (
                 origin["reference_time_ms"] // DAY_MS,
-                OwnerSettings.from_payload(origin["settings_snapshot"]).outcome_horizons,
+                ArchivedOwnerSettings.decode(origin["settings_snapshot"]).outcome_horizons,
             )
         day, selected = root
         facts += len(selected)
@@ -373,12 +373,13 @@ def prospective_episode_cohorts(store: Store, seconds: float) -> dict[str, Any]:
     import json
 
     from .catalogue_reader import reading
-    from .catalogue_sql import read_snapshot, source
-    from .config import OwnerSettings
+    from .catalogue_sql import source
+    from .config import ArchivedOwnerSettings
+    from .storage import read_transaction
 
     deadline = time.monotonic() + seconds
     history = History(store)
-    with read_snapshot(store):
+    with read_transaction(store):
         if store.bounded and reading(store.db):
             from .episode_cohort_index import installed
             from .episode_cohorts import read_cohorts
@@ -412,7 +413,7 @@ def prospective_episode_cohorts(store: Store, seconds: float) -> dict[str, Any]:
     reason = "TIME_OR_POPULATION_BUDGET"
     store.db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
     try:
-        with read_snapshot(store):
+        with read_transaction(store):
             prefix = PREFIX + "event:"
             query = (
                 "SELECT cw_record_json(payload_json) FROM "
@@ -435,7 +436,7 @@ def prospective_episode_cohorts(store: Store, seconds: float) -> dict[str, Any]:
                         break
                     roots[episode] = (
                         origin["reference_time_ms"] // DAY_MS,
-                        OwnerSettings.from_payload(origin["settings_snapshot"]).outcome_horizons,
+                        ArchivedOwnerSettings.decode(origin["settings_snapshot"]).outcome_horizons,
                     )
                 day, horizons = roots[episode]
                 settings = event["settings_snapshot"]

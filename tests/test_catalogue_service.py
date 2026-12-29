@@ -6,11 +6,12 @@ from types import SimpleNamespace
 import pytest
 
 from cryptowatcher import capacity, catalogue_service, packet_io
+from cryptowatcher.outcomes import OutcomeWorker
 from cryptowatcher.storage import Store
 from cryptowatcher.storage_repack import work
+from tests.legacy_market import MINUTE, NOW, observe
 from tests.test_bounded_storage import bounded
 from tests.test_catalogue_repack import complete
-from tests.test_outcomes import MINUTE, NOW, OutcomeWorker, observe
 
 
 def test_catalogue_interval_reads_actual_admission_retirement_and_examined_without_restart(store):

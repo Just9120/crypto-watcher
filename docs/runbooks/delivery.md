@@ -33,12 +33,7 @@ bindings остаются обязательными. Те же проверки
 непригодный artifact не должен доходить до production. Эти parser bounds не
 меняют900s delivery budget, backup/integrity/recovery или runtime resource policy.
 
-Текущий runtime — physical schema2. Routine source integrity/backup на диске,
-resource/deadline/space gates и отдельный уже выполненный test-history reset
-определены в [действующей storage процедуре](bounded-storage-reset.md).
-Далее сохраняются artifact/GitHub/SSH/queue trust boundaries и исторические
-schema1 qualifications/converter commands. Первую migration/reset и compressed-RAM
-path относятся к прежней поставке. Источник и результат обычной schema2 поставки проверяй по точному Deploy, release artifact и `deployment.json` на целевом VPS.
+Переход со старой базы выполняется на отдельном файле с сохранением рабочего состояния. Порядок и локальные проверки описаны в [инструкции хранения](radar-storage.md). Исторические результаты поставок ниже относятся к указанным в них версиям. Фактический SHA работающего экземпляра подтверждается квитанцией его поставки.
 
 ## Фактический target
 
@@ -95,19 +90,6 @@ PR image пересобирается trusted build после merge; его н�
 
 GitHub workflow concurrency без cancellation stateful операции плюс host `flock` сериализуют switch/post-checks. Receiver повторно читает public primary main SHA после target lock и перед switch; старый candidate не перезапишет новую main revision. Новая main во время switch допускает завершение операции, затем следующий queued deploy. Если docs merge superseded pending code candidate, stale deploy прекращается; reviewed manual dispatch на текущем main восстанавливает delivery. Не повторять deployment ради RESUME.
 
-## First delivery: EXPLICITLY_GATED
-
-Эта section задаёт sequence и stop/recovery criteria; production commands выдаются с конкретными SHA/path после review, CI artifact и inventory. Не исполнять placeholder значения. Host bootstrap, изменение permissions, остановка legacy writer и JSON→SQLite import требуют owner-authorized concrete procedure. Оператор возвращает только sanitized results, secrets не отправляет в чат.
-
-1. Подтвердить Compose project/service, host architecture, `.env` owner/mode, Git status, owner record и schema. Сохранить unknown changes. Не выполнять pull/reset/build поверх working checkout.
-2. После CI/merge получить exact release artifact, verify outer SHA256 и manifest/image hashes/source/architecture. Save прежний image ID и Compose/config ownership как recovery evidence. Не заменять host `.env` шаблоном.
-3. Rehearsal: сделать копию JSON в новый изолированный directory; запустить new image без сети с миграцией **только этой копии**, explicit owner233382575. Проверить original hash, enabled/custom empty list/settings/mutes, archived other chats. Backup новой SQLite через CLI; reopen backup, integrity/owner/settings hashes readback. Unknown future/corrupt schema блокирует import. Результат не подтверждает ещё production migration.
-4. Перед первой production mutation согласовать exact maintenance sequence: остановить **только** подтверждённый old `crypto_watcher`, проверить отсутствие второго JSON writer и сохранить согласованную JSON/config/Compose backup с hashes. Исходный JSON оставить неизменным. Создать **новый** `/opt/crypto_watcher/data/sqlite` и subdirectory backups UID/GID10001: mode700; не делать recursive chown существующего data. `.env` permissions ограничить root0600 после проверки существующего доступа. Другие chats архивируются, конфликты не объединяются.
-5. Запустить new image `migrate` без сети: legacy `/data/state_crypto_watcher.json`, DB `/data/sqlite/cryptowatcher.sqlite3`, backup-dir `/data/sqlite/backups`, owner233382575. Saved owner values выше defaults; explicit empty list не заселяется seed. Проверить state-check, original hash и backup restore на отдельной копии. Записать non-secret receipt `/data/sqlite/.g1-migration.json`: schema1, legacy SHA256, restore_rehearsal PASS и source/build/время/actor. Receipt создаётся только по фактическому PASS.
-6. Switch тем же verified image и release Compose, exact existing project и `--no-deps crypto_watcher`; сохранять host `.env`/data. Не запускать два экземпляра с одним Telegram token/DB. CLI lease запрещает второго нового application writer.
-7. Пост-check: exact image/source, non-root user/mount, health recent heartbeat; state-check integrity/import/settings/mutes/delivery preference readback; Bybit market data либо объяснённая partial completeness; owner Telegram status/settings/list/terms/no-op/mutes smoke, чужой/group rejected fixtures. Alerts volume/thresholds сохранены. Отсутствие реального нового signal не мешает smoke; sample помечен как sample.
-8. После подтверждённой migration/source/health/persistence подключить CD через одноразовую процедуру ниже. Известная sample-only regression не требует предварительного ручного hotfix: она исправляется первой CD и проверяется до G1 DONE. Failures auth/data/migration/source/health не допускают bootstrap. После credentials readback включить DEPLOY_ENABLED и выполнить bounded automatic delivery validation текущей main revision. Только после неё и обязательных owner checks G1 delivery DONE.
-
 ## Одноразовое подключение CD
 
 Canonical operator script — [bootstrap_cd.py](../../scripts/bootstrap_cd.py). Выполняется в существующей root SSH-сессии на проверенном host. Перед оператором фиксируются immutable current-main SHA и hashes script/receiver; оба небольших файла скачиваются непосредственно на VPS и проверяются до исполнения. SFTP и ручной transfer Docker bundle не нужны. Public key передаётся отдельно с проверенным fingerprint; private key на VPS не копируется. Canonical CLI принимает `--expected-main`, `--public-key-file`; запись разрешается только с `--execute --approve-key` и точным fingerprint этого public key.
@@ -118,47 +100,16 @@ Bootstrap берёт existing target lock, сохраняет backup `authorized
 
 После receipt PASS агент проверяет strict host identity и dedicated SSH безопасным неподдерживаемым probe: receiver должен отклонить его, не предоставляя shell. Затем с verified account/admin и main revision устанавливаются только production secrets `CW_DEPLOY_SSH_KEY` / `CW_SSH_KNOWN_HOSTS`, readback names и `DEPLOY_ENABLED=true`. Первая bounded Actions delivery текущего main подтверждает transport, immutable artifact, backup, source/image/health/persistence/market и owner sample. Все дальнейшие eligible runtime merges используют существующий release workflow. Routine failures сначала исследуются по primary record; ручной image transfer не является штатным обходом CD.
 
-## Routine CD: историческая schema1 compatibility
+## Поставка персонального радара
 
-Актуальные schema2/one-time reset и общий production deadline900s описаны в [bounded-storage-reset](bounded-storage-reset.md). Далее сохранены процедуры и Evidence старой schema1, не требования новой accumulation. Trusted build отделен от production job15min; старые stage budgets не складываются в новый CD deadline.
+Сборка указывает класс `PERSONAL_RADAR_PREPARED`. При первом переходе оператор готовит отдельный файл SQLite и проверяет настройки, активные движения, очередь и квитанции. Сохранённый идентификатор исходного импорта позволяет receiver сверить цепочку поставки с исторической квитанцией. Переключение пути к файлу на работающем сервисе требует отдельного согласования владельца. [Порядок перехода и проверки](radar-storage.md)
 
-### Разовая owner-approved поставка compact new writes
-
-Owner decision14Oct: PR31 new-write fix поставляется на ту же SQLite отдельно
-от уменьшения накопленной истории. [Operator update](../../scripts/update_cd_receiver.py)
-при latest required CI/PREFLIGHT и `--execute --approve-new-writes-only` создаёт
-root0600 `/etc/cryptowatcher/new-write-permit.json`: exact approved PR31 Git tree,
-previous container/image/revision и hash действующего target. Receiver сверяет
-tree через primary GitHub commit record и проверяет previous runtime; artifact
-или environment variable не могут включить exception. Permit CONSUMED после
-successful post-checks; отсутствующий, consumed или другой tree использует
-обычные полные source/persistent-backup gates ниже.
-
-Только matching permit заменяет полные scans/history backup ограниченной
-[проверкой](../../cryptowatcher/new_write_check.py)120s/CPU1/512MiB/no swap.
-Source mount read-only; WAL snapshot/schema/owner/migration/config identity,
-bounded sampled legacy/compact readback, private owner/settings/preferences/mutes
-snapshot с restore rehearsal и fixture write/restart. Host env и active/checkout
-Compose сохраняются в private release/config-recovery, secrets не экспортируются.
-DB не конвертируется/заменяется/очищается; lifecycle alerts и settings сохраняются.
-Post-checks требуют exact image/source, health, fresh ingestion/config и bounded
-history/new compact event readback; отсутствие fresh event фиксируется отдельно,
-fixture write/restart остаётся обязательным. Full integrity/backup имеют явные
-NOT_RUN_OWNER_EXCEPTION/FULL_HISTORY_BACKUP_NOT_RUN_OWNER_EXCEPTION, не PASS.
-
-Нового полного recovery snapshot всей текущей history у этой операции нет;
-старый qualified archive покрывает только своё прежнее состояние. После compact
-writes G5 reader не совместим: automatic rollback на него/DB restore запрещены;
-при post-check failure остановить продвижение и применить compatible forward-fix.
-Все остальные target/SSH/CI/artifact/lock/eligibility gates, обычные backup/CD
-defaults и900s/CPU1/RAM4GiB предел отдельной конвертации сохраняются. Permit и
-deployment record сохраняются для readback; повтор после ambiguous result требует
-сначала проверки state, никакого blind retry. Разовый rollout не разрешает cleanup.
+Для последующих поставок receiver перед переключением проверяет конфигурацию, рабочую схему базы по пути сервиса, целостность, происхождение артефакта и текущий SHA основной ветки. После запуска он проверяет SHA процесса, heartbeat, свежий результат опроса рынка, рабочую схему и сохранённую ревизию настроек. При сбое результат этапа записывается в квитанцию поставки. Приоритетный ACK от закрытия свечи проверяется отдельно на фактических отправках.
 
 ### Полная проверка многогигабайтной SQLite
 
 Source и persistent backup остаются обязательными full integrity gates до switch.
-Текущий large-schema2 path описан в [bounded-storage-reset](bounded-storage-reset.md):
+Для поставок с прежним форматом schema2 действовала следующая процедура.
 `NATIVE_DISK_FRAMED` сначала создаёт один pinned native SQLite snapshot в приватной
 дисковой папке `<destination>.capture` (0700), файл `snapshot.sqlite3` — 0600.
 Затем logical read/write handle с query_only выполняет полный CHECK/index/freelist/
@@ -246,51 +197,7 @@ WAL/SHM операции разрешены лишь в private sentinel workspa
 Stage cap900s сохранён. Deployment record содержит allocations,
 COMPLETE/COMPRESSED_RAM/full-backup SHA256 proof/source/build/artifact/post-checks;
 capture отвергает отсутствие доказательства и не публикует unknown fields/secrets.
-Installed receiver9569f32c требует hash-bound operator update до merge;
-SSH key/target/forced-command permissions сохраняются.
-
-Plain RAM closed-copy rehearsal2026-10-11T15:44–15:48UTC PASS201.800s,
-integrity31.721s, но последующий live readback8,982,642,688bytes при available
-7,471,837,184bytes блокировал update до execute. Plain RAM не используется CD.
-REQUIRED pre-merge qualification выполняет [operator helper](../../scripts/qualify_compressed_validation.py)
-на preserved known gzip archive, current live WAL snapshot и новом isolated
-persistent `.zst` backup с отдельными885s на каждый этап/CPU1/cap4GiB
-(maximum combined2655s плюс45s host cleanup margin),
-reserve1536MiB/constraint negative control/hashes/точным cleanup/all3 live ID readback.
-Каждый этап выполняется в новом container/process с900s outer deadline,
-с повторным host reserve check и завершённым cleanup предыдущего. Это соответствует
-отдельным offline CLI containers CD и исключает перенос native allocator/cache
-предыдущего этапа. Все3 этапа REQUIRED; failure прекращает дальнейшие этапы.
-Оба источника монтируются read-only; production container/config/DB не меняются.
-Helper использует existing image9634558a и hash-pinned Linux APSW/Zstandard wheels,
-не устанавливая wheel на host. PASS не заменяет latest Linux CI/image или
-actual automatic CD/running source/capacity checks.
-
-Первая compressed qualification2026-10-11T20:57–21:12UTC: backup5.42GB
-full integrity/byte hash PASS641.243s, но shared885s истёк во время live copy.
-Receiver/runtime не менялись; оба полных этапа остаются REQUIRED. Отдельные
-необновляемые deadlines соответствуют existing CD source/backup stages,
-production cap900s не меняется. Zlib level2 closed proof прошёл366.168s12Oct,
-но current live stage превысил885s во время full integrity. Новый Zstandard codec
-выбран после bounded synthetic24.7MiB fixture: compression0.026s/decode0.010s
-против zlib0.106s/0.030s с exact decoded bytes. Это локальное Evidence выбора;
-fit/time всей текущей DB и actual durable archive остаются REQUIRED qualification.
-Byte identity и memory/deadline guards сохраняются.
-
-Zstandard qualification12Oct07:56–08:14UTC: known closed5.42GB PASS186.444s,
-retained673,056,291bytes. Live stage превысил885s на final reconstructed hash
-после возврата full integrity; complete live proof отсутствует. OOMfalse,
-all3 units unchanged; receiver NOT_RUN. CPU увеличивался во время integrity,
-physical reads оставались14,081,437,696bytes. Следующий candidate использует
-bounded remaining-memory cache и записывает native cache hit/miss/used metrics;
-выбор hint не является доказанным ускорением до actual qualification.
-
-Combined-process adaptive run12Oct08:37–08:48UTC: closed archive PASS208.270s,
-но live copy завершилась isolated OOM137 до integrity/cache application. Все3
-units unchanged, probe removed. Предыдущие allocations могут сохраняться после
-gc/close; это limitation combined verifier, а не доказанная production CLI OOM.
-Новая per-stage isolation сохраняет dataset, checks и limits; её пригодность
-для current live/source и durable archive остаётся обязательной qualification.
+Замеры октября 2026 года относились к прежней архивной базе. При переходе на персональный радар проверяются рабочая копия и идентичность подготовленного файла по [процедуре перехода](radar-storage.md). Результат прежнего замера не подтверждает пригодность текущей копии.
 
 ### Hotfix receiver update до merge
 
@@ -421,7 +328,7 @@ compressed capacity, контейнер сохраняет cap4GiB/CPU1/no swap.
 а не по предполагаемым paths. Новые shared bodies isolated converter пишет как
 `cryptowatcher.shared-json.v2` / checksummed Zstd; существующие V1/V2 bodies
 сохраняются. Decoded content identities и public values прежние; encoding и
-boundaries — в [state contract](../state_contract.md#compact-history-representation).
+boundaries — в [state contract](../state_contract.md#переход-с-прежней-схемы).
 Heads становятся ссылками на revision того же
 kind/ID/version; полное восстановленное значение включено в сравнение с source.
 Numeric provenance не нормализуется. Все пять таблиц копируются; original JSON,
@@ -518,33 +425,3 @@ Input открывается только mode=ro/query_only; source DB и runti
 Routine post-check failure: дальнейшее продвижение остановлено, primary failed record сохраняется; inspect expected/running artifact, health, DB и sanitized diagnostics. Не выполнять `compose down`, volume delete, broad clean/reset/prune. Ошибка SSH/auth/host identity не устраняется отключением проверки. Новый stateful class либо DB version требует новой reviewed migration procedure, не через routine receiver.
 
 При первом открытии существующего каталога SQLite строит `market_record_packet`. Если сортировка требует временных файлов, образ направляет их через `SQLITE_TMPDIR=/data/sqlite` на том базы. `/tmp` контейнера остаётся 16 МиБ. Ошибка `SQLITE_FULL` на этом этапе возможна и при свободном месте на томе базы, если временный каталог оказался на `/tmp`. Для диагностики проверь образ и повтори открытие на изолированной копии проверенного бэкапа.
-
-## Automatic CD — подтверждённая G1 поставка и G2A условия
-
-2026-10-10T21:24:37Z: run38087285142, source40882eb8b555991ce1f22c87fe95b3951507d74c, deployment artifact11682629335, PASS. OCI manifest38d238a6c5e2e51efc4a8a63a9286291f74fb5ff0285519b7c1285b614fd431a, image config7666f3230744c47c7857c9b8443318a61d3e5754a833d866b423033152ef5068; online backup pre-40882eb8b555991ce1f22c87fe95b3951507d74c-1791667365.sqlite3. Actual primary record в release40882eb…-d5c977a0003450bc/deployment.json. Source/image/health/persistence/market100/100 PASS. Production DEPLOY_ENABLED=true, dedicated key/strict host verification и forced receiver operation проверены; существующие SSH keys сохранены.
-
-G2A classification NONE/schema1: source namespaces не изменяют физический DB schema и покрыты существующим online backup. Перед switch candidate CLI должен читать saved owner/import/preferences; после switch expected source/image/health/persistence и poll prerequisites проверяет current receiver. `WARMING` не считается ready: требуется discovery обоих рынков, все subscription acknowledgements и fresh usable candles каждого active market/TF. Полный universe bootstrap может продолжаться; counts и причины partial state обязательны в diagnostics. Local bounded smoke не заменяет actual production post-check.
-
-После изменения typed owner fields старый G1 image не является compatible rollback. Forward-fix/compatible G2A application допускается по проверенной процедуре; restore поверх живой DB не выполняется. Не менять unit trading agent, SSH daemon или receipt первой migration в routine delivery.
-
-## G2B routine delivery условия
-
-Classification NONE/schema1: versioned `radar:v1` records используют existing runtime table, physical DDL/JSON re-import отсутствуют. До switch existing receiver проверяет candidate config и сохранённые owner/import/preferences, затем делает online backup всех namespaces. После switch сохраняются dual-market/4TF readiness, expected source/image, health и persistence gates; новые detector metadata регистрируются атомарно при startup. Formula/version mismatch блокирует startup и требует forward-fix.
-
-Saved custom thresholds/delivery preferences не заменяются; absent new fields означают custom profile и composite-only Telegram selection. Новые families собирают историю без notification до явного owner enable. No historical live flood обеспечивается producer policy. CLI/Telegram diagnostics показывают five detector registry, localized errors, active episodes, pending attempts и blocked Telegram target; `/alerts on` возобновляет target. Owner ad-hoc history/profiles/detectors smoke рекомендован, реальный market trigger не требуется для DoD.
-
-После owner записи G2B fields прежний G2A image не считается rollback-compatible даже при SQLite schema1. Разрешённый recovery — forward-fix или verified compatible G2B image; downgrade/restore поверх живых данных запрещён. Automatic CD и restricted receiver остаются прежними; ручной SFTP/image transfer для этой Goal не нужен. Restart/retry/backup behavior подтверждается regression suite; actual runtime conclusions ограничиваются primary deployment records.
-
-## G3 routine delivery условия
-
-NONE/schema1: no physical DDL или JSON re-import, outcome/comparator/digest logical namespaces входят в existing all-row online backup. Candidate CLI читает прежний owner/import/preferences; initial history admission и referenced holds idempotent, retention запрещён до полного admission. Сохраняются old event/revision/reference bytes и immutable methodology records. New owner fields отсутствуют до явной записи; defaults outcome5/15/30/60 и digestOFF/60min не заменяют сохранённые preferences.
-
-Automatic CD прежний: expected source/image/config digest, online backup, health/persistence и two-market/4TF readiness. Analytics worker errors влияют на heartbeat health; pending horizons/малый N/partial comparison history диагностируются и не объявляются отказом. Runtime CLI diagnostics включает outcomes admission/pending, analytics и digest preference/pending; schema/backup/source checks обязательны. Owner ad-hoc `/history`→Outcome, `/horizons`, `/analytics` и digest status рекомендованы; включение digest или ожидание реального60min event не требуется для delivery DoD.
-
-G2B reader после новых owner settings не rollback-compatible. Forward-fix/verified compatible G3 image, без DB downgrade/restore поверх live state. Исторический G3 snapshot использовал raw90d/permanent inputs; это правило отменено D22. В schema2 recovery ограничен сроком сохраняемого расчета, после expiry подробности удаляются после aggregation. Ручной перенос на VPS и повтор bootstrap не нужны; дальнейшие stages начинаются после подтверждённого CD.
-
-## G5 routine delivery условия
-
-NONE/schema1: logical mapping/OI/context/methodology records входят в existing all-row backup; physical DDL и JSON re-import отсутствуют. Owner enrichment первоначально OFF, existing numeric/delivery settings сохраняются. Required post-checks прежние: exact merged source/image/config, backup, health/persistence, both-market/4TF readiness. Optional enrichment failure не блокирует deterministic core health; enabled/worker/mapping/errors видны в Telegram и read-only CLI diagnostics. Малый N/no historical context не считается отсутствием реализации.
-
-Owner ad-hoc `/derivatives spot/BTC`, `/compare`, `/enrichment` status рекомендованы; включение enrichment/ожидание реального signal не обязательны. Автоматический CD доставляет stage без ручного переноса файлов. После owner записи enrichment field G3 image не rollback-compatible; forward-fix/verified compatible G5, без downgrade/restore поверх live DB. Actual capacity/public metrics freshness требуют соответствующих measurements, не выводятся из workflow configuration.

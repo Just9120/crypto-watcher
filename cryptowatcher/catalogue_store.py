@@ -8,7 +8,6 @@ from heapq import merge
 from itertools import groupby
 from typing import Any
 
-from . import catalogue_reader
 from .storage import json_payload
 
 
@@ -69,8 +68,17 @@ def scan(
     if limit == 0:
         return
     hot = hot_rows(db, prefix, reverse, limit, after, before)
+    if not bounded:
+        try:
+            for key, value, _ in hot:
+                yield key, value
+        finally:
+            hot.close()
+        return
+    from . import catalogue_reader
+
     cold = catalogue_reader.scan(
-        db, prefix, reverse=reverse, limit=limit if bounded else 0, cache=cache, after=after, before=before
+        db, prefix, reverse=reverse, limit=limit, cache=cache, after=after, before=before
     )
     try:
         ordered = merge(
@@ -104,6 +112,8 @@ def count(db: sqlite3.Connection, prefix: str, *, bounded: bool) -> int:
     hot = db.execute(sql, parameters).fetchone()[0]
     if not bounded:
         return hot
+    from . import catalogue_reader
+
     cold = catalogue_reader.count(db, prefix)
     if not cold:
         return hot

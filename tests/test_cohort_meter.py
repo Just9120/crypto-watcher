@@ -15,8 +15,8 @@ from cryptowatcher.events import History, identity
 from cryptowatcher.market_storage import enable
 from cryptowatcher.outcomes import OutcomeWorker
 from cryptowatcher.storage import Store, encode
+from tests.legacy_market import DAY, NOW
 from tests.test_bounded_storage import legacy_method  # noqa: F401
-from tests.test_outcomes import DAY, NOW
 
 pytestmark = pytest.mark.usefixtures("legacy_method")
 
@@ -163,7 +163,7 @@ def test_materialized_cohort_missing_counter_refuses_to_delete_its_source(store)
 
 def test_projection_cache_checks_immutable_settings_body_on_every_reuse(store):
     from cryptowatcher.storage import StateError
-    from tests.test_outcomes import observe
+    from tests.legacy_market import observe
 
     enable(store.db)
     store.bounded = True

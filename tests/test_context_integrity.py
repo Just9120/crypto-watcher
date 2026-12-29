@@ -7,7 +7,7 @@ import pytest
 from cryptowatcher.context_integrity import convert, restore
 from cryptowatcher.market_storage import context_window, enable, encoded, restore_context, save_context
 from cryptowatcher.storage import Store, encode
-from tests.test_outcomes import NOW
+from tests.legacy_market import NOW
 
 
 def old_reference(store):

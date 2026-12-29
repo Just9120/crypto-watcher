@@ -7,24 +7,9 @@ keeps its existing connection and snapshot, without collecting records in Python
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
 
 from . import catalogue_reader, record_blocks
 from .storage import Store, encode
-
-
-@contextmanager
-def read_snapshot(store: Store) -> Iterator[None]:
-    """Own only a newly opened read transaction; preserve any caller transaction."""
-    opened = not store.db.in_transaction
-    if opened:
-        store.db.execute("BEGIN")
-    try:
-        yield
-    finally:
-        if opened:
-            store.db.execute("ROLLBACK")
 
 
 def public_key(kind: int, identity: bytes, revision: int, head: int) -> str:

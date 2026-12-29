@@ -7,18 +7,59 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
-from .config import ConfigError, OwnerSettings, instrument_key, normalize_pair, number
+from .config import ArchivedOwnerSettings, ConfigError, OwnerSettings, instrument_key, normalize_pair, number
 from .packet_io import Connection as PacketConnection
 
+
+@contextmanager
+def read_transaction(store: Store) -> Iterator[None]:
+    """Own only a newly opened read transaction; preserve any caller transaction."""
+    opened = not store.db.in_transaction
+    if opened:
+        store.db.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if opened:
+            store.db.execute("ROLLBACK")
+
+
+def read_snapshot(path: Any, owner: int, read: Callable[[Store], Any]) -> Any:
+    store = Store(path, owner, readonly=True)
+    try:
+        store.db.execute("PRAGMA query_only=ON")
+        with read_transaction(store):
+            return read(store)
+    finally:
+        store.close()
+
+
 SCHEMA_VERSION = 1
+RADAR_IMPORT_IDENTITY = "radar:v1:legacy_import_sha256"
+
+
+def legacy_source_sha256(db: Any) -> str | None:
+    original = db.execute("SELECT source_sha256 FROM legacy_import").fetchone()
+    if original:
+        return str(original[0])
+    carried = db.execute("SELECT payload_json FROM runtime WHERE key=?", (RADAR_IMPORT_IDENTITY,)).fetchone()
+    if carried is None:
+        return None
+    value = json.loads(carried[0])
+    if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+        raise StateError("Invalid import identity")
+    return value
+
+
 RUNTIME_UPSERT = """
 INSERT INTO runtime (key, payload_json) VALUES (?, ?)
 ON CONFLICT(key) DO UPDATE SET payload_json=excluded.payload_json
@@ -238,25 +279,36 @@ def _immutable_size(value: Any) -> int | None:
 
 
 class Store:
-    def __init__(self, path: Path, owner_id: int, *, readonly: bool = False) -> None:
+    def __init__(
+        self, path: Path, owner_id: int, *, readonly: bool = False, personal_radar: bool = False
+    ) -> None:
         number(owner_id, "owner_id", integer=True)
         self.path = path
         self.owner_id = owner_id
         self.readonly = readonly
-        # One population, scoped to a single fixed read transaction. Never used
-        # by the writer or carried across snapshots.
-        self.comparison_population: tuple[Any, Any] | None = None
         self.analytics_ranges: dict[tuple[str, int, int, int], tuple[tuple[Any, ...], int]] = {}
         self.analytics_range_bytes = 0
         self.reference_cache: dict[tuple[str, str, str | bytes], tuple[str | bytes | OwnerSettings, int]] = {}
         self.reference_cache_bytes = 0
         self.clock_ms = lambda: int(time.time() * 1000)
+        has_cards = False
+        version = 0
         if path.exists():
             probe = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
             try:
                 version = probe.execute("PRAGMA user_version").fetchone()[0]
                 if version not in (SCHEMA_VERSION, 2):
                     raise StateError("Unsupported database schema; database preserved")
+                has_cards = (
+                    probe.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='radar_signal_card'"
+                    ).fetchone()
+                    is not None
+                )
+                if personal_radar and (version != SCHEMA_VERSION or not has_cards):
+                    raise StateError(
+                        "Legacy database: use radar_upgrade to prepare a separate working database"
+                    )
                 binding = probe.execute("SELECT owner_id FROM owner_settings").fetchone()
                 if binding is not None and binding[0] != owner_id:
                     raise StateError("Database owner mismatch")
@@ -275,14 +327,14 @@ class Store:
             factory=PacketConnection,
         )
         try:
-            if isinstance(self.db, PacketConnection):
-                self.db.enable_packet_io()
             if readonly:
                 # Header/counter validators must see one committed state while
                 # the application keeps writing. Release this snapshot before
                 # returning so callers can start their own fresh transaction.
                 self.db.execute("PRAGMA foreign_keys=ON")
                 self.db.execute("BEGIN")
+            if not personal_radar and (not readonly or not has_cards or version == 2):
+                self._configure_archive_sql()
             self._configure_connection(path, readonly=readonly)
             if readonly:
                 self.db.rollback()
@@ -290,7 +342,9 @@ class Store:
             self.db.close()
             raise
 
-    def _configure_connection(self, path: Path, *, readonly: bool) -> None:
+    def _configure_archive_sql(self) -> None:
+        if isinstance(self.db, PacketConnection):
+            self.db.enable_packet_io()
         from .key_registry import install_functions as registry_functions
 
         registry_functions(self.db, self._cached_value)
@@ -349,6 +403,8 @@ class Store:
         self.db.create_function(
             "cw_numeric_json", 1, lambda raw: encode(projection(self.db, json_payload(raw)))
         )
+
+    def _configure_connection(self, path: Path, *, readonly: bool) -> None:
         self.db.row_factory = sqlite3.Row
         self.bounded = self.db.execute("PRAGMA user_version").fetchone()[0] == 2
         if self.bounded:
@@ -474,12 +530,39 @@ class Store:
                 align_empty(self.db)
             if not self.bounded:
                 create_schema(self.db)
+            self.db.executescript("""
+                CREATE TABLE IF NOT EXISTS radar_service_expiry(
+                    key TEXT PRIMARY KEY REFERENCES runtime(key) ON DELETE CASCADE,
+                    finished_ms INTEGER NOT NULL
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS radar_service_age ON radar_service_expiry(finished_ms);
+                CREATE TABLE IF NOT EXISTS radar_movement(
+                    episode_id TEXT PRIMARY KEY, state TEXT NOT NULL, available_ms INTEGER NOT NULL,
+                    strength REAL NOT NULL, pending_id TEXT, payload TEXT NOT NULL
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS radar_movement_state ON radar_movement(state,available_ms);
+                CREATE TABLE IF NOT EXISTS radar_signal_card(
+                    event_id TEXT PRIMARY KEY, observed_ms INTEGER NOT NULL, payload TEXT NOT NULL
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS radar_signal_time ON radar_signal_card(observed_ms,event_id);
+                CREATE TABLE IF NOT EXISTS radar_digest_signal(
+                    event_id TEXT PRIMARY KEY, observed_ms INTEGER NOT NULL,
+                    episode_id TEXT NOT NULL, market TEXT NOT NULL, instrument TEXT NOT NULL,
+                    detector TEXT NOT NULL, direction TEXT NOT NULL, strength REAL NOT NULL,
+                    turnover_ratio REAL
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS radar_digest_period ON radar_digest_signal(observed_ms);
+            """)
             if os.name != "nt":
                 path.chmod(0o600)
+        self.has_radar_cards = bool(
+            self.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='radar_signal_card'"
+            ).fetchone()
+        )
 
     def close(self) -> None:
         self.db.close()
-        self.comparison_population = None
         self.analytics_ranges.clear()
         self.analytics_range_bytes = 0
         self.reference_cache.clear()
@@ -543,14 +626,17 @@ class Store:
             self.reference_cache_bytes += size
 
     def _parsed_settings(self, raw: str | bytes) -> OwnerSettings:
-        token = ("immutable-owner-settings", "", raw)
+        token = ("immutable-owner-settings", str(self.bounded), raw)
         cached = self.reference_cache.get(token)
         if cached is not None:
             value = cached[0]
             if not isinstance(value, OwnerSettings):
                 raise StateError("Invalid pure owner settings cache")
         else:
-            value = OwnerSettings.from_payload(json.loads(raw))
+            values = json.loads(raw)
+            value = (
+                ArchivedOwnerSettings.decode(values) if self.bounded else OwnerSettings.from_stored(values)
+            )
             fields = vars(value)
             size = sys.getsizeof(raw) + sys.getsizeof(value) + sys.getsizeof(fields) + 384
             for key, field in fields.items():
@@ -592,6 +678,12 @@ class Store:
             return Snapshot(int(row["revision"]), self._parsed_settings(row["settings_json"]))
         except (ValueError, TypeError) as exc:
             raise StateError("Invalid persisted owner configuration") from exc
+
+    def archived_settings(self) -> ArchivedOwnerSettings:
+        settings = self.snapshot().settings
+        if not isinstance(settings, ArchivedOwnerSettings):
+            raise StateError("Archived storage metadata requires the legacy schema")
+        return settings
 
     def update(self, expected_revision: int, settings: OwnerSettings) -> Snapshot:
         # Revalidate even objects supplied by an internal caller.
@@ -673,6 +765,11 @@ class Store:
         )
 
     def put_runtime(self, key: str, payload: Any) -> None:
+        if not self.bounded:
+            with self.db:
+                self.db.execute(RUNTIME_UPSERT, (key, encode(payload)))
+            return
+
         from .catalogue_write import mutation
 
         with self.db:

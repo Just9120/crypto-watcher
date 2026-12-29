@@ -5,7 +5,6 @@ from contextlib import closing
 import pytest
 import zstandard
 
-from cryptowatcher.analytics import as_of
 from cryptowatcher.events import HEAD_SCHEMA, PREFIX, History
 from cryptowatcher.history_codec import BLOB_PREFIX, BLOB_SCHEMA, CACHE_BYTES, MARKER, ZSTD_BLOB_SCHEMA, Codec
 from cryptowatcher.storage import StateError, encode
@@ -142,7 +141,6 @@ def test_overlapping_windows_and_revisions_share_bodies_and_keep_public_types(st
     assert encode(history.get("event-head:one")) == encode(second)
     assert type(history.get("event-head:one")["settings_snapshot"]["thresholds"]["price"]) is float
     assert type(history.get("event-head:one")["settings_snapshot"]["thresholds"]["spike"]) is int
-    assert as_of(history, "event", "one", first["available_at_ms"]) == first
     # All three records use the same three UTC-aligned blocks, settings and context.
     assert (
         store.db.execute(

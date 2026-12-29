@@ -1,22 +1,31 @@
 # CryptoWatcher
 
-CryptoWatcher — радар Bybit Spot USDT и USDT Perpetual для ручного анализа рынка по сигналам в Telegram. Пять детерминированных detectors формируют наблюдения, историю эпизодов и результаты сопровождения. Подключение отдельного trading agent относится к историческому контракту совместимости.
+CryptoWatcher — персональный Telegram-радар для Bybit Spot USDT и USDT Perpetual. По закрытым свечам пять детекторов оценивают рыночное движение. Алерт показывает пару, направление, причину сигнала и доступный фьючерсный контекст.
 
-В штатном профиле радар обрабатывает закрытые свечи `5m/15m` по всему допустимому рынку и `1m/3m` по ограниченной группе инструментов. Watchlist даёт приоритет и участвует в формировании быстрой группы. В нём до 10 токенов, включая ручные закрепления. Spot и USDT Perpetual одного токена занимают одно место. Свободные места заполняются по свежим рыночным сигналам. Целевой срок до ACK Telegram для watchlist и значимых обновлений сопровождаемых эпизодов — 60 секунд после закрытия свечи. Пять versioned detectors создают persistent events и episodes; Telegram delivery имеет независимые attempts/retry. Custom thresholds сохранены. Telegram управляет typed watchlist, profiles/manual settings без restart, detectors, market-specific mutes, alerts/digest toggles, историей и outcomes.
+Радар сканирует рынок на 5m/15m, использует 1m/3m для приоритетных пар и 30m/1h для контекста. В watchlist до 10 токенов с ручным закреплением и автоотбором. Для приоритетного сигнала целевой срок от закрытия свечи до подтверждения Telegram составляет 60 секунд. Автоотбор по сигналу применяется к последующим решениям. В Telegram доступны управление уведомлениями, настройка порогов и дайджест по запросу или расписанию.
+
+## Переход на рабочую базу персонального радара
+
+Для новой установки укажите в `DATABASE_FILE` путь к новой SQLite. Для перехода со старой схемы остановите экземпляр бота и подготовьте отдельный файл в существующем каталоге. Команда удерживает блокировку писателя на время чтения, проверяет владельца и целостность подготовленной базы. Замените пути и числовой ID владельца своими значениями.
+
+```bash
+python -m cryptowatcher.radar_upgrade --source /data/legacy.sqlite3 --destination /data/radar.sqlite3 --owner-id 12345
+```
+
+После успешного перехода укажите подготовленный файл в `DATABASE_FILE`. В нём сохраняются настройки с их revision, закрепления и автоматический watchlist, заглушения, подписка на дайджест, активные движения, состояния детекторов и ожидающие доставки. Для недавней сводки переносятся карточки текущего и последнего полного интервала. Исходная БД остаётся на прежнем пути. Повторная команда с уже существующим назначением завершается до записи.
 
 ## Документация
 
 - [Product scope и стабильные AC](docs/product_scope.md)
 - [State ownership, JSON compatibility и SQLite migration](docs/state_contract.md)
 - [Runtime boundaries](docs/architecture.md)
-- [Исторический контракт совместимости с trading agent](docs/runbooks/agent-delivery.md#handoff-принимающему-проекту)
 - [CI/CD, VPS target, первая поставка и recovery](docs/runbooks/delivery.md)
-- [Хранение, routine disk backup и разовый reset](docs/runbooks/bounded-storage-reset.md)
+- [Рабочая база и проверка нагрузки](docs/runbooks/radar-storage.md)
 - [Исторический tooling: конвертация qualified history backup](docs/runbooks/delivery.md#изолированная-конвертация-legacy-history-backup)
 - [Исторический tooling: compact snapshot](docs/runbooks/delivery.md#read-only-измерение-compact-current-dataset)
 - [Repository procedures](AGENTS.md) и [CI/CD configuration contract](ci-cd-rules.md)
 
-Требования к [хранению](docs/product_scope.md#e13--компактное-хранение-сроки-и-новый-период-истории) задают 72 часа для общих свечей, 30 суток для подробностей episodes и 12 месяцев для описательных агрегатов. Потолок рабочей БД — 35 ГБ с индексами, свободными страницами и журналами. Резерв диска и место для резервного копирования учитываются отдельно.
+Рабочее хранение ограничено данными текущих расчётов, сигналов, дайджеста и доставки. Настройки владельца и закрепления сохраняются между запусками. См. [требования к радару](docs/product_scope.md).
 
 ## Работа над проектом
 
@@ -130,18 +139,11 @@ python -m cryptowatcher run
 python -m cryptowatcher --version
 python -m cryptowatcher diagnostics
 python -m cryptowatcher storage
-python -m cryptowatcher storage-indexes
-python -m cryptowatcher capacity
-python -m cryptowatcher capacity --capacity-ledger --capacity-cohorts
-python -m cryptowatcher shared-storage-status
 python -m cryptowatcher state-check
 python -m cryptowatcher health
 ```
 
 Существующий JSON требует explicit migration из [state contract](docs/state_contract.md); обычный startup его не перезаписывает. Владелец `233382575`, bot `7523865123`; sender и delivery chat должны соответствовать private chat владельца. Пустая либо неверная конфигурация закрывает доступ. Старые `ALLOWED_CHAT_IDS`, CMC и reset-baseline настройки не активируют дополнительные chats.
-
-Явная offline активация shared storage с exact identity token, backup и recovery
-описана в [storage процедуре](docs/runbooks/bounded-storage-reset.md#явное-включение-shared-storage-без-сброса-истории).
 
 ## Checks
 
@@ -200,7 +202,7 @@ wall durations в отчёте не являются billable usage.
 | Tests | Тот же `checks.py test`: все discovered tests/recovery/security/async/export fixtures; отдельныйtemp/JUnit |
 | Image | Pinned Dockerfile exact SHA + `image_checks.py`:non-root, native, transition/private recovery, backup/hash/restart и storage |
 | Package | `package_release.py`: local archive/hash/image load identity round trip; qualification-only, не trusted release |
-| Joint boundary | `qualify_numeric_boundary.py`: прежние pinned inputs, full geometry и неизменённые ограничения |
+| Работа под нагрузкой | Две волны закрытий через `scripts.tiered_radar_probe`, SQLite, тестовый Telegram, проверка очереди и срока ACK |
 
 `result.json` содержит environment/revision/tree, inventory, реально выполненные
 commands/states/durations, not-run stages, всеpytest skips с причинами и residuals.
@@ -211,7 +213,7 @@ logs/JUnit/manifests/hashes сохраняются; новые тяжёлые pa
 pytesttemp и обычныйDocker cache остаются явно указанными; global prune нет.
 
 В профиль не входят VPS/load/large-backup приёмка, visual Telegram, реальные
-Telegram/agent и30min/24h observation: для них нужны свои условия и Evidence.
+Telegram и длительное наблюдение на VPS: для них нужны свои условия и Evidence.
 ОбычныеPR required jobs и post-merge release/CD сохраняют действующие gates;
 полный manual профиль их не запускает и не выдаёт себя за поставку.
 
@@ -220,7 +222,7 @@ Telegram/agent и30min/24h observation: для них нужны свои усл
 `python scripts/checks.py quality` включает проверку документации, Ruff lint/format и mypy.
 `python scripts/checks.py test` запускает всю обнаруженную pytest-серию. `python scripts/checks.py all` объединяет эти стадии.
 Workflow `CI` (`ci.yml`) на PR использует `scripts/impact.py` для выбора docs
-или профиля с `quality`, `test`, совместной numeric/storage qualification, проверкой
+или профиля с `quality`, `test`, нагрузочной проверкой радара, проверкой
 образа и пакета. Влияющие на runtime изменения в `main` проходят `Deploy`
 (`release.yml`) на точном SHA через штатную проверку `all` и production gates.
 Путь `release.yml` — проектное исключение: production receiver сверяет его
@@ -237,24 +239,7 @@ Workflow `CI` (`ci.yml`) на PR использует `scripts/impact.py` для
 `workflow_dispatch` у `Deploy` выбирает сборку и поставку, поэтому для проверки
 документов применяется `python scripts/checks.py docs`.
 
-После native build и quality Linux PR CI выполняет `python scripts/qualify_numeric_boundary.py`:
-конечная временная SQLite с129572frames/8292608owners/313564240metrics,
-50000shared groups и1050000DS2 descriptors проверяется новым текущим runtime reader
-за прежние общие50s на одном CPU при address-space limit4GiB. Pinned seeds повторяют
-actual numeric bytes и самый крупный SB2 group из owned N20 component; количество
-groups/descriptors превышает текущий30day scenario, но не является будущей верхней
-границей. При materialization guards временно сняты только в этой owned fixture
-и точно восстановлены до full integrity/FK и чтения. Временная БД удаляется.
-Один итоговый full integrity/FK охватывает обе группы таблиц; прежний числовой
-standalone builder сохраняет собственную проверку, а совместный не повторяет
-ее перед добавлением shared rows. CLI не позволяет пропустить итоговую проверку.
-Проверка не содержит полный public domain graph и не подтверждает независимую
-рыночную entropy, зрелую ёмкость всей БД или live SLO; OS file cache не очищается.
-
-`capacity` читает counters/files и статус стабилизации без полного обхода данных.
-Explicit flags выполняют ограниченные разовые ledger/cohort/index измерения;
-logical bytes не складываются с physical pages. Автоматический finite24h observer
-и controlled-clock rehearsal описаны в [процедуре хранения](docs/runbooks/bounded-storage-reset.md#измерение-ёмкости-и-конечное24h-наблюдение).
+Для изменений кода отдельная задача `storage-boundary` воспроизводит две волны закрытия свечей на локальной SQLite с тестовыми транспортами. В отчёте доступны число предложенных и обработанных свечей, задержки приоритетных доставок, состояние очереди между волнами, время CPU и размер файлов. Результат хранится в артефакте GitHub Actions `radar-wave-…`.
 
 ## Telegram controls
 
@@ -265,17 +250,16 @@ logical bytes не складываются с physical pages. Автомати�
 `ADDITIONAL_OWNER_USER_ID`. Копии имеют отдельную ограниченную очередь для
 визуального ревью и могут пропускаться при сбоях или истечении свежести.
 
-Главное меню содержит шесть разделов: Статус, Радар, История, Аналитика, Настройки и Помощь. `/start` только открывает меню; сохраненный выбор уведомлений не меняется. Старые кнопки/commands и явные on/off actions совместимы. В обычном сценарии не требуется запоминать команды или вводить Event ID. Native command menu показывает основные входы, полный reference с аргументами доступен в Помощи.
+Главное меню содержит шесть разделов: Статус, Радар, История, Дайджест, Настройки и Помощь. `/start` только открывает меню; сохраненный выбор уведомлений не меняется. Старые кнопки/commands и явные on/off actions совместимы. В обычном сценарии не требуется запоминать команды или вводить Event ID. Native command menu показывает основные входы, полный reference с аргументами доступен в Помощи.
 
 Настройки показывают фактические пороги каждого TF. Профиль сначала показывает все заменяемые пороги и окна; явное применение сохраняет текущий custom набор для возврата. Individual parameter input имеет cancel и CAS revision, устаревший ввод не применяется. `/set price_3m 2.5` меняет только3m; `/set price_move_min 2.5` явно устанавливает все4TF. Карточка/рынок ввода без префикса отделены от одновременной работы4TF/обоих рынков. Owner scope применяется отдельной source task, независимо от ожидания REST refresh. Базовые 5m/15m продолжают работу при смене быстрых 1m/3m маршрутов. Для обоих рынков общий предел — четыре дополнительных сокета вместе с ожидающими subscribe ACK. Старый маршрут уступает после подтверждения замены и перекрытия. При неподтверждённом подключении прежний маршрут сохраняется. Недостающие свечи новой темы восстанавливаются по REST; исторический ответ сам по себе не создаёт live-алерт. Диагностика связывает состояние подписок с revision настроек.
 
-Ручные и автоматические пары обоих рынков одного токена делят место в списке. Автоматическая пара освобождает место после истечения актуальности подтверждения либо по достижении общего предела удержания. Приоритет нового закрепления применяется к следующему отбору пула. Уже начатое сопровождение сохраняет свои обязательства.
+Ручные и автоматические пары обоих рынков одного токена делят место в списке. Автоматическая пара освобождает место после истечения актуальности подтверждения либо по достижении общего предела удержания. Ручное закрепление даёт токену приоритет при следующем выборе.
 
-`/detectors` управляет только Telegram families; detection/history всех пяти остаются независимыми от delivery. History показывает небольшие страницы с исходным временем, типом наблюдения и доступным Telegram decision/receipt; keyset navigation открывает более ранние retained events. Нет квитанции — не значит «не отправлено». Event details открывают полный сохраненный контекст/точные исходные данные файлом и Outcome с immutable reference/horizons. `/horizons 5,15,30,60` меняет только новые события. Статистика/сравнение предлагают разрез, затем страницы до20групп с N/ограничениями и файл точного снимка; полная выборка остается в CLI export. Диагностика по умолчанию краткая, raw JSON скачивается отдельным файлом. Display rounding не меняет stored/export values. Время карточек явно МСК; исходные UTC timestamps сохраняются в данных.
+В разделе «История» выберите недавний сигнал, чтобы увидеть причину, таймфрейм, измеренные значения и доступный контекст. Решение об отправке и подтверждение доставки показаны отдельно. В настройках детекторов можно выбрать активные семейства и отдельно указать, какие из них вызывают уведомления.
 
 `Derivatives` в меню или `/derivatives spot/BTC` показывает optional OI/funding/basis с source/units/timestamps и состояниями каждого показателя. Context первоначально OFF; `/enrichment on` и `/enrichment off` сохраняют owner setting без restart. Exact metadata base identity связывает eligible Spot с единственным USDT Perpetual; отсутствие/неоднозначность не угадывается. Ticker cadence1min, OI change5min из двух точек; shared REST budget и current recovery имеют приоритет. Missing/stale context не меняет trigger и не блокирует Spot. Perpetual detectors самостоятельны. Alert сохраняет только доступный до observation cutoff context; текущая карточка отдельно показывает latest snapshot.
 
-`Сравнение` или `/compare` группирует сохранённые outcomes по profile/version/settings/market/TF/horizon с actual N/distribution/noise/comparator limitations и показывает текущие параметры. `/analytics profile,version,settings` задаёт grouping. `/recompare EVENT_ID` явно ставит prior no-signal сравнение в очередь на новых доступных исходных данных; frozen event/settings/reference, прежние results и availability сохраняются. Автоматической калибровки/изменения thresholds нет; отсутствующий profile в history не симулируется.
 
 `/setlist spot/BTC,linear/ETH`, `/mute linear/BTC 60`, `/unmute linear/BTC`, `/unmute all` сохраняются. Bare symbol выбирает рынок карточки. Неизвестный/запрещённый или недостаточно ликвидный instrument отклоняется без изменения списка. Watchlist multiplier меняется через `/set watchlist_multiplier 0.75`; он применяется к detector trigger thresholds ручных закреплений, liquidity eligibility сохраняется. Invalid effective ratio≤1 даёт diagnostic; значения не подменяются. `/alerts on|off` управляет доставкой; `/alerts on` также возобновляет target после постоянной Telegram error. No-op buttons не создают ошибку. `/sample_alert` показывает демонстрационный composite. Старые CMC/reset callbacks возвращают сообщение об изменении.
 
@@ -283,22 +267,9 @@ Composite использует `100 × (close / previous_close − 1)`, обор
 
 Episodes разделены по instrument/market/direction. Новый detector/TF либо strength≥1.5 предыдущего уведомлённого значения создаёт update; подтверждения объединяются2s. Inactivity2×longestTF или maxlife60min закрывают episode; продолжающееся условие re-arm после2 полных non-signal candles. Events сохраняются независимо от mute, alerts off и Telegram failure. Receipt/retry не освежают event: обычно fresh1TF/expire2TF, breakout2TF/4TF. Expired/historical sources не отправляются как live. Successful notification state меняется только после ack; при потере ack возможен повтор того же delivery identity, это отражено в diagnostics.
 
-## Outcomes, digest и export
+## Дайджест
 
-`/digest` показывает preference и interval; `/digest on 60` включает, `/digest off` выключает независимо от `/alerts` и mutes. Default OFF/60min; первый digest — следующий закрытый UTC interval. Digest использует оба рынка/все detector events, strongest period episodes и ongoing episodes на момент сборки. Restart отправляет последний завершённый период, фиксирует skipped intervals и сохраняет delivery identity/frozen text. Если ACK неизвестен, интервал получает статус UNKNOWN. Следующий дайджест отправляется по расписанию, а этот интервал не повторяется.
-
-Outcomes используют полный subsequent1m диапазон от immutable observation/reference close. Gaps/invalid sources означают INCOMPLETE/INVALID_SOURCE без нулевого return; recovery работает и для inactive instruments в shared REST budget ниже current ingestion. Historical composite comparator требует действительно доступного prior ticker snapshot: будущая liquidity не подставляется. Малые N и partial prior28days history явно ограничивают comparisons; результаты замораживаются, более поздняя source history не переписывает их автоматически. Это оценка информативности detector, не Strategy backtest или доходность.
-
-Read-only CLI из root, существующая owner-bound DB и `OWNER_USER_ID`/`DATABASE_FILE` из environment. Production используется этот же CLI внутри текущего container; export не требует Telegram/trading credentials и не включает transport/infrastructure state. `--destination` создаёт только новый файл; существующий не перезаписывается.
-
-```bash
-python -m cryptowatcher export --format ndjson --market spot --detector price --detector-version 1 --destination events.ndjson
-python -m cryptowatcher export --format csv --destination summary.csv
-python -m cryptowatcher analytics --groups detector,profile,version,settings,market,timeframe,direction
-python -m cryptowatcher context --event-id EVENT_ID --cutoff-ms UNIX_MILLISECONDS
-```
-
-Export поддерживает `[--start-ms --end-ms)` в UTC UNIX milliseconds, detector/version/market filters. NDJSON schema v1 содержит manifest, все выбранные event revisions, связанные episode revisions, outcomes/comparisons, исторические settings/methodology и frozen source provenance, затем completion counts. Related episode snapshots могут ссылаться на events вне выбранного фильтра; IDs сохранены, фильтр относится к event selection. Pagination100/read-only WAL snapshot обеспечивает полноту и согласованность; отсутствие completion означает частичный/неуспешный export. CSV сохраняет N и распределения по группам. NDJSON выбирает по времени наблюдения и присоединяет связанные результаты, а CSV и аналитика отбирают когорту эпизодов по времени первого наблюдения. Детали используют точные границы. Для архива границы округляются до дней UTC. Каждый CSV сообщает границы и охват, в том числе строкой `record_type=metadata` с причиной и нулевым N, если готовых групп нет. CLI analytics/Telegram ограничивают число возвращаемых cohorts с явным truncated flag; export не ограничивает число групп.
+`/digest now` и кнопка «Сводка сейчас» показывают движения за последний настроенный интервал, включая оба рынка и состояние watchlist. Запрос доступен и при выключенном расписании. `/digest` показывает настройки; `/digest on 60` включает, `/digest off` выключает независимо от `/alerts` и mutes. Default OFF/60min; первый digest — следующий закрытый UTC interval. Digest использует оба рынка/все detector events, strongest period episodes и ongoing episodes на момент сборки. Restart отправляет последний завершённый период, фиксирует skipped intervals и сохраняет delivery identity/frozen text. Если ACK неизвестен, интервал получает статус UNKNOWN. Следующий дайджест отправляется по расписанию, а этот интервал не повторяется.
 
 ## Docker и delivery
 
@@ -311,62 +282,16 @@ docker build --build-arg SOURCE_REVISION=000000000000000000000000000000000000000
 python scripts/image_checks.py cryptowatcher:local 0000000000000000000000000000000000000000
 ```
 
-Production secrets не входят в image/context/logs. SQLite migration и SSH credential bootstrap выполняются по concrete gated procedure. [Одноразовое подключение CD](docs/runbooks/delivery.md#одноразовое-подключение-cd) скачивает проверенные scripts непосредственно на VPS и сохраняет существующий SSH access. Последующие eligible merges доставляются автоматически без ручного переноса файлов; unit trading agent не меняется.
+Production secrets не входят в image/context/logs. SQLite migration и SSH credential bootstrap выполняются по concrete gated procedure. [Одноразовое подключение CD](docs/runbooks/delivery.md#одноразовое-подключение-cd) скачивает проверенные scripts непосредственно на VPS и сохраняет существующий SSH access. Последующие eligible merges доставляются автоматически без ручного переноса файлов.
 
 ## Ingestion и диагностика
 
 Metadata refresh10min, liquidity refresh5min, REST budget5req/s/concurrency4, heartbeat20s, reconnect1–60s с jitter. Spot discovery не имеет pagination; linear проходит весь cursor. Eligibility учитывает Trading/USDT/settlement/perpetual/prelisting, известные crypto types и versioned tokenized-gold exclusions; unknown special types quarantined. Ни fixed Top100, ни symbol suffix не определяют eligible universe.
 
-Native closed candles сохраняются в общей SQLite, memory window≤256 на active stream. Schema2 bootstrap получает нужные detector lookbacks (default22), максимум256 closed bars; gaps приоритетно восстанавливают текущий window, затем older missing history постранично без live alerts. Cursor переживает restart; optional historical work не опережает current recovery. Initial bootstrap progressive: status показывает actual available/requested и причины ограничений. CLI diagnostics включает metadata counts/quarantine/acks/TF/buffers/pending/gaps. Новые subscribers проверяются только по validated metadata/liquidity.
+Для каждого рабочего потока в SQLite и памяти хранится до 256 закрытых свечей. При разрыве REST восстанавливает окно расчёта; историческое закрытие не становится новым уведомлением. Диагностика показывает состояние подписок, пропуски, ожидающие задачи и свежесть входных данных.
 
-Значимые events и updates, подробности episodes и outcomes хранятся 30 дней. Общее окно свечей составляет 72 часа. Дольше хранятся только входные данные, которые использованы в доступных подробностях. До их истечения сохраняются описательные агрегаты на 12 месяцев с provenance, N и охватом. У служебных зависимостей конечный срок. Раздельное покрытие сводных данных и подробной истории видно при чтении и выгрузке.
+Размер рабочих файлов, разбиение страниц и измерение между волнами описаны в [инструкции хранения](docs/runbooks/radar-storage.md).
 
-## Компактный market layout v2
+## Проверка волны закрытий
 
-Новая generation использует нормализованные immutable candle revisions и отдельные context values; history windows содержат координаты, а не копии перекрывающихся OHLC arrays. Settings/context используют shared bodies, outcome heads не дублируют metrics; finished jobs удаляются после сохранения результатов, успешная доставка оставляет компактный receipt. Binary JSON records используют frozen dictionary/checksum/SHA256 без изменения public values. Schema1 читается для совместимости; обычный open/restart не конвертирует старую историю и не включает reset.
-
-`storage` возвращает actual working files/counts/encoded category bytes, durable repack progress и явно помеченный forecast. Retained inserts считаются отдельно от net queue occupancy; эффект repack не выдается за изменение потока событий. Quality baseline и сценарии density/comparators измеряют текущий codec/SQLite table+indexes на isolated synthetic данных; они не production measurement и не upper bound. Initial small-file index measurement ограничен; `storage-indexes` запрашивает отдельный bounded exact snapshot. Автоматический control не сканирует постоянно все страницы, samples ограничены26 записями; соответствие пределу 35 ГБ при желаемых 25 ГБ не считается доказанным по fixture или короткому post-deploy окну. Windows без dbstat показывает UNAVAILABLE, required Linux verification остается обязательной.
-
-Backfill и resumable repack обслуживаются отдельными jobs каждую секунду, независимо
-от долгих outcome/comparator calculations. Repack сохраняет конечные границы прохода
-и cursor: fixed physical high water/next ID, исходный logical key floor и
-schema_version guard. Новые записи не продлевают interval; обычный restart сохраняет
-позицию, DDL/VACUUM консервативно перевычитывает оставшийся logical scope. Проверяет
-целевые typed records без повторного сжатия. Первые600s процесса
-получает один40ms slice за tick. Затем при fresh ingestion/analytics, coverage>=95%
-и idle live recovery — до4 таких slices с отдельными checkpoint/yield и повторной
-проверкой приоритета между ними; общий intended wall cap200ms. При потере условий
-остается один slice, реальные live queues сохраняют приоритет. Backfill обрабатывает до32 due jobs за ограниченный проход
-с прежним общим REST budget5req/s/concurrency4 и приоритетом live recovery. Retry,
-restart, source conflicts и устаревшие pending bindings не изменяют immutable history.
-Состояния `repack_worker`/`analytics_recovery_worker` диагностируют ошибки независимо
-от analytics; их failure не допускает stable capacity baseline.
-
-Воспроизводимое измерение на **новом** disposable fixture path из root:
-
-```bash
-python -m scripts.measure_market_storage --database /absolute/new/fixture.sqlite3 --instruments 5
-```
-
-Сценарий охватывает оба рынка/4TF/5families, один набор outcomes на episode и служебные записи, controlled expiry и сравнение analytics. N20 не запускается; N пересекающихся групп не складываются. Он не измеряет частоту production signals; artifact сохранять отдельно от working DB. Разовый production reset/cutover выполняется по [отдельной процедуре](docs/runbooks/bounded-storage-reset.md); пока ее post-checks не пройдены, новая generation не считается поставленной. Старые backup/conversion tools выше остаются историческими, не текущей задачей.
-
-
-### Квалификация модели прогноза
-
-Изолированный exact-writer сценарий: `python -m cryptowatcher.storage_model`.
-Он измеряет новую SQLite summary schema с1/4/20members на episode, всеми indexes
-и полной unshared provenance. Небольшая временная DB живёт только в памяти.
-Legacy CQ5/N20 qualification доступна отдельно: `python -m cryptowatcher.storage_model --legacy`;
-она не задаёт прогноз нового runtime. Production частоты/used-input mix и
-backup/temp reserve из synthetic fixture не выводятся. Состав прогноза и его
-ограничения описаны в [архитектуре](docs/architecture.md#прогноз-фактически-включённой-модели).
-
-### Минимальный replay LIGHT-RADAR
-
-Из корня в locked dev environment: `python -m pytest -q tests/test_light_replay.py`.
-Для отдельного нового отчёта: `python -m tests.light_replay --report <новый-путь.json>`.
-Сценарий создаёт только временную локальную БД и удаляет её; Telegram/agent transport
-заглушены, используется production ingestion/admission/outcome/delivery code.
-Logical market time ускорен, wall/CPU измеряются отдельно. Это finite regression
-и сравнение одинакового входа, не доказательство broad-Universe ёмкости VPS.
-Требования к объёму и устойчивости описаны в [Project Spec](docs/product_scope.md#e13--компактное-хранение-сроки-и-новый-период-истории). Операционные gates определяет [процедура хранения](docs/runbooks/bounded-storage-reset.md#routine-schema2-backupcd).
+Локальный сценарий подаёт закрытые свечи обоих рынков, использует SQLite и имитирует транспорт Bybit и Telegram. Параметры запуска и ограничения указаны в [скрипте проверки](scripts/tiered_radar_probe.py). Отчёт связывает задержки с каждой волной и отдельно учитывает пропущенные входы, квитанции приоритетных отправок и остаток очереди.

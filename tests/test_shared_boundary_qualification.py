@@ -10,7 +10,8 @@ import pytest
 
 from cryptowatcher import capacity, shared_record_work
 from cryptowatcher.storage import Store
-from scripts import qualify_shared_boundary as boundary
+
+from . import legacy_shared_fixture as boundary
 
 
 def test_combined_geometry_uses_current_full_reader_and_exact_schema(tmp_path: Path) -> None:

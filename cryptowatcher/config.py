@@ -111,11 +111,8 @@ class OwnerSettings:
     instrument_profiles: tuple[tuple[str, InstrumentProfile], ...] = ()
     active_detectors: tuple[str, ...] = FAMILIES
     alert_detectors: tuple[str, ...] = ("composite",)
-    outcome_horizons: tuple[int, ...] = (5, 15, 30, 60)
     digest_interval_min: int = 60
     enrichment_enabled: bool = False
-    detail_retention_days: int = 30
-    candle_retention_days: int = 3
 
     def __post_init__(self) -> None:
         if not isinstance(self.instrument_profiles, tuple) or any(
@@ -128,23 +125,6 @@ class OwnerSettings:
             raise ConfigError("Invalid major instrument profile")
         if len(dict(self.instrument_profiles)) != len(self.instrument_profiles):
             raise ConfigError("Duplicate instrument profile")
-        if (
-            not isinstance(self.outcome_horizons, tuple)
-            or not self.outcome_horizons
-            or any(type(h) is not int or h <= 0 for h in self.outcome_horizons)
-        ):
-            raise ConfigError("Invalid outcome_horizons")
-        for key in ("detail_retention_days", "candle_retention_days"):
-            if (
-                type(getattr(self, key)) is not int
-                or not 1 <= getattr(self, key) <= (2**63 - 1 - 253402300799999) // 86400000
-            ):
-                raise ConfigError("Invalid " + key)
-        # Historical snapshots remain typed/readable. Current admission policy
-        # is validated separately; referenced outcome inputs can outlive the
-        # general candle window, so horizons do not require a global archive.
-        if max(self.outcome_horizons) >= self.detail_retention_days * 1440:
-            raise ConfigError("Detail retention incompatible with outcome horizons")
         if self.bybit_category not in ("spot", "linear"):
             raise ConfigError("Invalid bybit_category")
         if self.alert_universe_mode not in ("top", "custom"):
@@ -189,13 +169,6 @@ class OwnerSettings:
                 or len(set(selection)) != len(selection)
             ):
                 raise ConfigError("Invalid " + key)
-        if (
-            not isinstance(self.outcome_horizons, tuple)
-            or not self.outcome_horizons
-            or any(type(x) is not int or x <= 0 for x in self.outcome_horizons)
-            or len(set(self.outcome_horizons)) != len(self.outcome_horizons)
-        ):
-            raise ConfigError("Invalid outcome_horizons")
         number(self.digest_interval_min, "digest_interval_min", integer=True)
         if type(self.enrichment_enabled) is not bool:
             raise ConfigError("Invalid enrichment_enabled")
@@ -242,7 +215,7 @@ class OwnerSettings:
         if set(values) - set(fields):
             raise ConfigError("Unknown owner settings field")
         parsed = dict(values)
-        for key in ("custom_pairs", "watchlist", "active_detectors", "alert_detectors", "outcome_horizons"):
+        for key in ("custom_pairs", "watchlist", "active_detectors", "alert_detectors"):
             if key in parsed:
                 if not isinstance(parsed[key], (list, tuple)):
                     raise ConfigError(f"Invalid {key}")
@@ -266,8 +239,6 @@ class OwnerSettings:
             "cooldown_min",
             "sma_periods",
             "digest_interval_min",
-            "detail_retention_days",
-            "candle_retention_days",
         ):
             if key in parsed:
                 parsed[key] = int(number(parsed[key], key, integer=True))
@@ -275,6 +246,12 @@ class OwnerSettings:
             if key in parsed:
                 parsed[key] = number(parsed[key], key)
         return cls(**parsed)
+
+    @classmethod
+    def from_stored(cls, values: Mapping[str, Any]) -> OwnerSettings:
+        if not isinstance(values, dict):
+            raise ConfigError("Invalid stored settings")
+        return cls.from_payload({k: v for k, v in values.items() if k not in ARCHIVE_SETTINGS})
 
     def changed(self, **changes: Any) -> OwnerSettings:
         if self.detector_parameters and "detector_parameters" not in changes:
@@ -287,7 +264,8 @@ class OwnerSettings:
                 parameters["turnover_lookback"] = changes["sma_periods"]
             if any(k in changes for k in ("price_move_min", "turnover_spike_min", "sma_periods")):
                 changes.update(profile="custom", detector_parameters=tuple(parameters.items()))
-        return OwnerSettings.from_payload({**self.payload(), **changes})
+        working = {k: v for k, v in self.payload().items() if k not in ARCHIVE_SETTINGS}
+        return OwnerSettings.from_payload({**working, **changes})
 
     def with_profile(self, name: str) -> OwnerSettings:
         try:
@@ -317,6 +295,46 @@ class OwnerSettings:
             if key in env:
                 defaults[field] = env[key]
         return cls.from_payload(defaults)
+
+
+ARCHIVE_SETTINGS = frozenset(("outcome_horizons", "detail_retention_days", "candle_retention_days"))
+
+
+@dataclass(frozen=True)
+class ArchivedOwnerSettings(OwnerSettings):
+    """Decode schema-2 metadata for the offline reader."""
+
+    outcome_horizons: tuple[int, ...] = (5, 15, 30, 60)
+    detail_retention_days: int = 30
+    candle_retention_days: int = 3
+
+    @classmethod
+    def decode(cls, raw: dict[str, Any]) -> ArchivedOwnerSettings:
+        working = OwnerSettings.from_stored(raw)
+        horizons = raw.get("outcome_horizons", (5, 15, 30, 60))
+        if (
+            not isinstance(horizons, (list, tuple))
+            or not horizons
+            or any(type(h) is not int or h <= 0 for h in horizons)
+        ):
+            raise ConfigError("Invalid archived outcome horizons")
+        return cls(
+            **vars(working),
+            outcome_horizons=tuple(horizons),
+            detail_retention_days=int(
+                number(raw.get("detail_retention_days", 30), "detail_retention_days", integer=True)
+            ),
+            candle_retention_days=int(
+                number(raw.get("candle_retention_days", 3), "candle_retention_days", integer=True)
+            ),
+        )
+
+
+def validated_owner_settings(raw: dict[str, Any], schema: int) -> OwnerSettings:
+    """Retain archived parameters when verifying the identity of an older backup."""
+    if schema == 2 or ARCHIVE_SETTINGS.intersection(raw):
+        return ArchivedOwnerSettings.decode(raw)
+    return OwnerSettings.from_payload(raw)
 
 
 @dataclass(frozen=True)

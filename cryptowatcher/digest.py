@@ -7,68 +7,68 @@ from typing import Any
 
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 
-from .catalogue_sql import read_snapshot, source
-from .events import PREFIX, History, identity
-from .outcomes import MINUTE
-from .storage import Store, json_payload
+from .events import History, identity
+from .storage import Store, read_transaction
+
+MINUTE = 60_000
 
 
 def aggregate(store: Store, start: int, end: int, now: int) -> dict[str, Any]:
-    with read_snapshot(store):
+    with read_transaction(store):
         return _aggregate(store, start, end, now)
 
 
 def _aggregate(store: Store, start: int, end: int, now: int) -> dict[str, Any]:
-    base = (
-        " FROM "
-        + source(store, "event", head=True)
-        + " WHERE key>=? AND key<? AND json_extract(cw_record_json(payload_json),'$.market_observation_ms')>=? AND json_extract(cw_record_json(payload_json),'$.market_observation_ms')<?"
+    period = " FROM radar_digest_signal WHERE observed_ms>=? AND observed_ms<?"
+
+    def rows(query: str) -> list[dict[str, Any]]:
+        return [dict(row) for row in store.db.execute(query, (start, end))]
+
+    groups = rows(
+        "SELECT market, detector, count(DISTINCT episode_id) AS events, "
+        "count(DISTINCT instrument) AS instruments"
+        + period
+        + " GROUP BY market, detector ORDER BY market, detector"
     )
-    args = (PREFIX + "event-head:", PREFIX + "event-head:~", start, end)
-    groups = [
-        dict(row)
-        for row in store.db.execute(
-            "SELECT json_extract(cw_record_json(payload_json),'$.market_type') AS market, json_extract(cw_record_json(payload_json),'$.detector_id') AS detector,COUNT(DISTINCT json_extract(cw_record_json(payload_json),'$.episode_id')) AS events,COUNT(DISTINCT json_extract(cw_record_json(payload_json),'$.symbol')) AS instruments"
-            + base
-            + " GROUP BY market,detector ORDER BY market,detector",
-            args,
-        )
-    ]
     count = store.db.execute(
-        "SELECT COUNT(DISTINCT json_extract(cw_record_json(payload_json),'$.episode_id')),COUNT(DISTINCT json_extract(cw_record_json(payload_json),'$.market_type') || '/' || json_extract(cw_record_json(payload_json),'$.symbol'))"
-        + base,
-        args,
+        "SELECT count(DISTINCT episode_id), count(DISTINCT instrument)" + period, (start, end)
     ).fetchone()
-    strongest = [
-        dict(row)
-        for row in store.db.execute(
-            "SELECT json_extract(cw_record_json(payload_json),'$.episode_id') AS episode_id,"
-            "json_extract(cw_record_json(payload_json),'$.market_type') || '/' || json_extract(cw_record_json(payload_json),'$.symbol') AS instrument,"
-            "json_extract(cw_record_json(payload_json),'$.direction') AS direction,MAX(json_extract(cw_record_json(payload_json),'$.strength')) AS strength,COUNT(*) AS events"
-            + base
-            + " GROUP BY episode_id,instrument,direction ORDER BY strength DESC,episode_id LIMIT 5",
-            args,
-        )
-    ]
-    activity = [
-        dict(row)
-        for row in store.db.execute(
-            "SELECT json_extract(cw_record_json(payload_json),'$.market_type') || '/' || "
-            "json_extract(cw_record_json(payload_json),'$.symbol') AS instrument,COUNT(DISTINCT json_extract(cw_record_json(payload_json),'$.episode_id')) AS events"
-            + base
-            + " GROUP BY instrument ORDER BY events DESC,instrument LIMIT 5",
-            args,
-        )
-    ]
+    ranked = (
+        "SELECT episode_id, instrument, direction, max(strength) AS strength, count(*) AS events" + period
+    )
+    order = " GROUP BY episode_id,instrument,direction ORDER BY strength DESC, episode_id LIMIT 5"
+    strongest = rows(ranked + order)
+    directions = {
+        direction: rows(ranked + f" AND direction='{direction}'" + order) for direction in ("UP", "DOWN")
+    }
+    turnover = rows(
+        "SELECT instrument, max(turnover_ratio) AS ratio"
+        + period
+        + " AND turnover_ratio IS NOT NULL GROUP BY instrument ORDER BY ratio DESC, instrument LIMIT 5"
+    )
+    activity = rows(
+        "SELECT instrument, count(DISTINCT episode_id) AS events"
+        + period
+        + " GROUP BY instrument ORDER BY events DESC, instrument LIMIT 5"
+    )
     ongoing = [
-        History(store).resolve(row[0][len(PREFIX) :], json_payload(row[1]))
+        dict(row)
         for row in store.db.execute(
-            "SELECT key,payload_json FROM "
-            + source(store, "episode", head=True)
-            + " WHERE key>=? AND key<? AND json_extract(cw_record_json(payload_json),'$.state')='ACTIVE' AND json_extract(cw_record_json(payload_json),'$.available_at_ms')<=? ORDER BY json_extract(cw_record_json(payload_json),'$.strength') DESC,key LIMIT 5",
-            (PREFIX + "episode-head:", PREFIX + "episode-head:~", now),
+            "SELECT episode_id, json_extract(payload,'$.instrument') AS instrument, "
+            "json_extract(payload,'$.direction') AS direction, strength FROM radar_movement "
+            "WHERE state='ACTIVE' AND available_ms<=? ORDER BY strength DESC,episode_id LIMIT 5",
+            (now,),
         )
     ]
+    from .watchlist import Watchlist
+
+    watchlist = Watchlist(store)
+    settings = store.snapshot().settings
+    manual = watchlist.grouped(watchlist.manual(settings, {}), {})
+    automatic = watchlist.grouped(tuple(row.instrument for row in watchlist.automatic(settings, {}, now)), {})
+    markets = rows(
+        "SELECT market, count(DISTINCT episode_id) AS movements" + period + " GROUP BY market ORDER BY market"
+    )
     return {
         "schema": "cryptowatcher.digest.v1",
         "start_ms": start,
@@ -83,7 +83,11 @@ def _aggregate(store: Store, start: int, end: int, now: int) -> dict[str, Any]:
         "strongest_episodes": strongest,
         "most_active_instruments": activity,
         "activity_metric": "UNIQUE_EPISODES",
-        "ongoing_episodes": ongoing,
+        "ongoing_episodes": ongoing[:5],
+        "strongest_by_direction": directions,
+        "market_totals": markets,
+        "watchlist": {"manual": list(manual), "automatic": list(automatic)},
+        "turnover": turnover,
         "period": "[start,end)",
         "ongoing_at": "snapshot_ms",
     }
@@ -101,6 +105,18 @@ def text(snapshot: dict[str, Any]) -> str:
         if episode_mode
         else "Оба рынка; сохранённые наблюдения включают исторические и без уведомлений.",
     ]
+    if "market_totals" in snapshot:
+        totals = {r["market"]: r["movements"] for r in snapshot["market_totals"]}
+        lines.append(
+            f"Движения по рынкам: Spot {totals.get('spot', 0)}, Perpetual {totals.get('linear', 0)}."
+        )
+    if listing := snapshot.get("watchlist"):
+        lines.append(
+            "Watchlist · закреплены: "
+            + (", ".join(listing["manual"]) or "нет")
+            + " · авто: "
+            + (", ".join(listing["automatic"]) or "нет")
+        )
     lines += [
         f"• {market(r['market'])} · {FAMILY.get(r['detector'], r['detector'])}: {r['events']} {'эпизодов' if episode_mode else 'событий'} / {r['instruments']} инструментов"
         for r in snapshot["groups"]
@@ -120,6 +136,18 @@ def text(snapshot: dict[str, Any]) -> str:
         f"• {e['instrument']} · {DIRECTION.get(e['direction'], e['direction'])} · интенсивность ×{amount(round(e['strength'], 2))} · значимых наблюдений {e['events']}"
         for e in snapshot["strongest_episodes"]
     ] or ["Нет эпизодов за период."]
+    for direction, movements in snapshot.get("strongest_by_direction", {}).items():
+        if movements:
+            lines.append(
+                ("Рост" if direction == "UP" else "Снижение")
+                + ": "
+                + ", ".join(f"{m['instrument']} ×{amount(round(m['strength'], 2))}" for m in movements)
+            )
+    if snapshot.get("turnover"):
+        lines.append(
+            "Всплески оборота: "
+            + ", ".join(f"{m['instrument']} ×{amount(round(m['ratio'], 2))}" for m in snapshot["turnover"])
+        )
     lines.append("\n⏳ Продолжающиеся эпизоды на момент сборки:")
     lines += [
         f"• {e['instrument']} · {DIRECTION.get(e['direction'], e['direction'])} · интенсивность ×{amount(round(e['strength'], 2))}"
@@ -185,7 +213,38 @@ class Digest:
             self.history.put("digest-outbox:" + candidate["delivery_id"], candidate)
             self.history.delete(key)
 
+    def current(self, now: int) -> str:
+        interval = self.store.snapshot().settings.digest_interval_min * MINUTE
+        return text(aggregate(self.store, now - interval, now + 1, now))
+
     def schedule(self, now: int) -> None:
+        interval = self.store.snapshot().settings.digest_interval_min * MINUTE
+        # Keep the current rolling window and the latest complete UTC period for restart.
+        cutoff = now // interval * interval - interval
+        with self.store.db:
+            self.store.db.execute(
+                "DELETE FROM radar_digest_signal WHERE event_id IN "
+                "(SELECT event_id FROM radar_digest_signal WHERE observed_ms<? ORDER BY observed_ms LIMIT 256)",
+                (cutoff,),
+            )
+            # Active movements have a one-hour maximum lifetime. Keep their signal cards
+            # for at least that long even when the digest interval is shorter.
+            card_cutoff = min(cutoff, now - 3_600_000)
+            self.store.db.execute(
+                "DELETE FROM runtime WHERE key IN (SELECT key FROM radar_service_expiry "
+                "WHERE finished_ms<? ORDER BY finished_ms LIMIT 256)",
+                (card_cutoff,),
+            )
+            self.store.db.execute(
+                "DELETE FROM radar_signal_card WHERE event_id IN "
+                "(SELECT event_id FROM radar_signal_card WHERE observed_ms<? ORDER BY observed_ms LIMIT 256)",
+                (card_cutoff,),
+            )
+            self.store.db.execute(
+                "DELETE FROM radar_movement WHERE episode_id IN (SELECT episode_id FROM radar_movement "
+                "WHERE state='CLOSED' AND pending_id IS NULL AND available_ms<? ORDER BY available_ms LIMIT 256)",
+                (card_cutoff,),
+            )
         pref = self.preference()
         if not pref["enabled"]:
             return

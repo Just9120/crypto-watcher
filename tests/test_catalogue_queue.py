@@ -8,9 +8,10 @@ import pytest
 from cryptowatcher import catalogue_queue as queue
 from cryptowatcher import record_catalog
 from cryptowatcher.events import PREFIX, History
+from cryptowatcher.outcomes import OutcomeWorker
 from cryptowatcher.storage import RUNTIME_UPSERT, StateError, Store, encode
+from tests.legacy_market import MINUTE, NOW, observe
 from tests.test_catalogue_transfer import populated
-from tests.test_outcomes import MINUTE, NOW, OutcomeWorker, observe
 
 
 def queued(store):

@@ -213,15 +213,13 @@ def test_cell_owners_keep_a_full_record_checksum_and_release_only_descriptor_own
 def test_repack10_selects_source_adapters_only_in_explicit_work_and_is_restartable_and_idempotent(
     store, tmp_path
 ):
-    from unittest.mock import patch
 
     from cryptowatcher.events import History
-    from cryptowatcher.export import Selection, csv_summary, ndjson
     from cryptowatcher.history_codec import MARKER
     from cryptowatcher.outcomes import OutcomeWorker
     from cryptowatcher.sources import Sources
     from cryptowatcher.storage_repack import work
-    from tests.test_outcomes import MINUTE, NOW, future, observe
+    from tests.legacy_market import MINUTE, NOW, future, observe
 
     bounded(store)
     worker = OutcomeWorker(store)
@@ -231,14 +229,6 @@ def test_repack10_selects_source_adapters_only_in_explicit_work_and_is_restartab
     original = encode(History(store).items("event:") + History(store).items("outcome:"))
     source_count = store.db.execute("SELECT COUNT(*) FROM market_candles").fetchone()[0]
 
-    def exported(path):
-        with (
-            closing(Store(path, store.owner_id, readonly=True)) as reader,
-            patch("cryptowatcher.export.time.time", return_value=NOW / 1000),
-        ):
-            return list(ndjson(reader, Selection())), list(csv_summary(reader))
-
-    original_export = exported(store.path)
     store.put_runtime("storage_repack", {"version": 9, "state": "COMPLETE"})
     with closing(Store(store.path, store.owner_id)) as reopened:
         assert (
@@ -258,10 +248,11 @@ def test_repack10_selects_source_adapters_only_in_explicit_work_and_is_restartab
         stored = reopened.get_runtime("radar:v1:" + event_key)
         assert stored[MARKER]["fields"]["source_inputs"]["mode"] == "source-cells"
         assert work(reopened, NOW + 1000) == state
-        assert exported(reopened.path) == original_export
         backup = tmp_path / "source-tile-backup.sqlite3"
         assert reopened.backup(backup)["phase"] == "COMPLETE"
-        assert exported(backup) == original_export
+        with closing(Store(backup, store.owner_id, readonly=True)) as restored:
+            history = History(restored)
+            assert encode(history.items("event:") + history.items("outcome:")) == original
     with closing(Store(store.path, store.owner_id)) as reopened:
         assert work(reopened, NOW + 2000) == state
         assert encode(History(reopened).items("event:") + History(reopened).items("outcome:")) == original

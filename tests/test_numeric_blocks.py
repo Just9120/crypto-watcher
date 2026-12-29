@@ -429,7 +429,7 @@ def test_missing_byte_counter_blocks_expiry_and_report_without_partial_deletion(
 def test_complete_repack_includes_numeric_phase_and_marks_old_physical_snapshot_stale(store):
     from cryptowatcher.storage_meter import report
     from cryptowatcher.storage_repack import work
-    from tests.test_outcomes import NOW
+    from tests.legacy_market import NOW
 
     enable(store.db)
     store.bounded = True

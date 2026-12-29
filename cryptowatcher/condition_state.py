@@ -136,7 +136,7 @@ class Batch:
                 raise StateError("Conflicting mixed condition state")
             self.states[member] = {"value": value, "expires_ms": binding[0]}
             self.legacy[key] = (copy.deepcopy(value), binding)
-        self.days = self.history.store.snapshot().settings.candle_retention_days
+        self.days = self.history.store.archived_settings().candle_retention_days
         self.dirty = False
 
     def put(self, member: str, value: Any) -> None:

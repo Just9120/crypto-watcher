@@ -7,7 +7,6 @@ import pytest
 from cryptowatcher.config import ConfigError, OwnerSettings
 from cryptowatcher.detector_config import FAMILIES
 from cryptowatcher.events import EventEngine
-from cryptowatcher.outcomes import OutcomeWorker
 from cryptowatcher.storage import Store
 
 from .test_events import NOW, selected, window
@@ -56,24 +55,17 @@ def test_disabled_detector_has_no_events_or_jobs_while_notification_mute_keeps_d
             evaluated.append(family)
             return detector(family, *args)
 
-        worker = OutcomeWorker(store)
-        engine = EventEngine(store, tracked, on_event=worker.admit)
+        engine = EventEngine(store, tracked)
         engine.observe(f"{market}/BTCUSDT/{tf}", window(tf=tf), 1e6, 0.01, NOW, live=True)
         assert evaluated == (["price"] if enabled else [])
         assert len(engine.history.events()) == int(enabled)
-        assert len(engine.history.items("outcome-job:")) == (4 if enabled else 0)
+        assert not engine.history.items("outcome-job:")
         assert not engine.history.items("pending:telegram:")
 
 
-@pytest.mark.parametrize("bounded", [False, True])
-def test_activation_change_applies_to_next_observation_without_erasing_existing_origin(store, bounded):
-    from cryptowatcher.market_storage import enable
-
+def test_activation_change_applies_to_next_observation_without_erasing_existing_origin(store):
     from .test_events import observe
 
-    if bounded:
-        enable(store.db)
-        store.bounded = True
     store.clock_ms = lambda: NOW
     evaluated = []
     detector = selected("price", "composite")
@@ -82,7 +74,7 @@ def test_activation_change_applies_to_next_observation_without_erasing_existing_
         evaluated.append(family)
         return detector(family, *args)
 
-    engine = EventEngine(store, track, on_event=OutcomeWorker(store).admit)
+    engine = EventEngine(store, track)
     observe(engine)
     original = engine.history.events()
     saved = store.snapshot()
@@ -94,7 +86,7 @@ def test_activation_change_applies_to_next_observation_without_erasing_existing_
         e["detector_id"] == "composite" for e in engine.history.events() if e["market_type"] == "linear"
     )
     assert all(engine.history.get(f"event:{e['event_id']}:0000000001") == e for e in original)
-    assert len(engine.history.items("outcome-job:")) == 8
+    assert not engine.history.items("outcome-job:")
     saved = store.snapshot()
     store.update(saved.revision, saved.settings.changed(active_detectors=()))
     before = (engine.history.events(), engine.history.items("outcome-job:"))

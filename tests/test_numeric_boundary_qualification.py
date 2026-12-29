@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts import qualify_numeric_boundary as boundary
+from . import legacy_numeric_fixture as boundary
 
 
 def test_small_complete_geometry_uses_current_guards_and_cold_reader(tmp_path: Path) -> None:

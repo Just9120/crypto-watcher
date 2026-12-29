@@ -13,8 +13,8 @@ from cryptowatcher.record_blocks import KINDS, Coordinate
 from cryptowatcher.sources import Sources
 from cryptowatcher.storage import StateError, Store, encode
 from tests.catalogue_fixture import move_events
+from tests.legacy_market import MINUTE, NOW, future, observe
 from tests.test_bounded_storage import bounded
-from tests.test_outcomes import MINUTE, NOW, future, observe
 
 
 def fragmented(store):

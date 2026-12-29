@@ -12,29 +12,28 @@ import apsw
 from .compressed_validation import (
     QualificationError,
 )
-from .config import OwnerSettings
-from .storage import encode
+from .config import validated_owner_settings
+from .storage import encode, legacy_source_sha256
 
 
 def source_facts(database: apsw.Connection, owner: int) -> dict[str, Any]:
     row = database.execute("SELECT owner_id,revision,settings_json FROM owner_settings").fetchone()
     if row is None or row[0] != owner:
         raise QualificationError("VALIDATED_OWNER_MISMATCH")
-    imported = database.execute("SELECT source_sha256 FROM legacy_import").fetchone()
     preference = database.execute(
         "SELECT enabled FROM delivery_preferences WHERE chat_id=?", (owner,)
     ).fetchone()
     version = database.execute("PRAGMA user_version").fetchone()
     if version is None or version[0] not in (1, 2):
         raise QualificationError("UNKNOWN_VALIDATED_SCHEMA")
-    settings = OwnerSettings.from_payload(json.loads(row[2]))
+    settings = validated_owner_settings(json.loads(row[2]), version[0])
     return {
         "status": "integrity_ok",
         "schema": version[0],
         "owner_id": owner,
         "configuration_revision": row[1],
         "settings_sha256": hashlib.sha256(encode(settings.payload()).encode()).hexdigest(),
-        "legacy_sha256": imported[0] if imported else None,
+        "legacy_sha256": legacy_source_sha256(database),
         "alerts_enabled": bool(preference and preference[0]),
         "validation_mode": "FRAMED_DISK",
     }
