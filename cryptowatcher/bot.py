@@ -695,7 +695,11 @@ class Controller:
         await self.delivery.send_due(context.bot, now_ms, clock=self.market.server_now)
         self.digest.schedule(self.market.server_now())
         await self.digest.send_due(context.bot, self.market.server_now())
-        self.market.expire_retired_sources(self.market.server_now())
+        now_ms = self.market.server_now()
+        self.market.expire_retired_sources(now_ms)
+        self.engine.expire_retired_state(
+            self.market.instruments, self.market.metadata_at.keys() - self.market.market_errors.keys(), now_ms
+        )
 
     async def enrichment_job(self, context: ContextTypes.DEFAULT_TYPE) -> None:
         if self.enrichment is None or not isinstance(self.market, BybitRadar):

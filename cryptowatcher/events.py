@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import uuid
+from collections.abc import Collection
 from contextlib import nullcontext
 from functools import cached_property
 from itertools import islice
@@ -18,6 +19,7 @@ from .detector_config import FAMILIES, effective_parameters
 from .detectors import FORMULAS, UNITS, VERSIONS, Detection, DetectorUnavailable, evaluate, freshness
 from .history_codec import Codec
 from .priority_ack import admit as admit_priority_ack
+from .runtime_rows import upper
 from .sources import Candle
 from .storage import RUNTIME_UPSERT, StateError, Store, encode
 
@@ -565,6 +567,8 @@ class EventEngine:
             raise ValueError("Invalid detector source revision")
         self.store = store
         self.history = History(store)
+        self._retired_state_group = 0
+        self._retired_state_cursor = ""
         self.detector = detector
         self.source_revision = source_revision
         self.watchlist_priority = watchlist_priority
@@ -620,6 +624,40 @@ class EventEngine:
                 if runtime.get("non_signal_bars", 0) < 2:
                     runtime["blocked"] = True
                     self.history.put(condition, runtime)
+
+    def expire_retired_state(
+        self, instruments: Collection[str], discovered: Collection[str], now_ms: int
+    ) -> None:
+        """Visit one symbol in one indexed namespace after delivery, including rows predating restart."""
+        if not self.store.personal_radar or not discovered:
+            return
+        groups = ("condition:", "diagnostic:", "context-diagnostic:")
+        prefix = PREFIX + groups[self._retired_state_group]
+        row = self.store.db.execute(
+            "SELECT key FROM runtime WHERE key>=? AND key<? ORDER BY key LIMIT 1",
+            (self._retired_state_cursor or prefix, upper(prefix)),
+        ).fetchone()
+        if row is None:
+            self._retired_state_group = (self._retired_state_group + 1) % len(groups)
+            self._retired_state_cursor = ""
+            return
+        key = row[0]
+        parts = key[len(prefix) :].split("/", 2)
+        if len(parts) != 3:
+            self._retired_state_cursor = key + "\x00"
+            return
+        market, symbol, _ = parts
+        start = f"{prefix}{market}/{symbol}/"
+        # The successor of the trailing slash excludes all keys for this exact instrument.
+        end = start[:-1] + "0"
+        if market in discovered and f"{market}/{symbol}" not in instruments:
+            with self.store.db:
+                self.store.db.execute(
+                    "DELETE FROM runtime WHERE key>=? AND key<? AND "
+                    "coalesce(json_extract(payload_json,'$.last_ms'),json_extract(payload_json,'$.at_ms'))<?",
+                    (start, end, now_ms - 3_600_000),
+                )
+        self._retired_state_cursor = end
 
     def tick(self, now_ms: int) -> None:
         with self.store.db:

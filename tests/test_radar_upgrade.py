@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from cryptowatcher import priority_ack
+from cryptowatcher.config import OwnerSettings
 from cryptowatcher.digest import Digest
 from cryptowatcher.events import EventEngine, History
 from cryptowatcher.radar_upgrade import upgrade
@@ -222,3 +223,33 @@ def test_working_state_scans_without_archive_reader(tmp_path, monkeypatch):
         assert list(store.scan_runtime("test:", 0)) == []
         with pytest.raises(ValueError):
             list(store.scan_runtime("test:", -1))
+
+
+def test_retired_detector_state_expires_only_after_market_discovery_and_movement_lifetime(tmp_path):
+    with closing(Store(tmp_path / "radar.sqlite", 100001, personal_radar=True)) as store:
+        store.initialize(OwnerSettings())
+        history = History(store)
+        families = {
+            "condition:": (":price:UP", "last_ms"),
+            "diagnostic:": (":price", "at_ms"),
+            "context-diagnostic:": ("", "at_ms"),
+        }
+        active, absent, recent, unavailable = (
+            "spot/OLDUSDT2",
+            "spot/OLDUSDT",
+            "spot/HOTUSDT",
+            "linear/OLDUSDT",
+        )
+        with store.db:
+            for prefix, (suffix, field) in families.items():
+                for instrument in (active, absent, recent, unavailable):
+                    history.put(
+                        f"{prefix}{instrument}/5m{suffix}", {field: NOW if instrument == recent else 10}
+                    )
+        engine = EventEngine(store)
+        for _ in range(30):
+            engine.expire_retired_state({active}, {"spot"}, NOW)
+        for prefix, (suffix, _) in families.items():
+            assert history.get(f"{prefix}{absent}/5m{suffix}") is None
+            for kept in (active, recent, unavailable):
+                assert history.get(f"{prefix}{kept}/5m{suffix}") is not None
