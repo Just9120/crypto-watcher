@@ -1,4 +1,6 @@
 import gzip
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -6,7 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from cryptowatcher.config import Infrastructure, OwnerSettings
-from cryptowatcher.storage import Store
+from cryptowatcher.storage import Store, create_schema
 
 
 @pytest.fixture
@@ -28,6 +30,16 @@ def store(infrastructure: Infrastructure):
     instance.initialize(OwnerSettings())
     yield instance
     instance.close()
+
+
+@pytest.fixture
+def legacy_private_store(infrastructure):
+    # Schema 1 before the radar tables, as expected by the historical delivery probe.
+    with closing(sqlite3.connect(infrastructure.database)) as connection:
+        create_schema(connection)
+    with closing(Store(infrastructure.database, infrastructure.owner_id)) as instance:
+        instance.initialize(OwnerSettings())
+        yield instance
 
 
 @pytest.fixture

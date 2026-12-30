@@ -483,7 +483,8 @@ def _advance(db: sqlite3.Connection, state: dict[str, Any], batch: int, deadline
 
     visited = 0
     detail_days = db.execute(
-        "SELECT json_extract(settings_json,'$.detail_retention_days') FROM owner_settings LIMIT 1"
+        "SELECT CASE WHEN json_type(settings_json,'$.detail_retention_days') IS NULL THEN 30 "
+        "ELSE json_extract(settings_json,'$.detail_retention_days') END FROM owner_settings LIMIT 1"
     ).fetchone()[0]
     if type(detail_days) is not int or detail_days < 0:
         raise StateError("Invalid archive frame retention setting")

@@ -303,7 +303,7 @@ def verify_private(database: Path, recovery: Path, owner: int) -> dict[str, Any]
     with closing(Store(database, owner, readonly=True)) as store:
         actual = private_state(store)
         generation = store.get_runtime("history_generation", {})
-        if generation.get("model") == LIGHT_POLICY:
+        if generation.get("reason") == "OWNER_AUTHORIZED_LIGHT_RADAR_TRANSITION_20261030":
             expected, _ = light_private(expected)
     for value in (expected, actual):
         pref = value["preferences"][PREFERENCES[0]]

@@ -656,6 +656,7 @@ async def test_discovery_keeps_public_context_without_duplicate_classification_r
     key = instrument.key
     rejected = "spot/OLDUSDT"
     discovery = AsyncMock(side_effect=[({key: instrument}, {rejected: "ineligible"}), ({}, {})])
+    radar.metadata_at.clear()
     monkeypatch.setattr(ingestion, "discover", discovery)
     monkeypatch.setattr(radar, "refresh_tickers", AsyncMock())
     monkeypatch.setattr(radar, "reconcile", AsyncMock())

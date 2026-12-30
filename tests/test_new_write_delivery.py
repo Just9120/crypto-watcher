@@ -25,29 +25,33 @@ def seed(store):
         history.put("history:1800000000000000:one", {"event_id": "one"})
 
 
-def test_bounded_probe_preserves_source_and_restores_configuration(store, tmp_path):
-    seed(store)
-    before = list(store.db.execute("SELECT key,payload_json FROM runtime ORDER BY key"))
+def test_bounded_probe_preserves_source_and_restores_configuration(legacy_private_store, tmp_path):
+    seed(legacy_private_store)
+    before = list(legacy_private_store.db.execute("SELECT key,payload_json FROM runtime ORDER BY key"))
     destination = tmp_path / "settings.json"
-    result = probe(store.path, tmp_path, destination=destination)
+    result = probe(legacy_private_store.path, tmp_path, destination=destination)
     assert result["fixture_write_restart"] == "PASS"
     assert result["source_readonly"] is True
     assert result["full_history_backup"] == "FULL_HISTORY_BACKUP_NOT_RUN_OWNER_EXCEPTION"
-    assert json.loads(destination.read_text())["tables"]["owner_settings"][0][0] == store.owner_id
-    assert list(store.db.execute("SELECT key,payload_json FROM runtime ORDER BY key")) == before
+    assert (
+        json.loads(destination.read_text())["tables"]["owner_settings"][0][0] == legacy_private_store.owner_id
+    )
+    assert (
+        list(legacy_private_store.db.execute("SELECT key,payload_json FROM runtime ORDER BY key")) == before
+    )
     with pytest.raises(StateError, match="destination"):
-        probe(store.path, tmp_path, destination=destination)
+        probe(legacy_private_store.path, tmp_path, destination=destination)
 
 
-def test_post_probe_rejects_full_head_after_switch_and_accepts_compact(store, tmp_path):
-    seed(store)
+def test_post_probe_rejects_full_head_after_switch_and_accepts_compact(legacy_private_store, tmp_path):
+    seed(legacy_private_store)
     with pytest.raises(StateError, match="duplicates"):
-        probe(store.path, tmp_path, after_ms=1)
-    history = History(store)
+        probe(legacy_private_store.path, tmp_path, after_ms=1)
+    history = History(legacy_private_store)
     value = large_record("event", revision=2)
-    with store.db:
+    with legacy_private_store.db:
         history.version("event", value)
-    result = probe(store.path, tmp_path, after_ms=1)
+    result = probe(legacy_private_store.path, tmp_path, after_ms=1)
     assert result["new_write_status"] == "PASS" and result["recent_compact_events"] == 1
 
 
