@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
@@ -178,13 +179,15 @@ def _require_unused_path(destination: Path) -> None:
 
 def upgrade(source_path: Path, destination: Path, owner_id: int, *, now_ms: int | None = None) -> None:
     """Publish only a verified, closed database. The source and existing destinations are preserved."""
+    with RuntimeLease(source_path):
+        _prepare(source_path, destination, owner_id, now_ms)
+
+
+def _prepare(source_path: Path, destination: Path, owner_id: int, now_ms: int | None) -> None:
     _require_unused_path(destination)
     if not source_path.is_file():
         raise StateError("Source database missing")
-    with (
-        RuntimeLease(source_path),
-        TemporaryDirectory(dir=destination.parent, prefix=".radar-upgrade-") as directory,
-    ):
+    with TemporaryDirectory(dir=destination.parent, prefix=".radar-upgrade-") as directory:
         staged = Path(directory) / "radar.sqlite3"
         with (
             closing(Store(source_path, owner_id, readonly=True)) as source,
@@ -208,10 +211,59 @@ def upgrade(source_path: Path, destination: Path, owner_id: int, *, now_ms: int 
             os.link(staged, destination)
 
 
+def activate(
+    source: Path, prepared: Path, rollback: Path, owner_id: int, *, now_ms: int | None = None
+) -> None:
+    """Operator-only cutover with a retained old inode and no gap at the Compose path."""
+    if len({source, prepared, rollback}) != 3 or not source.parent == prepared.parent == rollback.parent:
+        raise StateError("Cutover files must be distinct siblings")
+    if source.is_symlink() or not source.is_file():
+        raise StateError("Expected a regular source database")
+    _require_unused_path(rollback)
+    with RuntimeLease(source), RuntimeLease(prepared):
+        _prepare(source, prepared, owner_id, now_ms)
+        with closing(Store(source, owner_id, readonly=True)) as old:
+            snapshot = old.snapshot()
+            if old.has_radar_cards:
+                raise StateError("Source already uses personal radar storage")
+            identity = legacy_source_sha256(old.db)
+        with closing(Store(prepared, owner_id, readonly=True, personal_radar=True)) as new:
+            verified = new.snapshot()
+            if (
+                verified.revision != snapshot.revision
+                or verified.settings != OwnerSettings.from_stored(snapshot.settings.payload())
+                or legacy_source_sha256(new.db) != identity
+                or new.db.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
+                or new.db.execute("PRAGMA foreign_key_check").fetchone() is not None
+            ):
+                raise StateError("Prepared database differs from the verified owner configuration")
+        for path in (source, prepared):
+            with closing(sqlite3.connect(path, timeout=1)) as database:
+                if database.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] != 0:
+                    raise StateError("Database still has an active reader or writer")
+            if any(os.path.lexists(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal")):
+                raise StateError("Database journals still present")
+        os.link(source, rollback)
+        if os.name == "posix":
+            directory = os.open(source.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+                os.replace(prepared, source)
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        else:
+            os.replace(prepared, source)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--destination", type=Path, required=True)
     parser.add_argument("--owner-id", type=int, required=True)
+    parser.add_argument("--activate-with-rollback", type=Path)
     args = parser.parse_args()
-    upgrade(args.source, args.destination, args.owner_id)
+    if args.activate_with_rollback:
+        activate(args.source, args.destination, args.activate_with_rollback, args.owner_id)
+    else:
+        upgrade(args.source, args.destination, args.owner_id)

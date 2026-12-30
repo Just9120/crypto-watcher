@@ -321,3 +321,23 @@ def test_upgrade_refuses_to_publish_dangling_expiry(legacy_radar_database, tmp_p
         upgrade(legacy_radar_database, destination, 100001, now_ms=NOW)
     assert not destination.exists()
     assert legacy_radar_database.read_bytes() == original
+
+
+def test_first_cutover_preserves_old_database_and_validates_working_path(legacy_settled_database, tmp_path):
+    from cryptowatcher.radar_upgrade import activate
+
+    source = legacy_settled_database
+    ready = tmp_path / "candidate.sqlite"
+    rollback = tmp_path / "rollback.sqlite"
+    with closing(Store(source, 100001, readonly=True)) as old:
+        revision = old.snapshot().revision
+    rollback.touch()
+    with pytest.raises(FileExistsError):
+        activate(source, ready, rollback, 100001, now_ms=NOW)
+    rollback.unlink()
+    activate(source, ready, rollback, 100001, now_ms=NOW)
+    assert not ready.exists()
+    with closing(Store(source, 100001, readonly=True, personal_radar=True)) as current:
+        assert current.has_radar_cards and current.snapshot().revision == revision
+    with closing(Store(rollback, 100001, readonly=True)) as old:
+        assert old.bounded and not old.has_radar_cards and old.snapshot().revision == revision
