@@ -110,10 +110,10 @@ def test_full_sqlite_apsw_and_disk_check_share_bounded_checksum_and_preserve_eve
     assert hashlib.sha256(path.read_bytes()).digest() == before
 
 
-def test_reader_opened_before_mask_schema_can_read_and_check_after_writer_commit(store):
-    with closing(Store(store.path, store.owner_id, readonly=True)) as earlier:
-        with store.db:
-            create_probe(store.db)
+def test_reader_opened_before_mask_schema_can_read_and_check_after_writer_commit(legacy_private_store):
+    with closing(Store(legacy_private_store.path, legacy_private_store.owner_id, readonly=True)) as earlier:
+        with legacy_private_store.db:
+            create_probe(legacy_private_store.db)
         row = earlier.db.execute(
             "SELECT cw_owner_digest(parent,packet,slots)=checksum FROM owner_probe"
         ).fetchone()

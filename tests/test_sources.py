@@ -2,10 +2,51 @@ import pytest
 
 from cryptowatcher.events import History
 from cryptowatcher.market import MarketError
+from cryptowatcher.source_context import CONTEXT_PREFIX, CONTEXT_WINDOW_MS, at, expire_retired_context, save
 from cryptowatcher.sources import WINDOW_SIZE, Candle, Sources
 from cryptowatcher.storage import Store
 
 STEP = 60_000
+
+
+def test_retired_context_requires_completed_discovery_and_preserves_recent_snapshots(store):
+    now = 3 * CONTEXT_WINDOW_MS
+    active, retired, undiscovered = "spot/ACTIVE", "spot/OLD", "linear/UNKNOWN"
+    with store.db:
+        for instrument in (active, retired, undiscovered):
+            save(store, "ticker", instrument, {"available_at_ms": 1})
+        save(store, "ticker", retired, {"available_at_ms": now})
+    cursor = CONTEXT_PREFIX
+    for _ in range(4):
+        cursor = expire_retired_context(store, cursor, {active}, {"spot"}, now)
+    assert at(store, "ticker", retired, now - 1) is None
+    assert at(store, "ticker", retired, now) == {"available_at_ms": now}
+    for instrument in (active, undiscovered):
+        assert at(store, "ticker", instrument, now) == {"available_at_ms": 1}
+
+
+def test_retired_windows_expire_after_restart_without_disturbing_subscriptions_or_recent_history(store):
+    writer = Sources(store)
+    stale = "spot/AUSDT/1m"
+    active = "spot/BUSDT/1m"
+    recent = "spot/CUSDT/1m"
+    for stream in (stale, active, recent):
+        writer.put(stream, [candle(1), candle(2)])
+    now = (WINDOW_SIZE + 5) * STEP
+    writer.put(recent, [candle(WINDOW_SIZE + 3)])
+    # The new process has no in-memory list of streams retired before the restart.
+    reopened = Sources(store)
+    for _ in range(4):
+        reopened.expire_retired_window({active}, now)
+    check = Sources(store)
+    for stream in (stale, active, recent):
+        check.load(stream)
+    assert not check.windows[stale]
+    assert check.windows[active] == writer.windows[active]
+    assert check.windows[recent] == writer.windows[recent]
+    # A new subscription can bootstrap even after its earlier window expired.
+    check.put(stale, [candle(WINDOW_SIZE + 5)])
+    assert len(check.windows[stale]) == 1
 
 
 @pytest.mark.parametrize("normalized", [False, True])
@@ -121,15 +162,18 @@ def test_duplicate_out_of_order_gap_conflict_and_recovery(store):
     assert not sources.blocked and not sources.live
 
 
-def test_bounded_memory_keeps_persisted_history(store):
+def test_persisted_candles_match_bounded_calculation_window(store):
     sources = Sources(store)
     stream = "linear/BTCUSDT/1m"
     sources.put(stream, [candle(i) for i in range(WINDOW_SIZE + 30)], recovery=True)
     assert len(sources.windows[stream]) == WINDOW_SIZE
     assert (
         store.db.execute("SELECT COUNT(*) FROM runtime WHERE key LIKE 'source:v1:candle:%'").fetchone()[0]
-        == WINDOW_SIZE + 30
+        == WINDOW_SIZE
     )
+    reopened = Sources(store)
+    reopened.load(stream)
+    assert reopened.windows[stream] == sources.windows[stream]
     with pytest.raises(MarketError, match="lookback_exceeds"):
         sources.rows(stream, WINDOW_SIZE + 1)
 
@@ -147,3 +191,22 @@ def test_bounded_memory_keeps_persisted_history(store):
 def test_invalid_sources_rejected(row, now, reason):
     with pytest.raises(MarketError, match=reason):
         Candle.parse(row, "1m", "rest", 0, now)
+
+
+def test_higher_timeframes_require_complete_aligned_bars_and_exclude_future(store):
+    sources = Sources(store)
+    step = 15 * STEP
+
+    def bar(i, close):
+        return Candle.parse(
+            [i * step, 100, 120, 90, close, 1, 100], "15m", "websocket", (i + 1) * step, (i + 1) * step
+        )
+
+    bars = [bar(i, 100 + i) for i in range(4)]
+    result = sources.higher_timeframes("spot/BTCUSDT/15m", bars)
+    assert result["1h"]["change_pct"] == pytest.approx(3)
+    assert result["30m"]["end_ms"] == 4 * step
+    sources.windows["spot/BTCUSDT/15m"] = {b.start: b for b in [*bars[1:], bar(4, 120)]}
+    result = sources.higher_timeframes("spot/BTCUSDT/1m", [candle(63)])
+    assert "1h" not in result
+    assert result["30m"]["close"] == 103

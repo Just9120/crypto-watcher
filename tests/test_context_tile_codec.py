@@ -6,7 +6,7 @@ from cryptowatcher import context_tile_codec as codec
 from cryptowatcher import indexed_frame, numeric_block_codec, owner_slots
 from cryptowatcher.market_storage import DAY
 from cryptowatcher.storage import encode
-from tests.test_outcomes import NOW
+from tests.legacy_market import NOW
 
 BASE = NOW // DAY * DAY + 600000
 

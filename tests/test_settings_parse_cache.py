@@ -88,7 +88,7 @@ def test_settings_share_one_real_byte_budget_and_are_cleared_with_other_pure_val
     assert store.snapshot() == expected
     raw = store.db.execute("SELECT settings_json FROM owner_settings").fetchone()[0]
     with pytest.raises(StateError, match="pure cache"):
-        store.cached_text("immutable-owner-settings", "", raw, lambda: "wrong type")
+        store.cached_text("immutable-owner-settings", str(store.bounded), raw, lambda: "wrong type")
     store.close()
     assert store.reference_cache == {} and store.reference_cache_bytes == 0
 
@@ -109,5 +109,5 @@ def test_oversize_valid_settings_are_parsed_without_retaining_an_extra_pool(stor
     assert store.snapshot().settings == settings
     assert store.snapshot().settings == settings
     assert len(calls) == 2
-    assert ("immutable-owner-settings", "", raw) not in store.reference_cache
+    assert ("immutable-owner-settings", str(store.bounded), raw) not in store.reference_cache
     assert store.reference_cache_bytes <= 1024 * 1024

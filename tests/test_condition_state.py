@@ -7,9 +7,7 @@ from cryptowatcher.config import OwnerSettings
 from cryptowatcher.detectors import DetectorUnavailable, evaluate
 from cryptowatcher.events import PREFIX, EventEngine, History
 from cryptowatcher.expiry_index import hot_binding
-from cryptowatcher.outcomes import OutcomeWorker
 from cryptowatcher.storage import StateError, Store, encode
-from cryptowatcher.storage_lifecycle import BoundedRetention
 from tests.test_bounded_storage import bounded
 from tests.test_events import NOW, window
 
@@ -79,37 +77,6 @@ def test_migration_preserves_logical_reads_order_limits_counts_and_individual_ex
             history.items("condition:", invalid)
 
 
-def test_partial_and_final_retention_neither_shorten_nor_renew_another_member(state):
-    store, history, clock = state
-    with store.db:
-        history.put(UP, value(1))
-    first = clock[0] + store.snapshot().settings.candle_retention_days * DAY
-    clock[0] += 100
-    with store.db, conditions.batch(history, STREAM):
-        history.put(DOWN, value(2))
-    last = clock[0] + store.snapshot().settings.candle_retention_days * DAY
-    clock[0] = first
-    BoundedRetention(store).work(first)
-    assert history.get(UP) is None
-    assert history.get(DOWN) == value(2)
-    assert hot_binding(store.db, PREFIX + GROUP) == (last, "condition-state", None)
-    assert list(group(history)["states"]) == ["price:DOWN"]
-    telemetry = store.get_runtime("market_retention")
-    assert telemetry["condition_members_expired"] == 1
-    assert telemetry["condition_groups_updated"] == 1
-    assert telemetry["removed_services"] == 0
-    clock[0] = last
-    BoundedRetention(store).work(last)
-    assert history.get(DOWN) is None and group(history) is None
-    assert hot_binding(store.db, PREFIX + GROUP) is None
-    telemetry = store.get_runtime("market_retention")
-    assert telemetry["condition_members_expired"] == 1
-    assert telemetry["condition_groups_updated"] == 0
-    assert telemetry["removed_services"] == 1
-    assert store.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-    assert not store.db.execute("PRAGMA foreign_key_check").fetchall()
-
-
 def test_rollback_and_old_reader_preserve_original_legacy_and_group_snapshots(state):
     store, history, _ = state
     with store.db:
@@ -163,30 +130,37 @@ def test_exposed_callbacks_see_prior_writes_and_their_changes_are_not_overwritte
     store, history, _ = state
     checked = []
 
-    def callback(event):
+    def context():
         reader = History(store)
-        if event["detector_id"] == "price":
-            current = reader.get(UP)
-            assert current["last_ms"] == NOW
-            reader.put(UP, {**current, "non_signal_bars": 7})
-            checked.append(True)
+        current = reader.get(UP)
+        assert current["last_ms"] == NOW
+        reader.put(UP, {**current, "non_signal_bars": 7})
+        checked.append(True)
+        return {}, {}
 
-    engine = EventEngine(store, on_event=callback)
-    engine.observe(STREAM, window(), 1e6, 0.01, NOW, live=True)
+    engine = EventEngine(store)
+    engine.observe(STREAM, window(), 1e6, 0.01, NOW, live=True, context_provider=context)
     assert checked and history.get(UP)["non_signal_bars"] == 7
     assert len(engine.history.events()) == 4
 
-    def broken(_):
+    def broken():
         assert History(store).get(UP)["last_ms"] == NOW + 120_000
         raise RuntimeError("callback after publication")
 
-    engine.on_event = broken
-    # A repeated unchanged candle updates liveness without invoking on_event.
-    engine.observe(STREAM, window(NOW + 60_000), 1e6, 0.01, NOW + 60_000, live=True)
+    # A repeated unchanged candle updates liveness without fetching context.
+    engine.observe(STREAM, window(NOW + 60_000), 1e6, 0.01, NOW + 60_000, live=True, context_provider=broken)
     assert len(engine.history.events()) == 4
     before = list(history.scan(""))
     with pytest.raises(RuntimeError, match="callback after publication"):
-        engine.observe(STREAM, window(NOW + 120_000, close=110), 1e6, 0.01, NOW + 120_000, live=True)
+        engine.observe(
+            STREAM,
+            window(NOW + 120_000, close=110),
+            1e6,
+            0.01,
+            NOW + 120_000,
+            live=True,
+            context_provider=broken,
+        )
     assert list(history.scan("")) == before
 
 
@@ -274,20 +248,10 @@ def test_full_legacy_and_grouped_detector_episode_and_consumer_results_match_acr
             raise DetectorUnavailable("controlled family recovery")
         return evaluate(family, *args)
 
-    closed = [[], []]
-    engines = []
     try:
-        for index, current in enumerate((legacy_store, store)):
-            worker = OutcomeWorker(current)
-            engines.append(
-                EventEngine(
-                    current,
-                    detector,
-                    source_revision="a" * 40,
-                    on_event=worker.admit,
-                    on_episode=lambda episode, i=index: closed[i].append(copy.deepcopy(episode)),
-                )
-            )
+        engines = [
+            EventEngine(current, detector, source_revision="a" * 40) for current in (legacy_store, store)
+        ]
         legacy = engines[0].history
         expected_expiry = {}
         original_put = legacy.put
@@ -295,7 +259,7 @@ def test_full_legacy_and_grouped_detector_episode_and_consumer_results_match_acr
         def track_legacy_expiry(key, value):
             if key.startswith("condition:"):
                 expected_expiry[key] = (
-                    legacy_store.clock_ms() + legacy_store.snapshot().settings.candle_retention_days * DAY
+                    legacy_store.clock_ms() + store.archived_settings().candle_retention_days * DAY
                 )
             original_put(key, value)
 
@@ -325,7 +289,15 @@ def test_full_legacy_and_grouped_detector_episode_and_consumer_results_match_acr
         clock[0] += 3_600_000
         for engine in engines:
             engine.tick(clock[0])
-        assert closed[0] == closed[1]
+
+        def movements(current):
+            return list(
+                current.db.execute("SELECT episode_id,state,payload FROM radar_movement ORDER BY episode_id")
+            )
+
+        closed = movements(store)
+        assert closed and all(row[1] == "CLOSED" for row in closed)
+        assert [tuple(row) for row in closed] == [tuple(row) for row in movements(legacy_store)]
         for prefix in (
             "condition:",
             "diagnostic:",
@@ -333,8 +305,6 @@ def test_full_legacy_and_grouped_detector_episode_and_consumer_results_match_acr
             "episode-head:",
             "active:",
             "history:",
-            "outcome-job:",
-            "comparison-job:",
             "outbox:telegram:",
             "pending:telegram:",
         ):

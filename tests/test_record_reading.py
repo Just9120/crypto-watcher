@@ -10,7 +10,6 @@ import pytest
 import zstandard
 
 from cryptowatcher import compact_json
-from cryptowatcher.capacity import prospective_cohorts
 from cryptowatcher.events import PREFIX, History, identity
 from cryptowatcher.market_storage import enable
 from cryptowatcher.record_codec import (
@@ -111,13 +110,13 @@ def test_all_truncated_prefixes_and_incomplete_long_varints_still_fail():
             compact_json.unpack(bytes([tag]) + b"\x80" * 1171, 2000)
 
 
-def test_frozen_cohorts_match_json_roundtrip_across_revisions_and_mixed_formats(store):
+def test_legacy_records_decode_across_revisions_and_mixed_formats(store):
     enable(store.db)
     store.bounded = True
     history = History(store)
     writers = (str, pack, pack_binary_v2, pack_binary)
     with store.db:
-        history.put("outcome-method:1", {"version": "1"})
+        expected = {}
         for i in range(80):
             settings = store.snapshot().settings.payload()
             settings.update(profile=("custom", "normal")[i % 2], outcome_horizons=[5, 15, 30, 60])
@@ -135,21 +134,10 @@ def test_frozen_cohorts_match_json_roundtrip_across_revisions_and_mixed_formats(
                 "direction": ("UP", "DOWN", "NEUTRAL")[i % 3],
                 "strength": i / 7 + 1,
             }
+            key = f"event:{record['event_id']}:{record['revision']:010d}"
+            expected[key] = json.loads(encode(record))
             payload = writers[i % len(writers)](encode(history.codec.pack(record)))
-            store.db.execute(
-                "INSERT INTO runtime(key,payload_json) VALUES(?,?)",
-                (f"{PREFIX}event:{record['event_id']}:{record['revision']:010d}", payload),
-            )
+            store.db.execute("INSERT INTO runtime VALUES(?,?)", (PREFIX + key, payload))
     with closing(Store(store.path, store.owner_id, readonly=True)) as reader:
-        result = prospective_cohorts(reader)
-        with patch("cryptowatcher.capacity.json_payload", side_effect=lambda p: json.loads(sql_payload(p))):
-            reference = prospective_cohorts(reader)
-        assert encode(result) == encode(reference)
-        assert result["state"] == "MEASURED_PROSPECTIVE" and result["event_records"] == 80
-        assert result["facts_if_archived"] == 320
-        assert result["event_revisions"] == {1: 40, 2: 40}
-        assert result["dimension_cardinality"]["detector"] == 5
-        assert result["dimension_cardinality"]["market"] == 2
-        assert result["dimension_cardinality"]["timeframe"] == 4
-        partial = prospective_cohorts(reader, seconds=0)
-        assert partial["state"] == "PARTIAL_BUDGET" and partial["event_records"] == 0
+        assert len(expected) == 80
+        assert dict(History(reader).items("event:")) == expected

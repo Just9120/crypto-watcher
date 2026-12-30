@@ -1,3 +1,6 @@
+import gzip
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -5,7 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from cryptowatcher.config import Infrastructure, OwnerSettings
-from cryptowatcher.storage import Store
+from cryptowatcher.storage import Store, create_schema
 
 
 @pytest.fixture
@@ -27,6 +30,52 @@ def store(infrastructure: Infrastructure):
     instance.initialize(OwnerSettings())
     yield instance
     instance.close()
+
+
+@pytest.fixture
+def legacy_private_store(infrastructure):
+    # Schema 1 before the radar tables, as expected by the historical delivery probe.
+    with closing(sqlite3.connect(infrastructure.database)) as connection:
+        create_schema(connection)
+    with closing(Store(infrastructure.database, infrastructure.owner_id)) as instance:
+        instance.initialize(OwnerSettings())
+        yield instance
+
+
+@pytest.fixture
+def legacy_radar_database(tmp_path):
+    """Schema 2 captured from bfc4c7a with public synthetic candles and test settings."""
+    path = tmp_path / "installed.sqlite"
+    fixture = Path(__file__).with_name("fixtures") / "radar-upgrade-bfc4c7a.sqlite3.gz"
+    path.write_bytes(gzip.decompress(fixture.read_bytes()))
+    return path
+
+
+@pytest.fixture
+def legacy_settled_database(tmp_path):
+    """Disposable copy produced by bfc4c7a after eight horizon jobs were processed."""
+    path = tmp_path / "legacy-settled.sqlite3"
+    fixture = Path(__file__).with_name("fixtures") / "legacy-settled-bfc4c7a.sqlite3.gz"
+    path.write_bytes(gzip.decompress(fixture.read_bytes()))
+    return path
+
+
+@pytest.fixture
+def legacy_settled_store(legacy_settled_database):
+    instance = Store(legacy_settled_database, 100001)
+    try:
+        yield instance
+    finally:
+        instance.close()
+
+
+@pytest.fixture
+def legacy_radar_store(legacy_radar_database):
+    instance = Store(legacy_radar_database, 100001, readonly=True)
+    try:
+        yield instance
+    finally:
+        instance.close()
 
 
 def update(text: str = "/terms", *, owner: bool = True, group: bool = False, callback: str | None = None):

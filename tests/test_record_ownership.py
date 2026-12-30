@@ -10,8 +10,8 @@ from cryptowatcher.events import History
 from cryptowatcher.history_codec import Codec
 from cryptowatcher.record_blocks import Coordinate
 from cryptowatcher.storage import encode
+from tests.legacy_market import NOW, future
 from tests.test_bounded_storage import bounded
-from tests.test_outcomes import NOW, future
 
 DAY = 86400000
 

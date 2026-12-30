@@ -7,8 +7,8 @@ from telegram.error import Forbidden, RetryAfter, TelegramError
 
 from cryptowatcher.digest import Digest, aggregate
 from cryptowatcher.events import History, identity
-from cryptowatcher.outcomes import MINUTE
 from cryptowatcher.storage import Store
+from tests.legacy_market import MINUTE
 
 
 def test_empty_digest_distinguishes_absent_observations_from_zero_return():
@@ -77,6 +77,9 @@ async def test_shared_history_fixed_boundary_and_independent_preferences(store):
     bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=5)))
     await digest.send_due(bot, start + 60 * MINUTE)
     assert bot.send_message.await_count == 1 and store.enabled() is False
+    receipt = digest.history.get("digest-outbox:" + candidate["delivery_id"])
+    assert receipt["attempts"][-1]["message_id"] == 5 and receipt["state"] == "DELIVERED"
+    assert {"text", "snapshot"}.isdisjoint(receipt)
     digest = Digest(store, store.owner_id)
     digest.schedule(start + 60 * MINUTE)
     await digest.send_due(bot, start + 60 * MINUTE)
@@ -122,6 +125,7 @@ async def test_digest_unknown_ack_is_terminal_and_next_period_keeps_its_schedule
         assert digest.history.count("digest-pending:") == 0
         saved = digest.history.get("digest-outbox:" + candidate["delivery_id"])
         assert saved["state"] == "UNKNOWN" and saved["attempts"][-1]["acknowledgement"] == "UNKNOWN"
+        assert {"text", "snapshot"}.isdisjoint(saved)
         assert digest.diagnostics()["last_unknown"]["delivery_id"] == candidate["delivery_id"]
         assert digest.preference()["next_end_ms"] == end + 60 * MINUTE
         digest.schedule(end + 60 * MINUTE - 1)
@@ -247,3 +251,34 @@ def test_unique_episode_counts_do_not_inflate_activity_or_overlapping_groups(tmp
         assert snapshot["activity_metric"] == "UNIQUE_EPISODES"
         rendered = text(snapshot)
         assert "Эпизодов: 2" in rendered and "Группы пересекаются" in rendered
+
+
+def test_manual_digest_without_schedule_and_expiry_of_previous_period(store):
+    start = 1_800_000_000_000
+    records(store, start)
+    digest = Digest(store, store.owner_id)
+    before = store.db.total_changes
+    shown = digest.current(start + 2 * MINUTE)
+    assert "Spot 2, Perpetual 1" in shown and "Watchlist" in shown
+    assert store.db.total_changes == before
+    assert not digest.preference()["enabled"]
+    digest.schedule(start + 3 * 60 * MINUTE)
+    assert store.db.execute("SELECT count(*) FROM radar_digest_signal").fetchone()[0] == 0
+    assert digest.history.count("digest-pending:") == 0
+
+
+def test_completed_delivery_work_expires_while_pending_work_survives(store):
+    digest = Digest(store, store.owner_id)
+    now = 1_800_000_000_000
+    history = History(store)
+    with store.db:
+        history.put("decision:telegram:old", {"revision": 1, "at_ms": now})
+        history.put("outbox:telegram:sent", {"state": "DELIVERED", "completed_ms": now})
+        history.put("digest-outbox:open", {"state": "RETRY", "attempts": []})
+        history.put("digest-pending:open", {"delivery_id": "open"})
+    digest.schedule(now + 3 * 60 * MINUTE)
+    assert history.get("decision:telegram:old") is None
+    assert history.get("outbox:telegram:sent") is None
+    assert history.get("digest-pending:open")["delivery_id"] == "open"
+    assert history.get("digest-outbox:open")["state"] == "RETRY"
+    assert store.db.execute("SELECT count(*) FROM radar_service_expiry").fetchone()[0] == 0

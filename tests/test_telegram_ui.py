@@ -13,7 +13,6 @@ from cryptowatcher.render import menu, settings_keyboard
 from cryptowatcher.storage import Store
 from cryptowatcher.telegram_ui import CUSTOM, INPUT
 from cryptowatcher.telegram_views import (
-    agent_state,
     amount,
     diagnostic_section,
     diagnostic_summary,
@@ -54,7 +53,6 @@ def deck(infrastructure, store):
         "Статистика",
         "Сравнение",
         "Digest",
-        "Trading agent",
         "/start",
         "⚙️ Настройки",
         "Profiles",
@@ -65,7 +63,7 @@ def deck(infrastructure, store):
         "📊 Статус",
         "📡 Радар",
         "🗂 История",
-        "📈 Аналитика",
+        "📋 Дайджест",
         "❔ Помощь",
     ],
 )
@@ -276,7 +274,7 @@ async def test_raw_diagnostic_file_and_summary_are_separate_readonly_paths(deck)
     request = update("Диагностика")
     await deck.handle(request, None)
     shown = request.effective_message.reply_text.call_args.args[0]
-    assert "сводка" in shown and "не равно числу просроченных" in shown
+    assert "сводка" in shown and "База и журналы" in shown
     assert len(request.effective_message.reply_text.call_args_list) == 1
     request = update(callback="ui:diag:file")
     request.effective_message.reply_document = AsyncMock()
@@ -323,7 +321,7 @@ async def test_history_keyset_pages_keep_distinct_events_and_show_observation_ti
     await history_pages(deck)
 
 
-async def test_cold_history_keeps_the_same_keyset_navigation_open_result_and_return(infrastructure, store):
+async def test_cold_history_keeps_the_same_keyset_navigation_open_and_return(infrastructure, store):
     from cryptowatcher.events import EventEngine
     from tests.catalogue_fixture import move_events
     from tests.test_bounded_storage import bounded
@@ -377,26 +375,25 @@ async def history_pages(deck):
         for b in row
         if b.callback_data.startswith("ui:open:")
     )
-    for action in ("open", "result"):
-        request = update(callback=opened.replace("ui:open:", "ui:" + action + ":"))
-        await deck.handle(request, None)
-        markup = request.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
-        returned = next(
-            b.callback_data
-            for row in markup.inline_keyboard
-            for b in row
-            if (b.callback_data or "").startswith("ui:returnhistory:")
-        )
-        request = update(callback=returned)
-        await deck.handle(request, None)
-        markup = request.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
-        actual = {
-            b.callback_data.split(":")[2]
-            for row in markup.inline_keyboard
-            for b in row
-            if b.callback_data.startswith("ui:open:")
-        }
-        assert actual == second
+    request = update(callback=opened)
+    await deck.handle(request, None)
+    markup = request.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+    returned = next(
+        b.callback_data
+        for row in markup.inline_keyboard
+        for b in row
+        if (b.callback_data or "").startswith("ui:returnhistory:")
+    )
+    request = update(callback=returned)
+    await deck.handle(request, None)
+    markup = request.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+    actual = {
+        b.callback_data.split(":")[2]
+        for row in markup.inline_keyboard
+        for b in row
+        if b.callback_data.startswith("ui:open:")
+    }
+    assert actual == second
 
 
 async def test_event_details_distinguish_muted_observation_and_preserve_original_json(deck):
@@ -413,6 +410,14 @@ async def test_event_details_distinguish_muted_observation_and_preserve_original
     await deck.handle(request, None)
     text = "\n".join(call.args[0] for call in request.effective_message.reply_text.call_args_list)
     assert "монета была заглушена" in text and "Event ID" in text and "Цена отсчёта" in text
+    more = update(callback="ui:eventmore:" + event["event_id"])
+    await deck.handle(more, None)
+    markup = more.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+    assert any(
+        b.text == "Карточка сигнала (JSON)" and b.callback_data == "ui:eventfile:" + event["event_id"]
+        for row in markup.inline_keyboard
+        for b in row
+    )
     request = update(callback="ui:eventfile:" + event["event_id"])
     request.effective_message.reply_document = AsyncMock()
     await deck.handle(request, None)
@@ -421,39 +426,18 @@ async def test_event_details_distinguish_muted_observation_and_preserve_original
     assert json.dumps(engine.history.get("event-head:" + event["event_id"]), sort_keys=True) == original
 
 
-def test_diagnostics_distinguish_actual_forecast_optional_and_unknown(deck):
+def test_diagnostics_show_working_files_and_active_queues(deck):
     data = {
-        "at_ms": 1_800_000_000_000,
-        "storage": {
-            "working_bytes": 2_900_000_000,
-            "budget_bytes": 20_000_000_000,
-            "projected_working_bytes": 163_277_943_560,
-            "files": {"database": 2_500_000_000, "wal": 400_000_000, "shm": 0},
-            "indexes": {"state": "STALE"},
-        },
-        "agent_delivery": {"configuration": "UNSET", "enabled": False},
-        "enrichment": {"enabled": False},
-        "outcomes": {"pending": {"state": "PENDING"}, "comparison_pending": 12},
-        "analytics": {"state": "OK", "at_ms": 1_800_000_000_000},
+        "storage": {"working_bytes": 2_900_000, "files": {"database": 2_500_000, "wal": 400_000, "shm": 0}},
+        "radar": {"telegram_pending": 3},
+        "digest": {"pending": 0},
+        "ingestion": {"recovery_pending": 2},
     }
-    text = diagnostic_summary(data)
-    assert "2.9 ГБ / 20 ГБ" in text and "163.28 ГБ" in text and "не подключена" in text
-    missing_budget = {**data, "storage": {k: v for k, v in data["storage"].items() if k != "budget_bytes"}}
-    assert "2.9 ГБ / 35 ГБ" in diagnostic_summary(missing_budget)
-    current_limits = {
-        **data,
-        "storage": {**data["storage"], "target_bytes": 25_000_000_000, "budget_bytes": 30_000_000_000},
-    }
-    storage_text = diagnostic_section(current_limits, "storage")
-    assert "Желаемый объём: 25 ГБ" in storage_text and "Допустимый предел: 30 ГБ" in storage_text
-    assert "устарел" in text and "не текущий размер" in text
+    assert "2.9 МБ" in diagnostic_summary(data)
+    assert "Журнал WAL: 0.4 МБ" in diagnostic_section(data, "storage")
     queues = diagnostic_section(data, "queues")
-    assert (
-        "Результаты событий ожидают: неизвестно" in queues
-        and "Просрочено" in queues
-        and "не измерены" in queues
-    )
-    assert agent_state({"state": "PENDING"}) == "состояние неизвестно"
+    assert "Алертов к отправке: 3" in queues and "Дайджестов к отправке: 0" in queues
+    assert "Потоков в очереди восстановления: 2" in queues
     assert "Контекст деривативов (необязательно): неизвестно" in diagnostic_summary({})
     assert "Дайджест: неизвестно" in diagnostic_summary({})
     snapshot = deck.store.snapshot()
@@ -480,7 +464,7 @@ async def test_inline_panel_edits_are_quiet_and_missing_old_message_falls_back(d
 
 
 async def test_all_visible_readonly_panels_have_working_callbacks_and_bounded_data(deck):
-    roots = ["⚙️ Настройки", "📡 Радар", "📈 Аналитика", "❔ Помощь"]
+    roots = ["⚙️ Настройки", "📡 Радар", "📋 Дайджест", "❔ Помощь"]
     pending = []
     seen = set()
     mutating = (
@@ -491,7 +475,6 @@ async def test_all_visible_readonly_panels_have_working_callbacks_and_bounded_da
         "ui:radar_",
         "ui:alerts:on",
         "ui:alerts:off",
-        "ui:agenttoggle:",
         "ui:cardset:",
         "ui:instedit:",
         "digest:on",
@@ -522,7 +505,7 @@ async def test_all_visible_readonly_panels_have_working_callbacks_and_bounded_da
                         not data
                         or data in seen
                         or data.startswith(mutating)
-                        or data.startswith(("ui:statsfile:", "ui:stats:", "ui:input:", "ui:cancel:"))
+                        or data.startswith(("ui:input:", "ui:cancel:"))
                     ):
                         continue
                     assert len(data.encode()) <= 64
@@ -544,7 +527,7 @@ async def test_all_visible_readonly_panels_have_working_callbacks_and_bounded_da
         "ui:diag:storage",
         "ui:diag:file",
         "ui:commands",
-        "ui:groups:analytics:detector",
+        "ui:field:digest_interval_min",
     } <= seen
 
 
@@ -599,38 +582,6 @@ async def test_watchlist_pages_keep_all_instruments_without_message_flood(deck):
     shown = request.callback_query.edit_message_text.call_args.args[0]
     assert "COIN23USDT" in shown and "21–24 из 24" in shown
     assert deck.store.snapshot().settings.instruments() == names
-
-
-async def test_statistics_frozen_snapshot_and_download_keep_exact_completed_results(deck):
-    from cryptowatcher.outcomes import MINUTE
-    from cryptowatcher.sources import Sources
-
-    from .test_outcomes import NOW, future, observe
-
-    observe(deck.store, deck.outcomes)
-    Sources(deck.store).put("spot/BTCUSDT/1m", future())
-    deck.outcomes.work(NOW + 60 * MINUTE)
-    before = deck.store.snapshot()
-    request = update("/analytics detector")
-    await deck.handle(request, None)
-    frozen = json.dumps(deck.ui.statistics["data"], sort_keys=True)
-    data = json.loads(frozen)
-    assert data["cohorts"] and any(row["sample_size"] for row in data["cohorts"])
-    shown = "\n".join(c.args[0] for c in request.effective_message.reply_text.call_args_list)
-    assert "Уникальных эпизодов:" in shown and "срок, мин:" in shown and "Это не доходность" in shown
-    assert "Сравнимых периодов без сигнала" not in shown
-    token = deck.ui.statistics["token"]
-    observe(deck.store, deck.outcomes, now=NOW + MINUTE)
-    request = update(callback="ui:statsfile:" + token)
-    request.effective_message.reply_document = AsyncMock()
-    await deck.handle(request, None)
-    downloaded = json.loads(request.effective_message.reply_document.call_args.kwargs["document"].getvalue())
-    assert json.dumps(downloaded, sort_keys=True) == frozen
-    assert deck.store.snapshot() == before
-    deck.ui.statistics["at"] -= 301
-    expired = update(callback="ui:stats:" + token + ":0")
-    await deck.handle(expired, None)
-    assert "устарел" in expired.effective_message.reply_text.call_args.args[0]
 
 
 async def test_mutes_pages_expose_all_saved_instruments_and_explicit_unmute(deck):
@@ -734,7 +685,7 @@ def test_combined_alert_explains_fresh_breakout_and_invalidation(
         "timeframe": "5m",
         "direction": direction,
         "metrics": {"range_high": 100, "range_low": 90, "breakout_buffer": 1, "breakout_distance": 2},
-        "source_inputs": [{"end": NOW, "close": close}],
+        "candle_close": close,
     }
     shown = notification_text(event, {**delivery, "fresh_events": [event, breakout]}, NOW)
     assert f"Сценарий для {side} · 5m" in shown
@@ -745,7 +696,7 @@ def test_combined_alert_explains_fresh_breakout_and_invalidation(
     assert "Сценарий для" not in notification_text(event, delivery, NOW)
     stale = {**breakout, "fresh_until_ms": NOW - 1}
     assert "Сценарий для" not in notification_text(event, {**delivery, "fresh_events": [event, stale]}, NOW)
-    unresolved = {**breakout, "source_inputs": [{"end": NOW, "close": trigger}]}
+    unresolved = {**breakout, "candle_close": trigger}
     assert "Сценарий для" not in notification_text(
         event, {**delivery, "fresh_events": [event, unresolved]}, NOW
     )
@@ -802,9 +753,5 @@ async def test_legacy_recompare_is_readonly_navigation_without_hidden_research(d
     request = update(callback=request_data) if request_data.startswith("recompare:") else update(request_data)
     before = list(deck.store.db.iterdump())
     await deck.handle(request, None)
-    reply = request.effective_message.reply_text.call_args
-    assert "N20 больше не запускаются" in reply.args[0]
-    assert any(
-        b.callback_data == "ui:analytics" for row in reply.kwargs["reply_markup"].inline_keyboard for b in row
-    )
+    request.effective_message.reply_text.assert_not_called()
     assert list(deck.store.db.iterdump()) == before

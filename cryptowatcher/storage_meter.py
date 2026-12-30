@@ -22,6 +22,16 @@ QUALITY_CATEGORIES = frozenset(
 SAMPLE_FORMAT = 13
 
 
+EPISODE_MODEL_VERSION = "EPISODE_SQLITE_V1"
+# Rounded above isolated 512-episode, 1/4/20-membership all-table/page results.
+# Full unshared provenance per origin/member; actual production reuse is not
+# assumed. These are explicit model coefficients, not a mathematical bound.
+EPISODE_RESULT_PHYSICAL = 2048
+EPISODE_MEMBER_PHYSICAL = 2048
+EPISODE_RESULT_LOGICAL = 1024
+EPISODE_MEMBER_LOGICAL = 1536
+
+
 def install_source_usage(db: Any) -> None:
     # Constant two-row ledger, no source scan or per-source index. Existing
     # databases start observation here; an explicit fresh transition starts at0.
@@ -106,7 +116,7 @@ def report(store: Store, now_ms: int | None = None) -> dict[str, Any]:
         r[0]: {"records": r[1], "logical_bytes": r[2], "inserted_bytes": r[3], "deleted_bytes": r[4]}
         for r in store.db.execute("SELECT * FROM market_counts")
     }
-    settings = store.snapshot().settings
+    settings = store.archived_settings()
     from hashlib import sha256
 
     from .storage import encode
@@ -148,10 +158,9 @@ def report(store: Store, now_ms: int | None = None) -> dict[str, Any]:
         if frequency_base and frequency_elapsed > 0
         else None
     )
-    from .episode_pool import SELECTION_COUNTER
     from .events import PREFIX
 
-    selected_total = store.get_runtime(PREFIX + SELECTION_COUNTER, 0)
+    selected_total = store.get_runtime(PREFIX + "episode-selected-counter", 0)
     horizons_total = store.get_runtime("analytics_progress:outcome", {}).get("admitted_total", 0)
     selection_base = next(
         (s for s in same_scope if "selected_episode_total" in s and "admitted_horizons_total" in s),
@@ -296,14 +305,6 @@ def report(store: Store, now_ms: int | None = None) -> dict[str, Any]:
     # distinct meaningful events conservatively bound archived memberships.
     # Prequalified exact-writer coefficients include every summary index and
     # full unshared provenance; runtime never builds a synthetic population.
-    from .storage_model import (
-        EPISODE_MEMBER_LOGICAL,
-        EPISODE_MEMBER_PHYSICAL,
-        EPISODE_MODEL_VERSION,
-        EPISODE_RESULT_LOGICAL,
-        EPISODE_RESULT_PHYSICAL,
-    )
-
     quality_flow = sum(
         item["projected_logical_bytes"] or 0 for item in forecast if item["category"] in QUALITY_CATEGORIES
     )
@@ -699,28 +700,6 @@ def sample(store: Store, now_ms: int) -> None:
 
 
 def measure_indexes(store: Store, seconds: float = 0.25) -> dict[str, Any]:
-    import sqlite3
+    from .diagnostics import measure_indexes as measure
 
-    deadline = time.monotonic() + seconds
-    store.db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-    try:
-        rows = store.db.execute("SELECT name,pgsize FROM dbstat WHERE aggregate=TRUE").fetchall()
-        schema = {r[0]: r[1] for r in store.db.execute("SELECT name,type FROM sqlite_master")}
-        return {
-            "state": "PASS",
-            "at_ms": int(time.time() * 1000),
-            "kind": "MEASURED_BOUNDED_DBSTAT_SNAPSHOT",
-            "tables": {r[0]: r[1] for r in rows if schema.get(r[0]) != "index"},
-            "indexes": {r[0]: r[1] for r in rows if schema.get(r[0]) == "index"},
-            "total_index_bytes": sum(r[1] for r in rows if schema.get(r[0]) == "index"),
-            "limitations": [
-                "Snapshot sizes; do not imply later unchanged indexes",
-                "WITHOUT ROWID primary keys are integrated in table pages",
-            ],
-        }
-    except sqlite3.OperationalError as exc:
-        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_INTERRUPT and "dbstat" not in str(exc):
-            raise
-        return {"state": "UNAVAILABLE", "reason": "BOUNDED_INDEX_MEASUREMENT_BUDGET_OR_DBSTAT_UNAVAILABLE"}
-    finally:
-        store.db.set_progress_handler(None, 0)
+    return measure(store, seconds)

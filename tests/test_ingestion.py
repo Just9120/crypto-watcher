@@ -12,6 +12,7 @@ from cryptowatcher.config import TIMEFRAMES, InstrumentProfile, OwnerSettings
 from cryptowatcher.events import History
 from cryptowatcher.ingestion import BybitRadar, shards, topic
 from cryptowatcher.market import MarketError
+from cryptowatcher.source_context import at
 from cryptowatcher.sources import Candle
 from cryptowatcher.storage import Store
 from cryptowatcher.universe import classify
@@ -392,7 +393,7 @@ async def test_old_frame_outside_memory_window_is_saved_without_empty_observatio
             persisted = read(store.db, stream, old_start, old_start + 60000, cache=store.cached_bytes)
             assert len(persisted) == 1 and persisted[0]["close"] == 106
         else:
-            assert store.get_runtime(Sources.prefix(stream) + f"{old_start:016d}")["close"] == 106
+            assert store.get_runtime(Sources.prefix(stream) + f"{old_start:016d}") is None
         instance.observe_clock(NOW + 60000)
         instance.accept_message("spot", message(), {stream}, received_ms=NOW + 60000)
         instance.on_observation.assert_called_once()
@@ -650,6 +651,23 @@ def test_closed_observation_honors_current_scope_before_subscription_reconcile(r
     radar.on_observation.assert_not_called()
 
 
+async def test_discovery_keeps_public_context_without_duplicate_classification_rows(radar, monkeypatch):
+    instrument, _ = classify("spot", metadata(symbol="BTCUSDT"))
+    key = instrument.key
+    rejected = "spot/OLDUSDT"
+    discovery = AsyncMock(side_effect=[({key: instrument}, {rejected: "ineligible"}), ({}, {})])
+    radar.metadata_at.clear()
+    monkeypatch.setattr(ingestion, "discover", discovery)
+    monkeypatch.setattr(radar, "refresh_tickers", AsyncMock())
+    monkeypatch.setattr(radar, "reconcile", AsyncMock())
+    await radar.refresh(radar.store.snapshot().settings)
+    assert discovery.await_count == 2
+    assert radar.quarantine[rejected] == "ineligible"
+    assert at(radar.store, "instrument", key, radar.server_now())["metadata"] == instrument.metadata
+    assert radar.store.get_runtime(f"source:v1:metadata:{key}") is None
+    assert radar.store.get_runtime(f"source:v1:quarantine:{rejected}") is None
+
+
 async def test_rest_refresh_cannot_restore_scope_from_before_owner_change(radar, monkeypatch):
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -693,24 +711,6 @@ def test_initial_bucket_windows_are_not_starved_by_an_ongoing_one_minute_gap_que
     assert set(seeded) == buckets and len(set(seeded)) == 8
     assert len(radar._pending) == len(radar.streams) - 8
     assert radar.next_recovery()[1][0] == 0
-
-
-def test_short_outcome_range_uses_only_existing_compatible_live_recovery(radar):
-    stream = "spot/BTCUSDT/1m"
-    now = NOW + 200
-    radar.prioritize_outcome_candle(stream, NOW - 5 * 60_000, NOW, now)
-    assert stream not in radar._pending
-
-    radar.request_recovery(stream, priority=20)
-    radar.prioritize_outcome_candle(stream, NOW - 5 * 60_000, NOW, now)
-    assert radar._pending[stream][0] == 20
-
-    radar.request_recovery(stream, priority=10)
-    radar.prioritize_outcome_candle(stream, NOW - 17 * 60_000, NOW, now)
-    radar.prioritize_outcome_candle(stream, NOW - 5 * 60_000, NOW + 60_000, now)
-    assert radar._pending[stream][0] == 10
-    radar.prioritize_outcome_candle(stream, NOW - 5 * 60_000, NOW - 60_000, now)
-    assert radar._pending[stream][0] == -1
 
 
 def test_initial_recovery_workers_do_not_all_claim_the_same_missing_bucket(radar):
@@ -1562,8 +1562,6 @@ async def test_global_signal_promotes_fast_subscription_and_delivers_without_age
         radar.instruments[instrument.key] = instrument
         radar.tickers[instrument.key] = {"turnover24h": "2000000", "lastPrice": "106"}
     controller = Controller(infrastructure, store, radar)
-    assert controller.episode_pool is not None
-    assert not controller.agent.enabled()
     bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=8)))
     context = SimpleNamespace(bot=bot)
     recovery = asyncio.create_task(radar._worker())
@@ -1584,21 +1582,8 @@ async def test_global_signal_promotes_fast_subscription_and_delivers_without_age
         assert "LINKUSDT" in bot.send_message.call_args.args[1]
         assert not controller.history.items("pending:telegram:")
 
-        controller.episode_pool.advance(clock)
-        assert "spot/LINKUSDT" in controller.episode_pool.instruments(), [
-            (event["live"], event["reference_time_ms"], event["market_observation_ms"])
-            for event in controller.history.events()
-        ]
-        obligations = [job for _, job in controller.history.items("outcome-job:")]
-        horizons_by_origin = {}
-        for job in obligations:
-            origin = controller.history.get(f"event:{job['event_id']}:{job['event_revision']:010d}")
-            assert not origin["live"] and origin["reference_time_ms"] == NOW
-            assert job["due_ms"] == NOW + job["horizon_min"] * 60_000
-            horizons_by_origin.setdefault(origin["event_id"], []).append(job["horizon_min"])
-        assert horizons_by_origin and all(
-            sorted(values) == [5, 15, 30, 60] for values in horizons_by_origin.values()
-        )
+        assert not controller.history.items("outcome-job:")
+        clock += 20_000  # Allow the confirmed broad signal into automatic selection.
         await radar.reconcile(settings)
         await wait_condition(lambda: radar.scope_synced() and not radar._pending and not radar._working)
         assert not base_socket.closed
@@ -2013,7 +1998,31 @@ async def test_recovery_rejects_conflicting_duplicate_without_state_mutation(rad
     assert radar.store.db.total_changes == before
 
 
-async def test_long_outage_history_pages_resume_without_historical_live(radar):
+async def test_stale_queued_gap_does_not_fetch_or_publish(radar):
+    stream = "spot/BTCUSDT/1m"
+    radar._history[stream] = {"start": NOW - 3_600_000, "end": NOW - 3_000_001, "state": "PENDING"}
+    radar.on_observation = Mock()
+    radar._get = AsyncMock()
+    await radar.history_page(stream)
+    radar._get.assert_not_awaited()
+    radar.on_observation.assert_not_called()
+    assert stream not in radar._history
+    assert radar.store.get_runtime("source:v1:gap:" + stream)["state"] == "OUTSIDE_WINDOW"
+
+
+async def test_new_radar_fetches_only_its_calculation_window_at_bootstrap(radar):
+    stream = "spot/BTCUSDT/1m"
+    radar.sources.windows[stream] = {}
+    radar._get = AsyncMock(return_value={"time": NOW, "result": {"list": history()}})
+    await radar.backfill(stream)
+    needed = radar._calculation_window_size(radar.store.snapshot().settings, stream)
+    assert needed < ingestion.WINDOW_SIZE
+    assert radar._get.call_args.args[1]["limit"] == needed + 2
+    assert len(radar.sources.windows[stream]) == needed
+    assert stream not in radar.sources.live
+
+
+async def test_long_outage_recovers_current_window_without_historical_live(radar):
     stream = "spot/BTCUSDT/1m"
     old_start = NOW - 1500 * 60_000
     radar.sources.windows[stream] = {
@@ -2024,23 +2033,9 @@ async def test_long_outage_history_pages_resume_without_historical_live(radar):
     radar._get = AsyncMock(return_value={"time": NOW, "result": {"list": history()}})
     await radar.backfill(stream)
     assert len(radar.sources.windows[stream]) == 256
-    assert stream in radar._history and stream not in radar.sources.live
-    gap = radar._history[stream]
-    end = gap["end"]
-    page = [[end + 1 - (i + 1) * 60_000, 100, 101, 99, 100, 1, 100] for i in range(1000)]
-    radar._get.return_value = {"time": NOW, "result": {"list": page}}
-    await radar.history_page(stream)
-    assert radar._history[stream]["end"] == min(row[0] for row in page) - 1
-    cursor = radar.store.get_runtime(f"source:v1:gap:{stream}")
-    assert cursor["state"] == "PENDING" and not radar.sources.live
-    assert len(radar.sources.windows[stream]) == 256
-    end, start = cursor["end"], cursor["start"]
-    page = [[t, 100, 101, 99, 100, 1, 100] for t in range(start, end + 1, 60_000)]
-    radar._get.return_value = {"time": NOW, "result": {"list": page}}
-    await radar.history_page(stream)
     assert stream not in radar._history
-    assert radar.store.get_runtime(f"source:v1:gap:{stream}")["state"] == "COMPLETE"
     assert not radar.sources.live
+    radar._get.assert_awaited_once()
 
 
 async def test_watchlist_effective_thresholds_do_not_rewrite_custom_owner_values(radar):
@@ -2396,7 +2391,7 @@ async def test_persisted_ws_producer_durable_delivery_no_legacy_double_send(
     radar.accept_message("spot", message("1m"), radar.streams)
     events = history_store.events()
     assert {e["detector_id"] for e in events} >= {"price", "turnover", "breakout", "composite"}
-    assert all(e["source_inputs"][-1]["start"] == NOW for e in events)
+    assert all(e["market_observation_ms"] == NOW + 60_000 and e["candle_close"] == 106 for e in events)
     source_row = radar.store.get_runtime(radar.sources.prefix(stream) + f"{NOW:016d}")
     assert source_row["source"] == "websocket"
     before = radar.store.db.total_changes
@@ -2424,7 +2419,9 @@ async def test_rest_bootstrap_history_never_queues_live(radar, infrastructure):
     radar._get = AsyncMock(return_value={"time": NOW, "result": {"list": history()}})
     await radar.backfill("spot/BTCUSDT/1m")
     saved = History(radar.store)
-    assert saved.events() and all(not e["live"] for e in saved.events())
+    assert radar.sources.rows("spot/BTCUSDT/1m", 1)
+    assert not saved.events()
+    assert not radar.store.db.execute("SELECT 1 FROM radar_digest_signal LIMIT 1").fetchone()
     assert not saved.items("pending:") and not saved.items("active:")
     await radar.close()
 
@@ -2473,44 +2470,34 @@ def atomic_source_value(store, stream, start):
 
 
 @pytest.mark.parametrize("radar", ["plain", "normalized", "tiles"], indirect=True)
-@pytest.mark.parametrize("agent_enabled", [False, True])
-def test_live_source_and_all_consumers_commit_once_and_are_invisible_until_commit(
-    radar, infrastructure, monkeypatch, agent_enabled
+def test_live_source_and_signal_commit_once_and_are_invisible_until_commit(
+    radar, infrastructure, monkeypatch
 ):
     monkeypatch.setattr(radar, "server_now", lambda: radar._server_ms)
     controller = Controller(infrastructure, radar.store, radar)
-    if agent_enabled:
-        controller.agent.enable(True)
     stream = "spot/BTCUSDT/1m"
     observer = Store(radar.store.path, radar.store.owner_id, readonly=True)
-    original = controller.engine.on_event
+    original = controller.engine.history.save_signal
     callbacks, statements = [], []
     try:
 
         def inside(event):
+            original(event)
             assert radar.store.db.in_transaction
             assert atomic_source_value(radar.store, stream, NOW)["start"] == NOW
             assert NOW not in radar.sources.windows[stream]
             assert atomic_source_value(observer, stream, NOW) is None
-            assert History(observer).get("event-head:" + event["event_id"]) is None
-            original(event)
-            if agent_enabled:
-                assert History(radar.store).items("agent:intent:")
-            assert radar.store.db.execute("SELECT COUNT(*) FROM episode_pool").fetchone()[0] > 0
-            assert observer.db.execute("SELECT COUNT(*) FROM episode_pool").fetchone()[0] == 0
+            assert not History(observer).get("event-head:" + event["event_id"])
             callbacks.append(event["event_id"])
 
-        controller.engine.on_event = inside
+        monkeypatch.setattr(controller.engine.history, "save_signal", inside)
         radar.store.db.set_trace_callback(statements.append)
         radar.accept_message("spot", message("1m"), radar.streams)
         assert callbacks and statements.count("COMMIT") == 1
         assert all(History(observer).get("event-head:" + event_id) for event_id in callbacks)
         assert atomic_source_value(observer, stream, NOW)["start"] == NOW
         assert radar.sources.windows[stream][NOW].start == NOW
-        assert not radar.store.db.in_transaction
-        assert observer.db.execute("SELECT COUNT(*) FROM episode_pool").fetchone()[0] > 0
-        controller.episode_pool.advance(radar.server_now())
-        assert History(observer).count("outcome-pending:") > 0
+        assert History(observer).items("pending:telegram:")
         before = radar.store.db.total_changes
         radar.accept_message("spot", message("1m"), radar.streams)
         assert radar.store.db.total_changes == before
@@ -2520,37 +2507,24 @@ def test_live_source_and_all_consumers_commit_once_and_are_invisible_until_commi
 
 
 @pytest.mark.parametrize("radar", ["plain", "normalized", "tiles"], indirect=True)
-@pytest.mark.parametrize("agent_enabled", [False, True])
-def test_live_consumer_failure_rolls_back_source_event_and_jobs_before_ram_publication(
-    radar, infrastructure, monkeypatch, agent_enabled
-):
-    monkeypatch.setattr(radar, "server_now", lambda: radar._server_ms)
+def test_live_failure_rolls_back_candle_signal_delivery_and_movement(radar, infrastructure, monkeypatch):
     controller = Controller(infrastructure, radar.store, radar)
-    if agent_enabled:
-        controller.agent.enable(True)
     stream = "spot/BTCUSDT/1m"
-    old_window = dict(radar.sources.windows[stream])
-    old_live, old_blocked = dict(radar.sources.live), dict(radar.sources.blocked)
-    original = controller.engine.on_event
+    previous = dict(radar.sources.windows[stream])
+    original = controller.engine.history.save_movement
 
-    def fail(event):
-        original(event)
-        if agent_enabled:
-            assert History(radar.store).items("agent:intent:")
-        assert radar.store.db.execute("SELECT COUNT(*) FROM episode_pool").fetchone()[0] > 0
-        raise RuntimeError("consumer after intent admission")
+    def fail(movement):
+        original(movement)
+        assert controller.history.events()
+        raise RuntimeError("failure after movement write")
 
-    controller.engine.on_event = fail
-    with pytest.raises(RuntimeError, match="consumer after intent admission"):
+    monkeypatch.setattr(controller.engine.history, "save_movement", fail)
+    with pytest.raises(RuntimeError, match="failure after movement write"):
         radar.accept_message("spot", message("1m"), radar.streams)
-    assert radar.sources.windows[stream] == old_window
-    assert radar.sources.live == old_live and radar.sources.blocked == old_blocked
+    assert radar.sources.windows[stream] == previous
     assert atomic_source_value(radar.store, stream, NOW) is None
-    h = History(radar.store)
-    assert not h.events() and not h.items("outcome-pending:") and not h.items("comparison-pending:")
-    assert not h.items("condition:") and not h.items("episode-head:")
-    assert not h.items("agent:intent:") and not h.items("agent:intent-due:")
-    assert radar.store.db.execute("SELECT COUNT(*) FROM episode_pool").fetchone()[0] == 0
+    assert not controller.history.events() and not controller.history.items("pending:telegram:")
+    assert radar.store.db.execute("SELECT count(*) FROM radar_movement").fetchone()[0] == 0
     assert not radar.store.db.in_transaction and radar._timing_stack == []
 
 

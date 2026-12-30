@@ -78,6 +78,20 @@ def test_archive_integrity_and_stateful_gate(tmp_path, changes):
     assert not (tmp_path / "outside").exists()
 
 
+@pytest.mark.parametrize(
+    "database", [{}, {"schema": 1}, {"schema": 2, "layout": "legacy"}, {"schema": 1, "layout": "legacy"}]
+)
+def test_unprepared_database_stops_personal_radar_switch(database):
+    with pytest.raises(receiver.DeploymentError, match="separate personal radar database"):
+        receiver.require_prepared_radar({"database": database})
+
+
+def test_prepared_radar_bundle_and_layout(tmp_path):
+    path, output = bundle(tmp_path, migration="PERSONAL_RADAR_PREPARED")
+    assert receiver.extract_bundle(path, output)["migration_class"] == "PERSONAL_RADAR_PREPARED"
+    receiver.require_prepared_radar({"database": {"schema": 1, "layout": "personal_radar"}})
+
+
 def test_valid_bundle_and_ssh_identity(tmp_path):
     path, output = bundle(tmp_path)
     assert receiver.extract_bundle(path, output)["database_schema"] == 1

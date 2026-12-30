@@ -13,13 +13,11 @@ from typing import TYPE_CHECKING, Any
 
 from telegram import Update
 
-from .analytics import cohorts
-from .analytics_worker import read_snapshot
 from .config import MAJOR_INSTRUMENTS, TIMEFRAMES, ConfigError, InstrumentProfile, instrument_key
 from .detector_config import FAMILIES, PARAMETERS, effective_parameters
 from .diagnostics import snapshot as diagnostic_snapshot
 from .ingestion import BybitRadar
-from .storage import RevisionConflict, Snapshot
+from .storage import RevisionConflict, Snapshot, read_snapshot
 from .telegram_views import (
     DIRECTION,
     FAMILY,
@@ -27,7 +25,6 @@ from .telegram_views import (
     HELP,
     PROFILE,
     TERMS_SHORT,
-    agent_state,
     amount,
     diagnostic_section,
     diagnostic_summary,
@@ -55,7 +52,6 @@ INSTRUMENT_FIELDS = {
 class ControlDeck:
     def __init__(self, controller: Controller) -> None:
         self.c = controller
-        self.statistics: dict[str, Any] = {}
         self.history_contexts: dict[str, dict[str, Any]] = {}
 
     @staticmethod
@@ -76,12 +72,8 @@ class ControlDeck:
                 return "parameter_group:" + group
         return "settings"
 
-    async def show_event(
-        self, update: Update, event_id: str, token: str = "", *, result: bool = False
-    ) -> None:
-        from .episode_pool import outcome_scope_note
-        from .outcomes import episode_results
-        from .render import event_keyboard, event_text, outcome_text
+    async def show_event(self, update: Update, event_id: str, token: str = "") -> None:
+        from .render import event_keyboard, event_text
 
         try:
             event_id = str(uuid.UUID(event_id))
@@ -98,24 +90,14 @@ class ControlDeck:
                 keyboard([], back="returnhistory:" + token if valid else "history"),
             )
             return
-        if result:
-            origin, horizons, outcomes = episode_results(self.c.history, event)
-            body = (
-                outcome_text(origin, outcomes, horizons)
-                if origin is not None
-                else "Исходные подробности episode уже недоступны в сроке хранения."
-            )
-        else:
-            body = (
-                event_text(event, int(time.time() * 1000))
-                + "\nТип: "
-                + observation_kind(event)
-                + "\nTelegram: "
-                + self.delivery_note(event_id)
-            )
-        await self.c.send(
-            update, body + outcome_scope_note(self.c.history, event), event_keyboard(event, history_token=nav)
+        body = (
+            event_text(event, int(time.time() * 1000))
+            + "\nТип: "
+            + observation_kind(event)
+            + "\nTelegram: "
+            + self.delivery_note(event_id)
         )
+        await self.c.send(update, body, event_keyboard(event, history_token=nav))
 
     def dialog(self, update: Update) -> dict[str, Any]:
         chat = update.effective_chat
@@ -186,7 +168,11 @@ class ControlDeck:
 
     async def data(self) -> dict[str, Any]:
         return await asyncio.to_thread(
-            read_snapshot, self.c.store.path, self.c.store.owner_id, diagnostic_snapshot
+            read_snapshot,
+            self.c.store.path,
+            self.c.store.owner_id,
+            diagnostic_snapshot,
+            personal_radar=self.c.store.personal_radar,
         )
 
     async def document(self, update: Update, value: Any, name: str) -> None:
@@ -278,8 +264,6 @@ class ControlDeck:
                     + "; ".join(f"{tf}: {amount(p['price_' + tf])}%" for tf in TIMEFRAMES)
                 )
                 text += "\nЗаменятся пороги цены всех четырёх TF. Для отдельного TF выберите его параметр."
-            if field == "outcome_horizons":
-                text += "\nМинуты через запятую, например 5,15,30,60. Только для новых событий."
             rows = []
         await self.c.send(
             update, text, keyboard(rows + [[("Отменить ввод", f"ui:cancel:{token}")]], back=None)
@@ -343,12 +327,7 @@ class ControlDeck:
             settings = snapshot.settings.with_instrument_profile(instrument, profile)
         else:
             field = value["field"]
-            if field == "outcome_horizons":
-                parts = text.replace(",", " ").split()
-                if not parts or any(not part.isdecimal() for part in parts):
-                    raise ConfigError("Нужны целые положительные минуты через запятую")
-                settings = snapshot.settings.changed(outcome_horizons=tuple(map(int, parts)))
-            elif field in PARAMETERS:
+            if field in PARAMETERS:
                 settings = snapshot.settings.with_parameter(field, text.replace(",", "."))
             else:
                 settings = snapshot.settings.changed(**{field: text.replace(",", ".")})
@@ -372,22 +351,12 @@ class ControlDeck:
         return pinned, watchlist.grouped((*pinned, *(row.instrument for row in selected)), radar.instruments)
 
     async def history(self, update: Update, cursor: str = "") -> None:
-        from .events import PREFIX
-
         if cursor and not re.fullmatch(r"\d{16}:[0-9a-f-]{36}", cursor):
             raise ConfigError("Некорректная страница истории")
-        start = PREFIX + "history:"
-        upper = start + (cursor or "~")
-        from .catalogue_sql import read_snapshot
-
-        with read_snapshot(self.c.store):
-            rows = list(self.c.store.scan_runtime(start, before=upper, reverse=True, limit=PAGE_SIZE + 1))
-            entries = []
-            for row in rows[:PAGE_SIZE]:
-                binding = row[1]
-                event = self.c.history.get("event-head:" + binding["event_id"])
-                if event:
-                    entries.append(event)
+        stamp, _, identifier = cursor.partition(":")
+        before = (int(stamp), identifier) if cursor else None
+        rows = self.c.history.events(PAGE_SIZE + 1, before=before)
+        entries = rows[:PAGE_SIZE]
         lines = [
             "🗂 История · последние наблюдения" if not cursor else "🗂 История · более ранние наблюдения",
         ]
@@ -427,86 +396,21 @@ class ControlDeck:
             )
         if not entries:
             lines.append("История пока пуста в этом доступном периоде.")
-            lines.append(self.c.history_notice())
         lines.append("Наблюдение не означает отправленное уведомление.")
         controls.append([("Период и доступные данные", "ui:historyinfo")])
         if len(rows) > PAGE_SIZE:
-            controls.append([("Ранее →", "ui:history:" + rows[PAGE_SIZE - 1][0][len(start) :])])
+            controls.append(
+                [
+                    (
+                        "Ранее →",
+                        "ui:history:"
+                        + f"{entries[-1]['market_observation_ms']:016d}:{entries[-1]['event_id']}",
+                    )
+                ]
+            )
         if cursor:
             controls.append([("К последним", "ui:history")])
         await self.c.send(update, "\n".join(filter(None, lines)), keyboard(controls))
-
-    async def analytics_page(self, update: Update, token: str, page: int) -> None:
-        value = self.statistics
-        if value.get("token") != token or time.time() - value.get("at", 0) > 300:
-            raise ConfigError("Снимок статистики устарел. Выберите разрез заново")
-        data = value["data"]
-        rows = data["cohorts"]
-        if page < 0 or page * 5 >= max(len(rows), 1):
-            raise ConfigError("Страница статистики не найдена")
-        labels = {
-            "detector": "детектор",
-            "profile": "профиль",
-            "version": "версия",
-            "market": "рынок",
-            "timeframe": "TF",
-            "direction": "направление",
-            "settings": "настройки",
-            "instrument": "инструмент",
-            "universe": "охват",
-            "strength": "интенсивность",
-            "horizon_min": "срок, мин",
-        }
-        lines = [
-            "Сравнение" if value["command"] == "compare" else "Статистика детекторов",
-            "Снимок: " + when(value["at"] * 1000),
-        ]
-        if data.get("groups_overlap"):
-            lines.append(
-                "Один эпизод учитывается один раз внутри группы. Группы могут пересекаться; их N не складывается."
-            )
-        if data.get("selection_period"):
-            lines.append(
-                "Архивная часть выбирается целыми UTC-днями; доступные подробности — по точному времени."
-            )
-        for row in rows[page * 5 : page * 5 + 5]:
-            group = row["group"]
-            if isinstance(group, dict):
-                description = "; ".join(
-                    f"{labels.get(k, k)}: {FAMILY.get(str(v), PROFILE.get(str(v), str(v)))}"
-                    for k, v in group.items()
-                )
-            else:
-                description = str(group)
-            episode_mode = isinstance(group, dict) and group.get("methodology_version") == "2"
-            unit = "Уникальных эпизодов" if episode_mode else "Наблюдений (прежняя методика)"
-            legacy_comparison = (
-                f"Сравнимых периодов без сигнала: {row['comparator_sample_size']}; среднее {amount(row['comparator_mean'])}%\n"
-                if not episode_mode
-                else ""
-            )
-            lines.append(
-                f"{description}\n{unit}: {row['sample_size']}; среднее {amount(row['mean'])}%; медиана {amount(row['median'])}%\n"
-                + legacy_comparison
-                + f"Шум: {amount(row['noise_min_pct'])}…{amount(row['noise_max_pct'])}%; результатов с порогом шума {row['noise_sample_size']}."
-            )
-        if not rows:
-            lines.append("Для этого разреза завершённых результатов пока нет.")
-        lines.append(
-            f"Неполных результатов: {data['incomplete_outcomes']}. Каждый срок оценивается отдельно. События могут быть зависимы; малое N ограничивает выводы. Это не доходность стратегии."
-        )
-        if data["truncated"]:
-            lines.append("Снимок ограничен первыми 20 группами. Полная выборка доступна через CLI export.")
-        controls = []
-        navigation = []
-        if page:
-            navigation.append(("← Предыдущие", f"ui:stats:{token}:{page - 1}"))
-        if (page + 1) * 5 < len(rows):
-            navigation.append(("Следующие →", f"ui:stats:{token}:{page + 1}"))
-        if navigation:
-            controls.append(navigation)
-        controls.append([("Точные данные снимка", "ui:statsfile:" + token)])
-        await self.c.send(update, "\n\n".join(lines), keyboard(controls, back="analytics_home"))
 
     async def command(self, update: Update, command: str, raw: str) -> bool:
         from .render import (
@@ -546,14 +450,6 @@ class ControlDeck:
             await self.c.send(update, settings_text(snapshot), settings_keyboard(snapshot))
         elif command == "set" and not raw:
             await self.callback(update, ["parameters"])
-        elif command == "horizons" and not raw:
-            await self.c.send(
-                update,
-                "Сроки оценки результата: "
-                + ", ".join(map(str, s.outcome_horizons))
-                + " минут. Изменения применяются только к новым эпизодам.",
-                keyboard([[("Изменить", "ui:field:outcome_horizons")]], back="settings"),
-            )
         elif command == "profile" and not raw:
             await self.command(update, "profiles", "")
         elif command == "status":
@@ -708,7 +604,7 @@ class ControlDeck:
                 f"Активные расчёты: {', '.join(FAMILY[f] for f in s.active_detectors) or 'выключены'}.\n"
                 f"В Telegram разрешены: {selected}.\n"
                 "Кнопки меняют только доставку. Выбор не включает отключённые расчёты; "
-                "история, дайджест и агент имеют отдельные правила.",
+                "дайджест включается отдельно.",
                 detectors_keyboard(snapshot),
             )
         elif command == "alerts" and not raw:
@@ -716,7 +612,7 @@ class ControlDeck:
             await self.c.send(
                 update,
                 f"Мгновенные уведомления: {'включены' if enabled else 'выключены'}\n"
-                "Переключение не меняет расчёты, историю, дайджест и доставку агенту.",
+                "Переключение не меняет расчёты и дайджест.",
                 keyboard(
                     [
                         [
@@ -734,57 +630,17 @@ class ControlDeck:
             await self.history(update)
         elif command == "event" and not raw:
             await self.history(update)
-        elif command == "outcomes" and not raw:
+        elif command == "digest" and raw == "now":
+            now = (
+                self.c.market.server_now()
+                if hasattr(self.c.market, "server_now")
+                else int(time.time() * 1000)
+            )
             await self.c.send(
                 update,
-                "📍 Результаты событий\n\nВыберите событие, затем нажмите «Результат». Сроки и исходная цена взяты из сохранённого события.",
+                self.c.digest.current(now) if now > 0 else "Ожидаем время биржи.",
+                keyboard([], back="digest"),
             )
-            await self.history(update)
-        elif command == "analytics_home":
-            await self.c.send(
-                update,
-                "📈 Аналитика\n\nРезультаты описывают движение после событий, не доходность стратегии. "
-                "Малое число наблюдений и неполные данные ограничивают выводы.",
-                keyboard(
-                    [
-                        [("Статистика", "ui:analytics"), ("Сравнение", "ui:compare")],
-                        [("Результаты событий", "ui:outcomes"), ("Дайджест", "ui:digest")],
-                    ]
-                ),
-            )
-        elif command in ("analytics", "compare") and not raw:
-            await self.c.send(
-                update,
-                ("Сравнение сохранённых профилей/версий" if command == "compare" else "Статистика детекторов")
-                + "\nВыберите разрез. Сроки результатов считаются отдельно; исходные пороги не меняются.",
-                keyboard(
-                    [
-                        [("По детекторам", "ui:groups:" + command + ":detector")],
-                        [
-                            ("По профилям", "ui:groups:" + command + ":profile"),
-                            ("По версиям", "ui:groups:" + command + ":version"),
-                        ],
-                        [("По рынку и TF", "ui:groups:" + command + ":market,timeframe")],
-                    ],
-                    back="analytics_home",
-                ),
-            )
-        elif command in ("analytics", "compare"):
-            groups = tuple(raw.replace(",", " ").split())
-            try:
-                data = await asyncio.to_thread(
-                    read_snapshot,
-                    self.c.store.path,
-                    self.c.store.owner_id,
-                    lambda store: cohorts(store, groups, limit=20),
-                )
-            except ValueError as exc:
-                raise ConfigError(
-                    "Неизвестный разрез. Выберите детектор, профиль, версию, рынок или TF кнопками"
-                ) from exc
-            token = uuid.uuid4().hex[:12]
-            self.statistics = {"token": token, "at": time.time(), "command": command, "data": data}
-            await self.analytics_page(update, token, 0)
         elif command == "digest" and not raw:
             enabled = self.c.digest.preference()["enabled"]
             unknown = self.c.digest.history.get("digest-ack:last-unknown")
@@ -802,9 +658,10 @@ class ControlDeck:
                 keyboard(
                     [
                         [("Выключить" if enabled else "Включить", "digest:" + ("off" if enabled else "on"))],
+                        [("Сводка сейчас", "ui:digestnow")],
                         [("Изменить интервал", "ui:field:digest_interval_min")],
                     ],
-                    back="analytics_home",
+                    back="home",
                 ),
             )
         elif command == "diagnostics":
@@ -818,31 +675,6 @@ class ControlDeck:
                         [("Хранение", "ui:diag:storage"), ("Полный JSON файлом", "ui:diag:file")],
                     ],
                     back="help",
-                ),
-            )
-        elif command == "agent" and raw.strip() in ("", "status"):
-            d = (await self.data())["agent_delivery"]
-            state = agent_state(d)
-            await self.c.send(
-                update,
-                f"📨 Доставка контекста агенту: {state}\nОжидают: {amount(d.get('pending'))}; доставлены: {amount(d.get('delivered'))}.\n\n"
-                "Ручной радар работает независимо. Ключи и подключение настраиваются в проекте агента. "
-                "Просмотр не выполняет доставку повторно.",
-                keyboard(
-                    (
-                        [
-                            [
-                                (
-                                    "Выключить доставку" if d.get("enabled") else "Включить доставку",
-                                    "ui:agenttoggle:" + ("off" if d.get("enabled") else "on"),
-                                )
-                            ]
-                        ]
-                        if d.get("configuration") == "READY"
-                        else []
-                    )
-                    + [[("Подробности в отчёте", "ui:diag:file")]],
-                    back="settings",
                 ),
             )
         elif command == "mutes":
@@ -889,6 +721,8 @@ class ControlDeck:
             if len(parts) != 2 or parts[1] != value.get("token"):
                 raise RevisionConflict("Кнопка ввода устарела. Откройте текущую панель заново")
             await self.cancel_input(update, value)
+        elif action == "digestnow":
+            await self.command(update, "digest", "now")
         elif action == "home":
             self.cancel(update)
             await self.c.command(update, "home")
@@ -1107,8 +941,7 @@ class ControlDeck:
         elif action == "historyinfo":
             await self.c.send(
                 update,
-                self.c.history_notice()
-                + "\nСохранённое наблюдение не означает отправленное уведомление. Полная доступная выборка — через export.",
+                "Здесь показаны недавние наблюдения радара. Статус Telegram указан в карточке.",
                 keyboard([], back="history"),
             )
         elif action == "returnhistory" and len(parts) == 2:
@@ -1116,8 +949,8 @@ class ControlDeck:
             await self.history(
                 update, context.get("cursor", "") if time.time() - context.get("at", 0) < 900 else ""
             )
-        elif action in ("open", "result") and len(parts) == 3:
-            await self.show_event(update, parts[1], parts[2], result=action == "result")
+        elif action == "open" and len(parts) == 3:
+            await self.show_event(update, parts[1], parts[2])
         elif action in ("eventmore", "eventmute") and len(parts) in (2, 3):
             from .render import alert_keyboard
 
@@ -1137,8 +970,7 @@ class ControlDeck:
                     if action == "eventmute"
                     else [
                         [("Монета", copied[2][0][1])],
-                        [("Полные исходные данные", "ui:eventfile:" + parts[1])],
-                        [("Статистика эпизодов", "ui:analytics")],
+                        [("Карточка сигнала (JSON)", "ui:eventfile:" + parts[1])],
                     ]
                 )
                 if not back:
@@ -1170,16 +1002,6 @@ class ControlDeck:
                 raise RevisionConflict("Список изменился. Откройте очистку заново")
         elif action == "alerts" and len(parts) == 2 and parts[1] in ("on", "off"):
             await self.c.command(update, "alerts", parts[1])
-        elif action == "agenttoggle" and len(parts) == 2 and parts[1] in ("on", "off"):
-            await self.c.command(update, "agent", parts[1])
-        elif action == "groups" and len(parts) == 3 and parts[1] in ("analytics", "compare"):
-            await self.c.command(update, parts[1], parts[2])
-        elif action == "stats" and len(parts) == 3 and parts[2].isdecimal():
-            await self.analytics_page(update, parts[1], int(parts[2]))
-        elif action == "statsfile" and len(parts) == 2:
-            if self.statistics.get("token") != parts[1] or time.time() - self.statistics.get("at", 0) > 300:
-                raise ConfigError("Снимок статистики устарел")
-            await self.document(update, self.statistics["data"], "cryptowatcher-statistics.json")
         elif action == "unmute" and len(parts) == 2:
             await self.c.command(update, "unmute", parts[1])
         elif action == "eventfile" and len(parts) == 2:
@@ -1224,15 +1046,9 @@ class ControlDeck:
                 "mute": "spot/BTC 60",
                 "unmute": "spot/BTC (или all)",
                 "event": "EVENT_ID",
-                "outcomes": "[EVENT_ID]",
-                "horizons": "5,15,30,60",
-                "analytics": "[detector,market,timeframe]",
-                "compare": "[profile,version]",
-                "recompare": "(совместимость: описательная статистика)",
                 "digest": "on [минуты] | off",
                 "enrichment": "on|off",
                 "derivatives": "spot/BTC",
-                "agent": "status|on|off|retry; replay EVENT_ID",
                 "alerts": "on|off",
                 "cancel": "",
             }
@@ -1261,12 +1077,7 @@ class ControlDeck:
             "alerts",
             "mutes",
             "history",
-            "analytics_home",
-            "analytics",
-            "compare",
-            "outcomes",
             "digest",
-            "agent",
             "diagnostics",
             "help",
             "terms",

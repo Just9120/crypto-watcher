@@ -9,8 +9,8 @@ from cryptowatcher.capacity import stable_reason
 from cryptowatcher.storage import StateError, Store
 from cryptowatcher.storage_meter import SAMPLE_FORMAT, report, sample
 from cryptowatcher.storage_repack import VERSION, async_work, work
+from tests.legacy_market import DAY, NOW
 from tests.test_catalogue_repack import complete
-from tests.test_outcomes import DAY, NOW
 from tests.test_quality_frames import numeric, public, setup
 from tests.test_quality_packets import fact, save
 

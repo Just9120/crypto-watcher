@@ -8,8 +8,8 @@ from cryptowatcher.capacity import stable_reason
 from cryptowatcher.storage import StateError
 from cryptowatcher.storage_meter import SAMPLE_FORMAT, report, sample
 from cryptowatcher.storage_repack import VERSION, work
+from tests.legacy_market import NOW
 from tests.test_catalogue_repack import complete
-from tests.test_outcomes import NOW
 from tests.test_record_relocation import fragmented, public, references
 
 

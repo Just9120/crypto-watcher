@@ -31,7 +31,7 @@ def menu() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         [
             ["📊 Статус", "📡 Радар"],
-            ["🗂 История", "📈 Аналитика"],
+            ["🗂 История", "📋 Дайджест"],
             ["⚙️ Настройки", "❔ Помощь"],
         ],
         resize_keyboard=True,
@@ -45,8 +45,8 @@ def settings_keyboard(snapshot: Snapshot) -> InlineKeyboardMarkup:
             [("Профили", "ui:profiles"), ("Пороги детекторов", "ui:parameters")],
             [("Расчёты детекторов", "ui:detector_activity"), ("Семейства уведомлений", "ui:detectors")],
             [("Основные монеты", "ui:instruments"), ("Уведомления", "ui:alerts")],
-            [("Контекст деривативов", "ui:enrichment"), ("Доставка агенту", "ui:agent")],
-            [("Карточка и ввод", "ui:card"), ("Сроки результатов", "ui:field:outcome_horizons")],
+            [("Контекст деривативов", "ui:enrichment")],
+            [("Карточка и ввод", "ui:card")],
         ]
     )
 
@@ -115,9 +115,6 @@ def event_keyboard(event: dict[str, Any], *, history_token: str | None = None) -
                 InlineKeyboardButton(
                     "Подробности", callback_data=("ui:open:" if history_token else "event:") + eid + suffix
                 ),
-                InlineKeyboardButton(
-                    "Результат", callback_data=("ui:result:" if history_token else "outcomes:") + eid + suffix
-                ),
             ],
             [
                 InlineKeyboardButton("Заглушить", callback_data="ui:eventmute:" + eid + suffix),
@@ -169,50 +166,6 @@ def digest_keyboard(enabled: bool) -> InlineKeyboardMarkup:
     )
 
 
-def outcome_text(event: dict[str, Any], outcomes: list[Any], horizons: tuple[int, ...]) -> str:
-    lines = [
-        "📍 Результат наблюдения",
-        f"{event['symbol']} · {market_label(OwnerSettings(bybit_category=event['market_type']))}",
-        f"{FAMILY[event['detector_id']]} · {event['timeframe']} · результат наблюдения",
-        f"Исходное время: {when(event['reference_time_ms'])}",
-        f"Цена отсчёта: {amount(event['reference_price'])} USDT",
-    ]
-    states = {
-        "COMPLETE": "готово",
-        "INCOMPLETE": "данные неполные",
-        "PENDING": "ожидание",
-        "EXPIRED": "подробности истекли",
-    }
-    for horizon, outcome in zip(horizons, outcomes):
-        lines.append("")
-        if outcome is None:
-            lines.append(f"{horizon} мин: ожидается срок или завершение расчёта; это не нулевой результат.")
-            continue
-        marker = "✅" if outcome["state"] == "COMPLETE" else "⏳" if outcome["state"] == "PENDING" else "ℹ️"
-        lines.append(f"{marker} {horizon} мин · {states.get(outcome['state'], outcome['state'])}")
-        if outcome["state"] != "COMPLETE":
-            lines.append(
-                f"Свечи: {outcome.get('observed_candles', 'неизвестно')}/{outcome.get('expected_candles', 'неизвестно')}; "
-                + str(outcome.get("recovery_reason", outcome.get("reason", "ожидается полное окно")))
-            )
-        else:
-            lines.extend(
-                f"• {METRIC.get(name, name)}: {amount(value)}%" for name, value in outcome["metrics"].items()
-            )
-            classification = {
-                "CONTINUATION": "движение продолжилось",
-                "REVERSAL": "движение развернулось",
-                "NEUTRAL_MOVEMENT": "в пределах шума",
-                "UNCLASSIFIED": "недостаточно данных для оценки",
-            }.get(outcome["classification"], outcome["classification"])
-            lines.append(f"Оценка: {classification}; граница шума {amount(outcome['noise_threshold_pct'])}%")
-        lines.append(f"Методика {outcome['methodology_version']}, версия результата {outcome['revision']}")
-    lines.append(
-        "\nПоследующая аналитика не входила в исходное решение. Это не доходность стратегии и не торговая рекомендация."
-    )
-    return "\n".join(lines)
-
-
 def event_text(event: dict[str, Any], now_ms: int) -> str:
     metrics = "\n".join(
         f"{METRIC.get(key, key)}: {amount(value)} {'×' if event['units'][key] == 'ratio' else event['units'][key]}"
@@ -228,7 +181,7 @@ def event_text(event: dict[str, Any], now_ms: int) -> str:
         + f"\nПрофиль: {PROFILE.get(event['profile'], event['profile'])}; версия настроек {event['settings_revision']}"
         + f"\nВерсия детектора: {event['detector_version']}; версия события {event['revision']}"
         + f"\n\nEvent ID: {event['event_id']}\nEpisode ID: {event['episode_id']}"
-        + "\nПолные точные значения, исходные свечи и происхождение данных доступны файлом."
+        + "\nПоказатели сигнала и сведения об источнике доступны файлом."
         + optional
     )
 
@@ -297,12 +250,14 @@ def breakout_scenario(event: dict[str, Any]) -> str | None:
         return None
     sign = 1 if upper else -1
     trigger = boundary + sign * buffer
-    inputs = event.get("source_inputs", ())
-    candle = inputs[-1] if inputs else {}
-    start = candle.get("start")
-    step = candle.get("step")
-    candle_end = start + step if type(start) is int and type(step) is int else candle.get("end")
-    closed = candle.get("close") if candle_end == event["market_observation_ms"] else None
+    closed = event.get("candle_close")
+    if closed is None and event.get("source_inputs"):
+        # Pending notifications from the earlier schema carry the original candle.
+        candle = event["source_inputs"][-1]
+        start, step = candle.get("start"), candle.get("step")
+        end = start + step if type(start) is int and type(step) is int else candle.get("end")
+        if end == event["market_observation_ms"]:
+            closed = candle.get("close")
     if closed is None:
         closed = boundary + sign * distance
     if (
@@ -366,7 +321,7 @@ def notification_text(event: dict[str, Any], candidate: dict[str, Any], now_ms: 
         + f"\n\nАктуальные подтверждения:\n{confirmations or 'нет'}."
         + (f"\nУстаревших подтверждений этой настройки: {expired}." if expired else "")
         + (f"\nИз других версий настроек: {other_settings}." if other_settings else "")
-        + "\n\nПодробности, исходные данные и последующее движение — по кнопкам."
+        + "\n\nКнопка «Подробности» открывает карточку сигнала."
     )
 
 
@@ -495,5 +450,4 @@ TERMS = (
     "Radar не даёт торговых полномочий и не использует trading API credentials."
     "\nDerivatives context optional: OI linear в BASE (обе стороны), funding в %, next funding UTC ms, basis в % по Spot/Perpetual price snapshots."
     "\nMissing/stale context не блокирует detectors; события сохраняют context, доступный до observation cutoff."
-    "\nСравнение profiles/versions использует только сохранённые outcomes с N/completeness; ручной recompare сохраняет предыдущие revisions. Thresholds меняет только владелец."
 )

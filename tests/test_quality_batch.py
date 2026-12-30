@@ -3,14 +3,9 @@ import time
 import pytest
 
 from cryptowatcher import numeric_pool, quality_frames, quality_packets
-from cryptowatcher.events import PREFIX, History
 from cryptowatcher.market_storage import enable
 from cryptowatcher.quality_layout import put
-from cryptowatcher.quality_summary import archive_facts, prepare_event_facts
-from cryptowatcher.sources import Sources
 from cryptowatcher.storage import encode
-from tests.test_bounded_storage import bounded
-from tests.test_outcomes import MINUTE, NOW, OutcomeWorker, future, observe
 from tests.test_quality_packets import fact, metric, save
 
 
@@ -77,47 +72,3 @@ def test_bulk_append_rejects_empty_oversized_or_stale_count_before_interning(sto
     with pytest.raises(ValueError):
         quality_packets.append_many(store.db, raw, extra, "cohort", expected_count=expected)
     assert list(store.db.iterdump()) == before
-
-
-def test_preparing_archive_facts_does_not_write_or_mutate_frozen_inputs(store):
-    bounded(store)
-    worker = OutcomeWorker(store)
-    observe(store, worker)
-    Sources(store).put("spot/BTCUSDT/1m", future())
-    worker.work(NOW + 6 * MINUTE)
-    key, _ = next(store.scan_runtime(PREFIX + "event-head:"))
-    event = History(store).metadata(key[len(PREFIX) :])
-    frozen = encode(event)
-    before = list(store.db.iterdump())
-    changes = store.db.total_changes
-    prepared = prepare_event_facts(store, event)
-    assert prepared
-    assert {group["horizon_min"] for _, group, _, _ in prepared} == set(
-        event["settings_snapshot"]["outcome_horizons"]
-    )
-    for _, group, provenance, _ in prepared:
-        assert group["settings"] == event["settings_revision"]
-        assert encode(provenance["membership"]["settings_snapshot"]) == encode(event["settings_snapshot"])
-        assert provenance["origin"]["settings_revision"] == event["settings_revision"]
-    assert store.db.total_changes == changes
-    assert list(store.db.iterdump()) == before and encode(event) == frozen
-
-
-def test_byte_full_partial_chunk_is_preserved_without_speculative_writes(store):
-    bounded(store)
-    values = [fact(0), fact(1)]
-    for value in values:
-        value["limitations"] = ["x" * 600000]
-    day, group, provenance = 20000, {"detector": "price"}, {}
-    with store.db:
-        archive_facts(store, [(day, group, provenance, values[0])])
-    raw = bytes(store.db.execute("SELECT facts FROM market_quality").fetchone()[0])
-    before = list(store.db.iterdump())
-    with pytest.raises(quality_packets.AppendSizeError):
-        quality_packets.append_many(store.db, raw, [values[1]], expected_count=1)
-    assert list(store.db.iterdump()) == before
-    with store.db:
-        archive_facts(store, [(day, group, provenance, values[1])])
-    rows = store.db.execute("SELECT chunk,n,facts FROM market_quality ORDER BY chunk").fetchall()
-    assert [(chunk, n) for chunk, n, _ in rows] == [(0, 1), (1, 1)]
-    assert encode([quality_packets.unpack(store.db, bytes(row[2]))[0] for row in rows]) == encode(values)

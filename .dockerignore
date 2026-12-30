@@ -1,4 +1,4 @@
-# Only the application, native sources, hash lock and reviewed observer are build inputs.
+# Only the application, native sources, hash lock are build inputs.
 **
 !Dockerfile
 !requirements.txt
@@ -8,8 +8,16 @@
 !cryptowatcher/**
 !native/
 !native/**
-!scripts/
-!scripts/observe_capacity.py
 cryptowatcher/_native/*.so
 cryptowatcher/**/__pycache__/**
 cryptowatcher/**/*.pyc
+
+# Historical maintenance and capacity experiments have no runtime or upgrade caller.
+cryptowatcher/capacity.py
+cryptowatcher/catalogue_accounting.py
+cryptowatcher/catalogue_compaction.py
+cryptowatcher/catalogue_repack.py
+cryptowatcher/catalogue_retention.py
+cryptowatcher/catalogue_service.py
+cryptowatcher/episode_cohort_index.py
+cryptowatcher/storage_repack.py

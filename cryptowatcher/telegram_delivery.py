@@ -126,7 +126,7 @@ class TelegramDelivery:
                 }
         episode["revision"] += 1
         episode["available_at_ms"] = now_ms
-        self.history.version("episode", episode)
+        self.history.save_movement(episode)
 
     def record_ack(self, candidate: dict[str, Any], state: str, close_ms: int, ack_ms: int) -> None:
         status: dict[str, Any] = {
@@ -137,30 +137,67 @@ class TelegramDelivery:
         }
         if status["priority"]:
             deadline_ms = close_ms + PRIORITY_ACK_SLO_MS
-            late = ack_ms > deadline_ms
+            admitted_ms = candidate.get("priority_admitted_ms", close_ms)
+            valid_clock = type(admitted_ms) is int and 0 < close_ms <= admitted_ms <= ack_ms
+            late = valid_clock and ack_ms > deadline_ms
             previous_failure = next(
                 (attempt["result"] for attempt in reversed(candidate["attempts"][:-1])),
                 None,
             )
             slo = {
-                "state": "LATE" if late else "ON_TIME",
+                "state": ("LATE" if late else "ON_TIME") if valid_clock else "INVALID_CLOCK",
                 "close_ms": close_ms,
                 "deadline_ms": deadline_ms,
                 "ack_ms": ack_ms,
-                "lag_ms": max(0, ack_ms - close_ms),
+                "lag_ms": ack_ms - close_ms if valid_clock else None,
                 "previous_attempt_result": previous_failure,
             }
+            attempts = candidate["attempts"]
+            first_ms = attempts[0].get("send_ms")
+            last_ms = attempts[-1].get("send_ms")
+            failed_request_ms = 0
+            retry_wait_ms = 0
+            retries_measured = True
+            for previous, following in zip(attempts, attempts[1:]):
+                sent, failed, retried = (
+                    previous.get("send_ms"),
+                    previous.get("failed_ms"),
+                    following.get("send_ms"),
+                )
+                if not (
+                    type(sent) is int
+                    and type(failed) is int
+                    and type(retried) is int
+                    and sent <= failed <= retried
+                ):
+                    # A crash or a legacy attempt can leave the return time unknown.
+                    retries_measured = False
+                    break
+                failed_request_ms += failed - sent
+                retry_wait_ms += retried - failed
+            slo.update(
+                receipt_ms=candidate.get("priority_receipt_ms"),
+                detection_ms=candidate.get("priority_detection_ms"),
+                first_send_ms=first_ms,
+                last_send_ms=last_ms,
+                failed_request_ms=failed_request_ms if retries_measured else None,
+                retry_wait_ms=retry_wait_ms if retries_measured else None,
+                attempts=len(attempts),
+            )
             candidate["ack_slo"] = status["ack_slo"] = slo
             totals = self.store.get_runtime(TELEGRAM_ACK_SLO_KEY, {})
             acknowledgement = {**slo, "delivery_id": candidate["delivery_id"]}
             totals.update(
-                measured_acks=totals.get("measured_acks", 0) + 1,
+                measured_acks=totals.get("measured_acks", 0) + int(valid_clock),
                 acked_tracked_alerts=totals.get("acked_tracked_alerts", 0)
                 + int(candidate.get("priority_admission_tracked") is True),
                 late_acks=totals.get("late_acks", 0) + int(late),
-                max_lag_ms=max(totals.get("max_lag_ms", 0), slo["lag_ms"]),
                 last_ack=acknowledgement,
             )
+            if valid_clock:
+                totals["max_lag_ms"] = max(totals.get("max_lag_ms", 0), ack_ms - close_ms)
+            else:
+                totals["invalid_clock_acks"] = totals.get("invalid_clock_acks", 0) + 1
             if late:
                 totals["last_late_ack"] = acknowledgement
             self.store.db.execute(RUNTIME_UPSERT, (TELEGRAM_ACK_SLO_KEY, encode(totals)))
@@ -253,7 +290,11 @@ class TelegramDelivery:
                     self.history.get(f"event:{key}:{candidate['event_revisions'][key]:010d}")
                     for key in candidate["event_ids"]
                 ]
-                fresh = [event for event in events if event["live"] and freshness(event, clock()) == "FRESH"]
+                fresh = [
+                    event
+                    for event in events
+                    if event and event["live"] and freshness(event, clock()) == "FRESH"
+                ]
                 if not fresh:
                     with self.store.db:
                         self.finish(candidate, "EXPIRED_LIVE", clock())
@@ -267,7 +308,7 @@ class TelegramDelivery:
                     event = self.history.get(
                         f"event:{candidate['event_id']}:{candidate['event_revisions'][candidate['event_id']]:010d}"
                     )
-                    if freshness(event, clock()) != "FRESH":
+                    if not event or freshness(event, clock()) != "FRESH":
                         with self.store.db:
                             self.finish(candidate, "EXPIRED_LIVE", clock())
                         continue
@@ -312,12 +353,14 @@ class TelegramDelivery:
                 options: dict[str, Any] = {"reply_markup": self.keyboard(event)}
                 if "text_entities" in candidate:
                     options["entities"] = MessageEntity.de_list(candidate["text_entities"], bot)
+                attempt = candidate["attempts"][-1]
+                attempt["send_ms"] = clock()
                 send_started_ns = time.monotonic_ns()
                 try:
                     message = await bot.send_message(self.chat_id, candidate["text"], **options)
                 except TelegramError as exc:
-                    attempt = candidate["attempts"][-1]
-                    attempt["result"] = type(exc).__name__
+                    failed_at = clock()
+                    attempt.update(result=type(exc).__name__, failed_ms=failed_at)
                     if isinstance(exc, TimedOut):
                         attempt["timeout_elapsed_ms"] = max(
                             0, (time.monotonic_ns() - send_started_ns) // 1_000_000
@@ -334,7 +377,6 @@ class TelegramDelivery:
                             )
                             candidate["state"] = "RETRY"
                         else:
-                            failed_at = clock()
                             age_ms = failed_at - event["market_observation_ms"]
                             attempts = len(candidate["attempts"])
                             retry_ms = (

@@ -9,7 +9,7 @@ from cryptowatcher import quality_frames, quality_packets
 from cryptowatcher.market_storage import enable
 from cryptowatcher.quality_layout import put
 from cryptowatcher.storage import StateError, Store, encode
-from tests.test_outcomes import NOW
+from tests.legacy_market import NOW
 from tests.test_quality_packets import fact, save
 
 
@@ -270,7 +270,7 @@ def test_prepared_mutation_duplicate_and_stale_source_preserve_all_rows(store, c
 
 
 def test_active_expiry_frontier_tail_stays_readable_until_closed_day_and_full_chunk_is_eligible(store):
-    from tests.test_outcomes import DAY
+    from tests.legacy_market import DAY
 
     setup(store, 0)
     quality_frames.install(store.db)
@@ -312,7 +312,7 @@ def test_invalid_completion_or_mixed_sentinel_cannot_skip_initial_scan(store, ch
 
 
 def test_explicit_worker_clock_controls_frontier_and_due_selection(store):
-    from tests.test_outcomes import DAY
+    from tests.legacy_market import DAY
 
     setup(store, 0)
     quality_frames.install(store.db)

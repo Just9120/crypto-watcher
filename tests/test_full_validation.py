@@ -98,7 +98,7 @@ LOCAL_COMMANDS = {
     "image_build": ["docker", "build"],
     "image_checks": [sys.executable, "scripts/image_checks.py"],
     "package_round_trip": [sys.executable, "scripts/package_release.py"],
-    "storage_boundary": [sys.executable, "scripts/qualify_numeric_boundary.py"],
+    "storage_boundary": [sys.executable, "-m", "scripts.tiered_radar_probe", "--source-revision", SHA],
 }
 
 

@@ -11,10 +11,8 @@ REQUIRED_DOCS = (
     "README.md",
     "ci-cd-rules.md",
     "docs/architecture.md",
-    "docs/contracts/cryptowatcher.market_event.v2.example.md",
     "docs/product_scope.md",
-    "docs/runbooks/agent-delivery.md",
-    "docs/runbooks/bounded-storage-reset.md",
+    "docs/runbooks/radar-storage.md",
     "docs/runbooks/delivery.md",
     "docs/state_contract.md",
 )

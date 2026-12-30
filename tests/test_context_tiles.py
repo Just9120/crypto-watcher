@@ -10,7 +10,7 @@ from cryptowatcher import context_tiles as tiles
 from cryptowatcher.context_integrity import convert, restore
 from cryptowatcher.market_storage import DAY, enable, read_context, restore_context, save_context
 from cryptowatcher.storage import StateError, Store, encode
-from tests.test_outcomes import NOW
+from tests.legacy_market import NOW
 
 BASE = NOW // DAY * DAY + 600000
 

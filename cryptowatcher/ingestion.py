@@ -28,9 +28,9 @@ from .config import (
 )
 from .detector_config import effective_parameters
 from .market import BybitREST, MarketError, RadarResult, evaluate_composite, finite
-from .source_context import save
+from .source_context import CONTEXT_PREFIX, expire_retired_context, save
 from .sources import WINDOW_SIZE, Candle, Sources
-from .storage import RUNTIME_UPSERT, Store, encode
+from .storage import Store
 from .universe import CLASSIFICATION_VERSION, Instrument, active_instruments, discover, market_result
 from .watchlist import Watchlist
 
@@ -291,6 +291,7 @@ class BybitRadar(BybitREST):
         self.quarantine: dict[str, str] = {}
         self.tickers: dict[str, dict[str, Any]] = {}
         self.metadata_at: dict[str, float] = {}
+        self._context_cursor = CONTEXT_PREFIX
         self.tickers_at: dict[str, float] = {}
         self.ticker_locks = {market: asyncio.Lock() for market in ("spot", "linear")}
         self.ticker_server_ms: dict[str, int] = {}
@@ -333,9 +334,6 @@ class BybitRadar(BybitREST):
                 "closed_ws_source",
                 "observation",
                 "recovery_source",
-                "referenced_recovery_response",
-                "storage_repack",
-                "retention",
                 "ticker_persistence",
                 "discovery_persistence",
                 "status_snapshot",
@@ -457,41 +455,23 @@ class BybitRadar(BybitREST):
         self._started = False
         await super().close()
 
+    def expire_retired_sources(self, now_ms: int) -> None:
+        self.sources.expire_retired_window(self.streams, now_ms)
+        self._context_cursor = expire_retired_context(
+            self.store,
+            self._context_cursor,
+            self.instruments,
+            self.metadata_at.keys() - self.market_errors.keys(),
+            now_ms,
+        )
+
     async def refresh(self, settings: OwnerSettings) -> None:
         revision = self.store.snapshot().revision
         for market in ("spot", "linear"):
             try:
                 if time.monotonic() - self.metadata_at.get(market, float("-inf")) >= METADATA_REFRESH_SECONDS:
                     instruments, quarantine = await discover(self, market)
-                    records = [
-                        (
-                            f"source:v1:metadata:{key}",
-                            encode(
-                                {
-                                    "classification": CLASSIFICATION_VERSION,
-                                    "metadata": value.metadata,
-                                    "server_ms": self.server_now(),
-                                    "reason": "eligible",
-                                }
-                            ),
-                        )
-                        for key, value in instruments.items()
-                    ]
-                    records += [
-                        (
-                            f"source:v1:quarantine:{key}",
-                            encode(
-                                {
-                                    "classification": CLASSIFICATION_VERSION,
-                                    "reason": reason,
-                                    "server_ms": self.server_now(),
-                                }
-                            ),
-                        )
-                        for key, reason in quarantine.items()
-                    ]
                     with self._timed("discovery_persistence"), self.store.db:
-                        self.store.db.executemany(RUNTIME_UPSERT, records)
                         for key, value in instruments.items():
                             save(
                                 self.store,
@@ -1200,7 +1180,7 @@ class BybitRadar(BybitREST):
             return True  # The next diagnostic pass may try again while this close is current.
         if len(rows) != 1:
             raise MarketError("invalid_close_repair_response")
-        candle = Candle.parse(rows[0], tf, "rest", int(time.time() * 1000), clock)
+        candle = Candle.parse(rows[0], tf, "rest", self.store.clock_ms(), clock)
         if candle.start != start:
             raise MarketError("invalid_close_repair_boundary")
         # A historical event with this candle's identity would consume a later
@@ -1249,22 +1229,6 @@ class BybitRadar(BybitREST):
         self._sequence += 1
         self._pending[stream] = (priority, self._sequence)
         self._work_ready.set()
-
-    def prioritize_outcome_candle(self, stream: str, start: int, end: int, now: int) -> None:
-        """Prioritize a due gap if live recovery can supply the closed candles."""
-        minute = 60_000
-        closed_end = now // minute * minute
-        if not stream.endswith("/1m") or not start < end <= closed_end or start % minute or end % minute:
-            return
-        queued = self._pending.get(stream)
-        current_minute = end == closed_end and end - start == minute
-        queued_live_window = (
-            queued is not None and queued[0] < 20 and closed_end - start <= MINIMUM_LIVE_WINDOW * minute
-        )
-        if current_minute or queued_live_window:
-            # Keep the existing worker and limiter. A wider gap only
-            # reorders an already queued live fetch.
-            self.request_recovery(stream, priority=-1)
 
     def restore_current_window(self, stream: str) -> bool:
         """Reuse a complete closed local window, without producing an observation."""
@@ -1341,11 +1305,7 @@ class BybitRadar(BybitREST):
         has_gap = any(b - a != step for a, b in zip(ordered, ordered[1:]))
         # A short calculation tail cannot repair an older hole retained in
         # memory. Recover the existing bounded window for that stream only.
-        needed = (
-            self._calculation_window_size(settings, stream)
-            if self.store.bounded and not has_gap
-            else WINDOW_SIZE
-        )
+        needed = self._calculation_window_size(settings, stream) if not has_gap else WINDOW_SIZE
         current_close = self.server_now() // step * step
         if ordered and window[ordered[-1]].end < current_close - needed * step:
             # A contiguous old window can still be separated from the short
@@ -1363,7 +1323,7 @@ class BybitRadar(BybitREST):
         clock = int(result["time"])
         raw_rows = self.recovery_rows(result, market, symbol)
         candles = [
-            Candle.parse(row, tf, "rest", int(time.time() * 1000), clock)
+            Candle.parse(row, tf, "rest", self.store.clock_ms(), clock)
             for row in raw_rows
             if int(finite(row[0])) + step <= clock
         ]
@@ -1395,17 +1355,16 @@ class BybitRadar(BybitREST):
     def record_gap(self, stream: str, start: int, end: int) -> None:
         tf = stream.rsplit("/", 1)[1]
         step = int(tf[:-1]) * 60_000
-        retention_start = (
-            (self.server_now() - self.store.snapshot().settings.candle_retention_days * 86_400_000 + step - 1)
-            // step
-        ) * step
-        start = max(start, retention_start)
+        # Only REST data inside the calculation window can change a current signal.
+        window_size = self._calculation_window_size(self.store.snapshot().settings, stream)
+        earliest = (self.server_now() // step - window_size) * step
+        start = max(start, earliest)
         if start > end:
             return
         previous = self._history.get(stream, {})
         gap = {
             "state": "PENDING",
-            "start": min(start, previous.get("start", start)),
+            "start": max(earliest, min(start, previous.get("start", start))),
             "end": max(end, previous.get("end", end)),
         }
         self._history[stream] = gap
@@ -1415,13 +1374,21 @@ class BybitRadar(BybitREST):
         gap = self._history[stream]
         market, symbol, tf = stream.split("/")
         step = int(tf[:-1]) * 60_000
+        needed = self._calculation_window_size(self.store.snapshot().settings, stream)
+        earliest = (self.server_now() // step - needed) * step
+        if gap["end"] < earliest:
+            self._history.pop(stream)
+            self._history_errors.pop(stream, None)
+            self.store.put_runtime(f"source:v1:gap:{stream}", {**gap, "state": "OUTSIDE_WINDOW"})
+            return
+        gap["start"] = max(gap["start"], earliest)
         result = await self._get(
             "/v5/market/kline",
             {
                 "category": market,
                 "symbol": symbol,
                 "interval": tf[:-1],
-                "limit": 1000,
+                "limit": min(needed, (gap["end"] - gap["start"]) // step + 1),
                 "start": gap["start"],
                 "end": gap["end"],
             },
@@ -1431,7 +1398,7 @@ class BybitRadar(BybitREST):
         rows = self.recovery_rows(result, market, symbol)
         candles = sorted(
             [
-                Candle.parse(row, tf, "rest-history", int(time.time() * 1000), int(result["time"]))
+                Candle.parse(row, tf, "rest-history", self.store.clock_ms(), int(result["time"]))
                 for row in rows
             ],
             key=lambda c: c.start,
@@ -1584,7 +1551,7 @@ class BybitRadar(BybitREST):
                     ],
                     tf,
                     "websocket",
-                    int(time.time() * 1000) if received_ms is None else received_ms,
+                    self.store.clock_ms() if received_ms is None else received_ms,
                     int(message["ts"]),
                 )
                 if int(finite(row["end"])) != candle.end - 1:
@@ -1686,7 +1653,7 @@ class BybitRadar(BybitREST):
         while True:
             async with asyncio.timeout(65):
                 raw = await websocket.recv()
-            received_ms = int(time.time() * 1000)
+            received_ms = self.store.clock_ms()
             batch = [(json.loads(raw), received_ms)]
             buffered_bytes = len(raw.encode("utf-8")) if isinstance(raw, str) else len(raw)
             # Use one child task for the batch. The expected read-ahead timeout
@@ -1738,7 +1705,7 @@ class BybitRadar(BybitREST):
             async with asyncio.timeout(LIVE_READ_AHEAD_SECONDS):
                 while len(batch) < SUBSCRIPTION_SHARD_TOPICS and buffered_bytes < SUBSCRIPTION_BUFFER_BYTES:
                     raw = await websocket.recv()
-                    received_ms = int(time.time() * 1000)
+                    received_ms = self.store.clock_ms()
                     batch.append((json.loads(raw), received_ms))
                     buffered_bytes += len(raw.encode("utf-8")) if isinstance(raw, str) else len(raw)
         except TimeoutError:
@@ -1817,7 +1784,7 @@ class BybitRadar(BybitREST):
                                     raise TimeoutError("Subscription acknowledgement deadline")
                                 async with asyncio.timeout(remaining):
                                     raw = await websocket.recv()
-                                received_ms = int(time.time() * 1000)
+                                received_ms = self.store.clock_ms()
                                 message = json.loads(raw)
                                 # Subscription responses must not wait for cold source
                                 # reads, detector persistence or historical processing.
@@ -2125,6 +2092,9 @@ class BybitRadar(BybitREST):
             self._diagnostic_failed("SNAPSHOT_WRITE_FAILED", exc)
 
     def _persist_diagnostics(self) -> None:
+        from .diagnostics import sample_storage
+
+        sample_storage(self.store)
         self.store.put_runtime(
             "ingestion",
             {
@@ -2156,7 +2126,7 @@ class BybitRadar(BybitREST):
                 "diagnostic_failures": dict(self._diagnostic_failures),
                 "work_timing": {
                     "schema": "cryptowatcher.ingestion-work.v1",
-                    "basis": "process-lifetime exclusive thread CPU and synchronous active wall; nested stages are subtracted from parents; includes source/observation/recovery writes, referenced response, repack/retention, ticker/metadata persistence including commit, status snapshot and diagnostics; excludes wire parsing, discovery requests/processing outside persistence, REST/async waits, recovery selection/retirement and shared readonly preparation; current diagnostic call completes after its counter snapshot",
+                    "basis": "process-lifetime exclusive thread CPU and synchronous active wall; nested stages are subtracted from parents; includes source/observation/recovery writes, ticker/metadata persistence including commit, status snapshot and diagnostics; excludes wire parsing, discovery requests/processing outside persistence, REST/async waits, recovery selection/retirement and shared readonly preparation; current diagnostic call completes after its counter snapshot",
                     "stages": {name: dict(value) for name, value in self._work_timing.items()},
                 },
                 "scope_synced": self.scope_synced(),

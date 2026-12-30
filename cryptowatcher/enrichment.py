@@ -92,7 +92,7 @@ def metric(
 
 
 def snapshot(
-    spot: Instrument,
+    spot: Instrument | None,
     perpetual: Instrument,
     spot_ticker: dict[str, Any] | None,
     perp_ticker: dict[str, Any] | None,
@@ -134,7 +134,7 @@ def snapshot(
         first_values.get("lastPrice"),
         unit="USDT/BASE",
         positive=True,
-        symbol=spot.symbol,
+        symbol=spot.symbol if spot else perpetual.symbol,
         observed=first.get("market_observation_ms"),
         available=first.get("available_at_ms"),
         source="BYBIT_REST_TICKERS",
@@ -217,11 +217,11 @@ def snapshot(
     return {
         "schema": "cryptowatcher.derivatives.v1",
         "methodology_version": VERSION,
-        "spot_instrument": spot.key,
+        "spot_instrument": spot.key if spot else None,
         "perpetual_instrument": perpetual.key,
-        "base_asset": spot.base,
-        "mapping": "EXACT_METADATA_ASSET_IDENTITY",
-        "mapping_metadata": {"spot": spot.metadata, "perpetual": perpetual.metadata},
+        "base_asset": perpetual.base,
+        "mapping": "EXACT_METADATA_ASSET_IDENTITY" if spot else "DIRECT_PERPETUAL",
+        "mapping_metadata": {"spot": spot.metadata if spot else None, "perpetual": perpetual.metadata},
         "metrics": metrics,
         "snapshot_ms": now,
         "state": "COMPLETE" if all(v["state"] == "FRESH" for v in metrics.values()) else "PARTIAL",

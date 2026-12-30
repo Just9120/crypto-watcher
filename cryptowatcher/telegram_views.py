@@ -14,7 +14,6 @@ from .config import TIMEFRAMES
 from .detector_config import effective_parameters, preset
 from .detectors import freshness
 from .storage import Snapshot
-from .storage_meter import BUDGET
 
 FAMILY = {
     "price": "Движение цены",
@@ -43,7 +42,6 @@ FIELDS = {
     "watchlist_multiplier": "Множитель порогов моего списка",
     "radar_poll_sec": "Обновление служебной сводки, секунд",
     "digest_interval_min": "Интервал дайджеста, минут",
-    "outcome_horizons": "Сроки оценки результата, минут",
 }
 METRIC = {
     "price_return": "Изменение цены",
@@ -71,8 +69,6 @@ METRIC = {
     "max_fall_pct": "Максимальное падение",
     "range_pct": "Общий диапазон",
     "directional_return_pct": "Движение по направлению",
-    "mfe_pct": "Максимальное движение в сторону",
-    "mae_pct": "Максимальное движение против",
 }
 FRESHNESS = {
     "FRESH": "свежее",
@@ -237,6 +233,10 @@ def event_summary(event: dict[str, Any], now_ms: int) -> str:
         f"{FAMILY.get(event['detector_id'], event['detector_id'])} · {event['timeframe']} · {direction}",
         "",
     ]
+    if event.get("candle_close") is not None:
+        lines.append(f"Цена закрытия: {amount(event['candle_close'])} USDT")
+    for tf, bar in event.get("source_context", {}).get("higher_timeframes", {}).items():
+        lines.append(f"{tf} · изменение закрытой свечи: {amount(round(bar['change_pct'], 2))}%")
     for key, value in event["metrics"].items():
         if key.endswith(("threshold", "floor")) or key in ("atr14", "range_high", "range_low"):
             continue
@@ -253,6 +253,14 @@ def event_summary(event: dict[str, Any], now_ms: int) -> str:
         "Время наблюдения: " + when(event.get("market_observation_ms")),
     ]
     context = event.get("enrichment", {})
+    if event["market_type"] == "linear" and context.get("metrics"):
+        from .enrichment import freshness as metric_freshness
+
+        for key, label in (("open_interest_base", "OI"), ("funding_rate_pct", "Funding")):
+            metric = context["metrics"].get(key, {})
+            if metric_freshness(metric, now_ms) == "FRESH":
+                unit = metric.get("base_asset") if key == "open_interest_base" else "%"
+                lines.append(f"{label}: {amount(metric['value'])} {unit or ''}".rstrip())
     if context.get("metrics"):
         lines.append("Есть дополнительный контекст деривативов — в подробностях.")
     return "\n".join(lines)
@@ -302,24 +310,23 @@ def source_summary(snapshot: Snapshot, ingestion: dict[str, Any], now: float) ->
 
 def diagnostic_summary(data: dict[str, Any]) -> str:
     ingestion = data.get("ingestion", {})
-    analytics = data.get("analytics", {})
     storage = data.get("storage", {})
-    agent = data.get("agent_delivery", {})
     lines = [
         "🩺 Диагностика — сводка",
         f"Снята: {when(data.get('at_ms'))}",
         "",
         f"Источники: {STATE.get(ingestion.get('diagnostic_state'), 'неизвестно')}, возраст {amount(ingestion.get('diagnostic_age_seconds'))} с",
         f"Потоки: {amount(ingestion.get('active_streams'))}; пробелы: {amount(ingestion.get('historical_gaps_pending'))}",
-        f"Последний цикл аналитики: {STATE.get(analytics.get('state'), 'неизвестно')}; {when(analytics.get('at_ms'))}",
     ]
     priority_acks = data.get("telegram_ack_slo", {})
     last_ack = priority_acks.get("last_ack", {})
     if last_ack:
         late = priority_acks.get("last_late_ack")
-        text = "срок нарушен" if last_ack["state"] == "LATE" else "в срок"
+        text = {"LATE": "срок нарушен", "ON_TIME": "в срок"}.get(last_ack.get("state"), "срок неизвестен")
+        lag = last_ack.get("lag_ms")
+        duration = f", {amount(lag / 1000)} с" if type(lag) is int else ""
         lines.append(
-            f"Telegram · последний приоритетный ACK: {text}, {amount(last_ack['lag_ms'] / 1000)} с. "
+            f"Telegram · последний приоритетный ACK: {text}{duration}. "
             f"Просрочено {amount(priority_acks.get('late_acks'))} из "
             f"{amount(priority_acks.get('measured_acks'))} измеренных ACK."
         )
@@ -327,6 +334,23 @@ def diagnostic_summary(data: dict[str, Any]) -> str:
             lines.append(
                 f"Последняя просрочка Telegram: ACK {when(late['ack_ms'])}, срок {when(late['deadline_ms'])}."
             )
+        for label, start, end in (
+            ("Поступление свечи", "close_ms", "receipt_ms"),
+            ("Расчёт", "receipt_ms", "detection_ms"),
+            ("До первой отправки после расчёта", "detection_ms", "first_send_ms"),
+            ("Ответ Telegram на последнюю попытку", "last_send_ms", "ack_ms"),
+        ):
+            left, right = last_ack.get(start), last_ack.get(end)
+            if type(left) is int and type(right) is int and right >= left:
+                lines.append(f"{label}: {amount((right - left) / 1000)} с.")
+        if last_ack.get("attempts", 0) > 1:
+            for label, key in (
+                ("Неудачные запросы Telegram", "failed_request_ms"),
+                ("Ожидание повторной отправки", "retry_wait_ms"),
+            ):
+                elapsed = last_ack.get(key)
+                duration = f"{amount(elapsed / 1000)} с" if type(elapsed) is int else "нет замера"
+                lines.append(f"{label}: {duration}.")
     diagnostic_failures = ingestion.get("diagnostic_failures", {})
     if diagnostic_failures.get("count"):
         lines.append(
@@ -334,17 +358,7 @@ def diagnostic_summary(data: dict[str, Any]) -> str:
             f"Последний: {diagnostic_failures['last_error_class']}."
         )
     if storage.get("working_bytes") is not None:
-        lines.append(
-            f"База + журналы сейчас: {amount(round(storage['working_bytes'] / 1e9, 2))} ГБ / "
-            f"{amount(storage.get('budget_bytes', BUDGET) / 1e9)} ГБ"
-        )
-    if storage.get("projected_working_bytes") is not None:
-        lines.append(
-            f"Модель заполненной базы: {amount(round(storage['projected_working_bytes'] / 1e9, 2))} ГБ; "
-            "это прогноз, не текущий размер и не доказанная верхняя граница."
-        )
-    if storage.get("indexes", {}).get("state") == "STALE":
-        lines.append("Отдельный снимок индексов устарел; индексы уже входят в размер базы.")
+        lines.append(f"База и журналы: {amount(storage['working_bytes'] / 1e6)} МБ.")
     if data.get("radar", {}).get("detector_errors"):
         lines.append(
             "Есть сообщения о недоступных расчётах детекторов; это не обязательно сбой подключения. См. полный отчёт."
@@ -354,10 +368,7 @@ def diagnostic_summary(data: dict[str, Any]) -> str:
     lines += [
         "",
         "Контекст деривативов (необязательно): " + toggle_state(data.get("enrichment", {}).get("enabled")),
-        "Доставка агенту: " + agent_state(agent),
         "Дайджест: " + toggle_state(data.get("digest", {}).get("preferences", {}).get("enabled")),
-        "Ожидающие задачи включают еще не наступившие сроки. Число pending не равно числу просроченных. "
-        "Подробности очередей и точные данные — в полном отчёте.",
     ]
     return "\n".join(lines)
 
@@ -368,38 +379,15 @@ def toggle_state(value: Any) -> str:
     return "включён" if value else "выключен"
 
 
-def agent_state(value: dict[str, Any]) -> str:
-    if value.get("configuration") == "UNSET":
-        return "не подключена"
-    if value.get("configuration") == "BLOCKED":
-        return "ошибка настройки подключения"
-    if value.get("configuration") != "READY" or type(value.get("enabled")) is not bool:
-        return "состояние неизвестно"
-    return "включена" if value["enabled"] else "выключена"
-
-
 def diagnostic_section(data: dict[str, Any], section: str) -> str:
     if section == "storage":
         value = data.get("storage", {})
-        lines = ["Хранение — факт и модель", "Снимок: " + when(value.get("at_ms"))]
-        for key, label in (
-            ("working_bytes", "База и журналы сейчас"),
-            ("target_bytes", "Желаемый объём"),
-            ("budget_bytes", "Допустимый предел"),
-            ("projected_working_bytes", "Модель заполненной базы"),
-        ):
-            lines.append(
-                f"{label}: "
-                + (
-                    amount(value[key] / 1e9) + " ГБ"
-                    if isinstance(value.get(key), (int, float))
-                    else "не измерено"
-                )
-            )
+        lines = ["Рабочая база · " + when(value.get("at_ms"))]
         for key, label in (
             ("database", "Файл базы, включая индексы"),
             ("wal", "Журнал WAL"),
             ("shm", "Служебный SHM"),
+            ("rollback_journal", "Журнал отката"),
         ):
             value_bytes = value.get("files", {}).get(key)
             lines.append(
@@ -410,31 +398,21 @@ def diagnostic_section(data: dict[str, Any], section: str) -> str:
                     else "не измерено"
                 )
             )
-        lines.append(
-            "Модель не равна занятому диску и не является доказанной верхней границей. Bootstrap, короткое окно и изменения конфигурации ограничивают выводы. Индексы не прибавляются к базе повторно; backups учитываются отдельно."
-        )
+        if type(value.get("free_page_bytes")) is int:
+            lines.append(f"Внутри базы свободно: {amount(value['free_page_bytes'] / 1e6)} МБ")
         return "\n".join(lines)
     if section == "queues":
-        outcomes = data.get("outcomes", {})
-        analytics = data.get("analytics", {})
-        outcome_progress = data.get("outcome_progress", {})
-        slowest = outcome_progress.get("slowest_completion", {})
-        outcome_slo = (
-            f"\nСамый долгий outcome: {amount(slowest['service_lag_ms'] / 1000)} с от начала обслуживания."
-            if "service_lag_ms" in slowest
-            and slowest["service_lag_ms"] == outcome_progress.get("max_completed_service_lag_ms")
-            else ""
-        )
-        return (
-            "Очереди — снимок "
-            + when(data.get("at_ms"))
-            + f"\nРезультаты событий ожидают: {amount(outcomes.get('pending'))}"
-            + f"\nСравнения ожидают: {amount(outcomes.get('comparison_pending'))}"
-            + f"\nВосстановление данных: {amount(data.get('analytics_recovery', {}).get('pending'))}"
-            + f"\nРабочий цикл: {STATE.get(analytics.get('state'), 'неизвестно')}; {when(analytics.get('at_ms'))}"
-            + f"\nЗа этот цикл: результатов {amount(analytics.get('processed_outcomes'))}, сравнений {amount(analytics.get('processed_comparisons'))}."
-            + outcome_slo
-            + "\nОжидание включает будущие сроки. Просрочено и возраст самой старой задачи: не измерены этим снимком. Неполный результат не подменяется нулём."
+        radar = data.get("radar", {})
+        digest = data.get("digest", {})
+        ingestion = data.get("ingestion", {})
+        return "\n".join(
+            (
+                "Очереди · " + when(data.get("at_ms")),
+                "Алертов к отправке: " + amount(radar.get("telegram_pending")),
+                "Дайджестов к отправке: " + amount(digest.get("pending")),
+                "Потоков в очереди восстановления: " + amount(ingestion.get("recovery_pending")),
+                "Потоков в восстановлении: " + amount(ingestion.get("recovery_working")),
+            )
         )
     value = data.get("ingestion", {})
     return (
@@ -452,7 +430,7 @@ def diagnostic_section(data: dict[str, Any], section: str) -> str:
 HELP = (
     "❔ Помощь\nРадар находит необычную активность; он не выставляет ордера.\n\n"
     "• Статус — работа источников и доставки.\n• Радар — охват и мой список.\n"
-    "• История — сохранённые наблюдения и их результаты.\n• Аналитика — статистика и дайджест.\n"
+    "• История — недавние сигналы и статус их доставки.\n• Дайджест — сводка движений за интервал.\n"
     "• Настройки — профили, пороги и уведомления.\n\n"
     "Начните с примера или выберите понятие. Команды остаются дополнительным способом управления."
 )
@@ -467,5 +445,5 @@ TERMS_SHORT = (
     "Эпизод объединяет подтверждения. Новое семейство/TF или усиление объясняют повторное уведомление.\n"
     "Свежесть: для обычного события 1m свежее окно — 1 минута, истечение через 2; для пробоя — 2/4 минуты. "
     "Поздняя доставка не обновляет исходное время.\n"
-    "История включает наблюдения без Telegram-уведомления. Результаты — последующее движение, не доходность стратегии."
+    "История включает наблюдения без Telegram-уведомления."
 )

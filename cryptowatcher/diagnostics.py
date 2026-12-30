@@ -2,15 +2,120 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
+import stat
+import subprocess
+import sys
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
-from .agent_delivery import AgentDelivery
 from .events import History
-from .queue_health import snapshot as queue_snapshot
+from .source_context import mapping_count
 from .storage import Store
+
+STORAGE_SAMPLES = "radar:v1:storage_samples"
+STORAGE_SAMPLE_MS = 15 * 60_000
+DATABASE_FILES = {"database": "", "wal": "-wal", "shm": "-shm", "rollback_journal": "-journal"}
+
+
+def measure_indexes(store: Store, seconds: float = 0.25) -> dict[str, Any]:
+    # APSW supplies dbstat on hosts whose standard sqlite3 lacks it. A separate
+    # process keeps its SQLite library and locks independent of the active writer.
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "cryptowatcher.storage_pages", str(store.path.resolve()), str(seconds)],
+            capture_output=True,
+            check=True,
+            timeout=seconds + 2,
+        )
+    except subprocess.TimeoutExpired:
+        return {"state": "UNAVAILABLE", "reason": "PAGE_MEASUREMENT_TIMEOUT"}
+    return json.loads(result.stdout)
+
+
+def working_storage(store: Store) -> dict[str, Any]:
+    files = {}
+    for name, suffix in DATABASE_FILES.items():
+        try:
+            files[name] = store.path.with_name(store.path.name + suffix).stat().st_size
+        except FileNotFoundError:
+            files[name] = 0
+    page_size = store.db.execute("PRAGMA page_size").fetchone()[0]
+    free_pages = store.db.execute("PRAGMA freelist_count").fetchone()[0]
+    pages = store.db.execute("PRAGMA page_count").fetchone()[0]
+    return {
+        "at_ms": time.time_ns() // 1_000_000,
+        "working_bytes": sum(files.values()),
+        "files": files,
+        "free_page_bytes": free_pages * page_size,
+        "occupied_page_bytes": (pages - free_pages) * page_size,
+    }
+
+
+def file_inventory(database: Path, logs: list[Path], temporary: list[Path]) -> dict[str, Any]:
+    """Count named files once, including hard links across categories. Read metadata only."""
+    seen = set()
+    groups: dict[str, Any] = {}
+    for label, paths in (
+        ("sqlite", [database.with_name(database.name + suffix) for suffix in DATABASE_FILES.values()]),
+        ("application_logs", logs),
+        ("temporary", temporary),
+    ):
+        size = aliases = missing = 0
+        for path in paths:
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                if label != "sqlite" or path == database:
+                    missing += 1
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("Storage inventory expects individual regular files")
+            identity = (info.st_dev, info.st_ino) if info.st_ino else path.resolve()
+            if identity in seen:
+                aliases += 1
+            else:
+                seen.add(identity)
+                size += info.st_size
+        groups[label] = {"bytes": size if paths else None, "duplicates": aliases, "missing": missing}
+    return {
+        "scope": "SQLITE_AND_NAMED_FILES",
+        "at_ms": time.time_ns() // 1_000_000,
+        "observed_bytes": sum(group["bytes"] or 0 for group in groups.values()),
+        "groups": groups,
+    }
+
+
+def sample_storage(store: Store) -> None:
+    now_ms = time.time_ns() // 1_000_000
+    points = store.get_runtime(STORAGE_SAMPLES, [])
+    if points and 0 <= now_ms - points[-1]["at_ms"] < STORAGE_SAMPLE_MS:
+        return
+    latest = working_storage(store)
+    # A backwards clock starts a new series. Keep exactly two actual measurements.
+    prior = points[-1:] if points and points[-1]["at_ms"] < latest["at_ms"] else []
+    store.put_runtime(STORAGE_SAMPLES, [*prior, latest])
+
+
+def storage_report(store: Store) -> dict[str, Any]:
+    current = working_storage(store)
+    points = store.get_runtime(STORAGE_SAMPLES, [])
+    previous = next((point for point in points if point["at_ms"] < current["at_ms"]), None)
+    current["change"] = (
+        {
+            "since_ms": previous["at_ms"],
+            "elapsed_ms": current["at_ms"] - previous["at_ms"],
+            "working_bytes": current["working_bytes"] - previous["working_bytes"],
+            "occupied_page_bytes": current["occupied_page_bytes"] - previous["occupied_page_bytes"],
+            "files": {name: size - previous["files"][name] for name, size in current["files"].items()},
+        }
+        if previous is not None
+        else None
+    )
+    return current
 
 
 def snapshot(store: Store, seconds: float = 3) -> dict[str, Any]:
@@ -31,18 +136,18 @@ def snapshot(store: Store, seconds: float = 3) -> dict[str, Any]:
             store.db.set_progress_handler(None, 0)
 
     ingestion = store.get_runtime("ingestion", {"state": "PENDING"})
-    age = time.time() - ingestion.get("at", 0)
+    stamp = ingestion.get("at")
+    age = time.time() - stamp if type(stamp) in (int, float) and stamp > 0 else None
     ingestion.update(
-        diagnostic_age_seconds=round(age, 1), diagnostic_state="FRESH" if 0 <= age <= 30 else "STALE"
+        diagnostic_age_seconds=round(age, 1) if age is not None else None,
+        diagnostic_state="FRESH" if age is not None and 0 <= age <= 30 else "STALE",
     )
-    from .storage_meter import report
 
     return {
         "at_ms": int(time.time() * 1000),
-        "storage": bounded(lambda: report(store)),
-        "history_generation": store.get_runtime("history_generation", {"state": "LEGACY"}),
-        "retention_worker": store.get_runtime("retention_worker", {"state": "PENDING"}),
+        "storage": storage_report(store),
         "database": {
+            "layout": "personal_radar" if store.has_radar_cards and not store.bounded else "legacy",
             "schema": store.db.execute("PRAGMA user_version").fetchone()[0],
             "snapshot_bytes": store.db.execute("PRAGMA page_count").fetchone()[0]
             * store.db.execute("PRAGMA page_size").fetchone()[0],
@@ -52,25 +157,14 @@ def snapshot(store: Store, seconds: float = 3) -> dict[str, Any]:
         "last_poll": store.get_runtime("last_poll_status", {"state": "PENDING"}),
         "telegram_delivery": store.get_runtime("telegram_delivery", {"state": "PENDING"}),
         "telegram_ack_slo": store.get_runtime("telegram_ack_slo", {}),
-        "outcome_progress": store.get_runtime("analytics_progress:outcome", {}),
         "ingestion": ingestion,
         "radar": bounded(history.diagnostics),
-        "agent_delivery": bounded(AgentDelivery(store, None).diagnostics),
-        "outcomes": {
-            "pending": bounded(lambda: history.count("outcome-pending:")),
-            "comparison_pending": bounded(lambda: history.count("comparison-pending:")),
-            "admission": history.get("outcome-admission", {}),
-        },
-        "analytics": store.get_runtime("analytics", {"state": "PENDING"}),
-        "analytics_queues": bounded(lambda: queue_snapshot(store, int(time.time() * 1000))),
-        "analytics_recovery": {"pending": bounded(lambda: history.count("analytics-gap-pending:"))},
-        "retired_pending": history.get("orphaned-pending-summary", {}),
         "enrichment": {
             "enabled": settings.settings.enrichment_enabled,
             "ticker_cadence_ms": 60_000,
             "oi_cadence_ms": 300_000,
             "worker": store.get_runtime("enrichment", {"state": "PENDING"}),
-            "mapping_count": bounded(lambda: history.count("mapping-head:")),
+            "mapping_count": bounded(lambda: mapping_count(store)),
             "optional": True,
         },
         "digest": {

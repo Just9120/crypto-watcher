@@ -64,6 +64,7 @@ class Sources:
         self.windows: dict[str, dict[int, Candle]] = {}
         self.live: dict[str, int] = {}
         self.blocked: dict[str, str] = {}
+        self._window_cursor = "source:v1:candle:"
 
     @staticmethod
     def prefix(stream: str) -> str:
@@ -175,6 +176,12 @@ class Sources:
                 )
             else:
                 self.store.db.executemany(RUNTIME_UPSERT, writes)
+                if writes and ordered:
+                    prefix = self.prefix(stream)
+                    self.store.db.execute(
+                        "DELETE FROM runtime WHERE key>=? AND key<?",
+                        (prefix, prefix + f"{ordered[0]:016d}"),
+                    )
             if after_write is not None:
                 # A matching WebSocket confirmation can reuse an existing REST
                 # candle, leaving the bounded source writer with no SQL writes.
@@ -199,6 +206,35 @@ class Sources:
             self.blocked[stream] = next_blocked
         return advanced or confirmed
 
+    def higher_timeframes(self, stream: str, observed: list[Candle]) -> dict[str, dict[str, Any]]:
+        """Aggregate complete UTC bars from already received candles; never wait for another stream."""
+        instrument, tf = stream.rsplit("/", 1)
+        cutoff = observed[-1].end
+        result = {}
+        for name, minutes in (("30m", 30), ("1h", 60)):
+            duration = minutes * 60_000
+            end = cutoff // duration * duration
+            for base_minutes in (15, 5):
+                base = f"{base_minutes}m"
+                step = base_minutes * 60_000
+                if base == tf:
+                    # In a source transaction the last close is still prospective.
+                    window = {bar.start: bar for bar in observed if end - duration <= bar.start < end}
+                else:
+                    window = self.windows.get(f"{instrument}/{base}", {})
+                stamps = range(end - duration, end, step)
+                if not all(stamp in window and window[stamp].step == step for stamp in stamps):
+                    continue
+                opening, closing = window[stamps[0]].open, window[stamps[-1]].close
+                result[name] = {
+                    "end_ms": end,
+                    "open": opening,
+                    "close": closing,
+                    "change_pct": 100 * (closing / opening - 1),
+                }
+                break
+        return result
+
     def rows(self, stream: str, count: int) -> list[list[Any]]:
         self.load(stream)
         if count > WINDOW_SIZE:
@@ -209,3 +245,35 @@ class Sources:
         self.windows.pop(stream, None)
         self.live.pop(stream, None)
         self.blocked.pop(stream, None)
+
+    def expire_retired_window(self, active: set[str], now_ms: int) -> None:
+        """Inspect one stream per turn, seeking past all its rows using the primary key."""
+        if self.store.bounded or now_ms <= 0:
+            return
+        prefix = "source:v1:candle:"
+        db = self.store.db
+        with db:
+            first = db.execute(
+                "SELECT key FROM runtime WHERE key>=? AND key<? ORDER BY key LIMIT 1",
+                (self._window_cursor, prefix + "~"),
+            ).fetchone()
+            if first is None:
+                self._window_cursor = prefix
+                return
+            group, _, stamp = first[0].rpartition(":")
+            end = group + ":~"
+            stream = group.removeprefix(prefix)
+            tf = stream.rsplit("/", 1)[-1]
+            if stream not in active and tf in TIMEFRAMES and len(stamp) == 16 and stamp.isdecimal():
+                step_ms = int(tf[:-1]) * 60_000
+                # Even the newest close is too old to contribute to the next full window.
+                cutoff = now_ms - (WINDOW_SIZE + 1) * step_ms
+                if cutoff > 0:
+                    latest = db.execute(
+                        "SELECT key FROM runtime WHERE key>=? AND key<? ORDER BY key DESC LIMIT 1",
+                        (group + ":", end),
+                    ).fetchone()
+                    if latest and latest[0] < group + f":{cutoff:016d}":
+                        db.execute("DELETE FROM runtime WHERE key>=? AND key<?", (group + ":", end))
+                        self.remove_window(stream)
+        self._window_cursor = end

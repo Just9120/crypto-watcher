@@ -22,7 +22,10 @@ INVENTORY = (
     ("image_build", "Exact-revision pinned Dockerfile; isolated qualification image"),
     ("image_checks", "Real non-root image, migration/private restore/reset/restart/storage/backup fixtures"),
     ("package_round_trip", "Local archive identity/hash/load round trip; no publication/delivery"),
-    ("storage_boundary", "Canonical joint native numeric/shared qualification with its unchanged limits"),
+    (
+        "storage_boundary",
+        "Two-wave radar replay with isolated SQLite, simulated transports and priority ACK timing",
+    ),
 )
 
 
@@ -117,7 +120,18 @@ def commands(revision: str, directory: Path, image: str, run_id: str) -> list[tu
             "package_round_trip",
             [py, "scripts/package_release.py", revision, run_id, image, str(directory / "package")],
         ),
-        ("storage_boundary", [py, "scripts/qualify_numeric_boundary.py"]),
+        (
+            "storage_boundary",
+            [
+                py,
+                "-m",
+                "scripts.tiered_radar_probe",
+                "--source-revision",
+                revision,
+                "--report-directory",
+                str(directory / "radar-wave"),
+            ],
+        ),
     ]
 
 
@@ -164,7 +178,7 @@ def execute(revision: str, directory: Path) -> int:
         "state": "RUNNING",
         "not_included": [
             "production/VPS acceptance",
-            "live Telegram/agent",
+            "live Telegram",
             "visual UI",
             "30min/24h observation",
         ],

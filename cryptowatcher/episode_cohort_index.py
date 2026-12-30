@@ -10,7 +10,7 @@ from functools import lru_cache
 from typing import Any
 
 from . import domain_packets, record_blocks, record_catalog, record_masks
-from .config import OwnerSettings
+from .config import ArchivedOwnerSettings
 from .events import History
 from .history_codec import MARKER, SCHEMA
 from .storage import StateError, Store, encode
@@ -93,7 +93,7 @@ class Projector:
 
     def read_horizons(self, form: str) -> str:
         item = self.history.codec.unpack(json.loads(form))["settings_snapshot"]
-        return json.dumps(OwnerSettings.from_payload(item).outcome_horizons)
+        return json.dumps(ArchivedOwnerSettings.decode(item).outcome_horizons)
 
     def save(
         self, coordinate: record_blocks.Coordinate, value: dict[str, Any], head: dict[str, Any] | None

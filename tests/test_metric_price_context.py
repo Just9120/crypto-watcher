@@ -6,25 +6,11 @@ from cryptowatcher import metric_codec, metric_price_codec
 from cryptowatcher import metric_price_context as context
 from cryptowatcher.history_codec import Codec
 from cryptowatcher.market_storage import enable, window
-from cryptowatcher.outcomes import calculate
-from cryptowatcher.sources import Candle
 from cryptowatcher.storage import encode
 
+from .legacy_price_records import frozen
+
 NOW = 1800000000000
-
-
-def frozen(horizon=3):
-    candles = [
-        Candle.parse(
-            [NOW + i * 60000, 100.0, 102.0, 99.0, 101.0, 1, 200], "1m", "fixture", NOW + 180000, NOW + 180000
-        )
-        for i in range(horizon)
-    ]
-    value = calculate(
-        {"reference_time_ms": NOW, "reference_price": 100.0, "direction": "UP"}, horizon, candles
-    )
-    value["methodology_version"] = "1"
-    return value
 
 
 def proposal(store, value, parent=None, read=None):

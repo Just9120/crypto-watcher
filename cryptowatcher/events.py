@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import re
+import time
 import uuid
+from collections.abc import Collection
 from contextlib import nullcontext
-from dataclasses import asdict
+from functools import cached_property
 from itertools import islice
 from typing import Any, Callable, Iterator
 
@@ -16,9 +17,10 @@ from .condition_state import batch as condition_batch
 from .condition_state import exposed as exposed_conditions
 from .config import BASE_TIMEFRAMES, OwnerSettings
 from .detector_config import FAMILIES, effective_parameters
-from .detectors import FORMULAS, UNITS, VERSIONS, Detection, DetectorUnavailable, atr14, evaluate, freshness
+from .detectors import FORMULAS, UNITS, VERSIONS, Detection, DetectorUnavailable, evaluate, freshness
 from .history_codec import Codec
 from .priority_ack import admit as admit_priority_ack
+from .runtime_rows import upper
 from .sources import Candle
 from .storage import RUNTIME_UPSERT, StateError, Store, encode
 
@@ -69,7 +71,12 @@ def complete_telegram_candidate(history: History, candidate: dict[str, Any], sta
     if candidate["state"] == "IN_FLIGHT" and candidate["attempts"][-1]["result"] == "IN_FLIGHT":
         candidate["attempts"][-1]["result"] = "AMBIGUOUS_AFTER_RESTART"
     candidate.update(state=state, completed_ms=now_ms)
-    history.put("outbox:telegram:" + candidate["delivery_id"], candidate)
+    # A terminal receipt can explain the delivery without retaining a second
+    # copy of the movement or a rendered message that will never be retried.
+    receipt = candidate.copy()
+    for field in ("episode_snapshot", "notification_state", "text", "text_entities"):
+        receipt.pop(field, None)
+    history.put("outbox:telegram:" + candidate["delivery_id"], receipt)
     history.delete(candidate["pending_key"])
 
 
@@ -129,10 +136,33 @@ def event_identity(stream: str, family: str, version: str, settings_revision: in
 class History:
     def __init__(self, store: Store) -> None:
         self.store = store
-        self.codec = Codec(store.db, binary_cache=store.cached_bytes)
         self._condition_batch: Any = None
 
+    @cached_property
+    def codec(self) -> Codec:
+        return Codec(self.store.db, binary_cache=self.store.cached_bytes)
+
     def get(self, key: str, default: Any = None) -> Any:
+        if self.store.has_radar_cards and key.startswith("episode-head:"):
+            movement = self.store.db.execute(
+                "SELECT payload FROM radar_movement WHERE episode_id=?", (key.removeprefix("episode-head:"),)
+            ).fetchone()
+            if movement is not None:
+                return json.loads(movement[0])
+            if self.store.personal_radar:
+                return default
+        if self.store.has_radar_cards and key.startswith(("event-head:", "event:")):
+            parts = key.split(":")
+            if (parts[0] == "event-head" and len(parts) == 2) or (len(parts) == 3 and parts[2].isdecimal()):
+                card = self.store.db.execute(
+                    "SELECT payload FROM radar_signal_card WHERE event_id=?", (parts[1],)
+                ).fetchone()
+                if card is not None:
+                    event = json.loads(card[0])
+                    if len(parts) == 2 or event["revision"] == int(parts[2]):
+                        return event
+                if self.store.personal_radar:
+                    return default
         if self.store.bounded and key.startswith("condition:"):
             from . import condition_state
 
@@ -154,6 +184,8 @@ class History:
 
     def resolve(self, key: str, value: Any, *, omit_fields: frozenset[str] = frozenset()) -> Any:
         """Read both legacy full heads and identity-checked compact heads."""
+        if self.store.personal_radar and not omit_fields:
+            return value
         return self._resolve_with_head(key, value, omit_fields=omit_fields)[0]
 
     def _resolve_with_head(
@@ -281,6 +313,23 @@ class History:
         self._put_raw(key, value)
 
     def _put_raw(self, key: str, value: Any) -> None:
+        if not self.store.bounded:
+            if key.startswith("digest-outbox:") and type(value.get("completed_ms")) is int:
+                value = {field: item for field, item in value.items() if field not in ("snapshot", "text")}
+            self.store.db.execute(RUNTIME_UPSERT, (PREFIX + key, encode(value)))
+            finished = None
+            if key.startswith(("outbox:telegram:", "digest-outbox:")):
+                finished = value.get("completed_ms")
+            elif key.startswith("decision:telegram:"):
+                finished = value.get("at_ms")
+            elif key.startswith("digest-skipped:"):
+                finished = value.get("through_end_ms")
+            if self.store.has_radar_cards and type(finished) is int:
+                self.store.db.execute(
+                    "INSERT OR REPLACE INTO radar_service_expiry VALUES(?,?)", (PREFIX + key, finished)
+                )
+            return
+
         from .storage_lifecycle import TERMINAL_DELIVERY
 
         if (
@@ -336,6 +385,10 @@ class History:
         self._delete_raw(key)
 
     def _delete_raw(self, key: str) -> None:
+        if not self.store.bounded:
+            self.store.db.execute("DELETE FROM runtime WHERE key=?", (PREFIX + key,))
+            return
+
         from .catalogue_write import deletion
 
         with deletion(self.store, PREFIX + key):
@@ -385,6 +438,8 @@ class History:
         return self.store.count_runtime(PREFIX + prefix)
 
     def version(self, kind: str, value: dict[str, Any]) -> None:
+        if self.store.personal_radar:
+            raise StateError("Archive revisions are unavailable in a personal radar database")
         from .catalogue_write import scope
 
         with scope(self.store):
@@ -433,43 +488,62 @@ class History:
                     self.put(version_key, packed)
             finally:
                 self.codec.source_stream = None
+        if (
+            self.store.has_radar_cards
+            and kind == "event"
+            and (head is None or value["revision"] > head["revision"])
+        ):
+            self.record_digest_signal(value)
         if not direct and (head is None or value["revision"] > head["revision"]):
             self.put(f"{kind}-head:{key}", self._head(kind, value, version_key, bounded=self.store.bounded))
 
-    def prune_pending(self, limit: int = 64) -> int:
-        """Caller owns the transaction. A missing job can never be retried."""
-        if not self.store.bounded:
-            return 0
-        counts = self.get("orphaned-pending-summary", {})
-        removed = 0
-        for pending, parent, field in (
-            ("outcome-pending:", "outcome-job:", "outcome_id"),
-            ("comparison-pending:", "comparison-job:", "event_id"),
-            ("analytics-gap-pending:", "analytics-gap:", "id"),
-            ("pending:telegram:", "outbox:telegram:", "delivery_id"),
-            ("agent:send-due:", "agent:outbox:", "delivery_id"),
-            ("digest-pending:", "digest-outbox:", "delivery_id"),
-        ):
-            for key, binding in self.items(pending, limit):
-                if (
-                    self.store.db.execute(
-                        "SELECT 1 FROM runtime WHERE key=?", (PREFIX + parent + binding[field],)
-                    ).fetchone()
-                    is None
-                ):
-                    self.delete(key)
-                    counts[pending + "EXPIRED_MISSING_PARENT"] = (
-                        counts.get(pending + "EXPIRED_MISSING_PARENT", 0) + 1
-                    )
-                    removed += 1
-        if removed:
-            self.put("orphaned-pending-summary", counts)
-        return removed
+    def record_digest_signal(self, value: dict[str, Any]) -> None:
+        self.store.db.execute(
+            "INSERT OR REPLACE INTO radar_digest_signal VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                value["event_id"],
+                value["market_observation_ms"],
+                value["episode_id"],
+                value["market_type"],
+                value["market_type"] + "/" + value["symbol"],
+                value["detector_id"],
+                value["direction"],
+                value["strength"],
+                value.get("metrics", {}).get("turnover_ratio"),
+            ),
+        )
 
-    def events(self, limit: int = 20) -> list[dict[str, Any]]:
-        return [
-            self.get(f"event-head:{v['event_id']}") for _, v in self.items("history:", limit, reverse=True)
-        ]
+    def save_movement(self, movement: dict[str, Any]) -> None:
+        self.store.db.execute(
+            "INSERT OR REPLACE INTO radar_movement VALUES(?,?,?,?,?,?)",
+            (
+                movement["episode_id"],
+                movement["state"],
+                movement["available_at_ms"],
+                movement["strength"],
+                movement.get("pending_notification"),
+                encode(movement),
+            ),
+        )
+
+    def save_signal(self, event: dict[str, Any]) -> None:
+        self.store.db.execute(
+            "INSERT INTO radar_signal_card(event_id,observed_ms,payload) VALUES(?,?,?)",
+            (event["event_id"], event["market_observation_ms"], encode(event)),
+        )
+        if event["live"]:
+            self.record_digest_signal(event)
+
+    def events(self, limit: int = 20, *, before: tuple[int, str] | None = None) -> list[dict[str, Any]]:
+        sql = "SELECT payload FROM radar_signal_card"
+        params: tuple[Any, ...] = ()
+        if before is not None:
+            sql += " WHERE (observed_ms,event_id)<(?,?)"
+            params = before
+        rows = self.store.db.execute(
+            sql + " ORDER BY observed_ms DESC,event_id DESC LIMIT ?", (*params, limit)
+        )
+        return [json.loads(row[0]) for row in rows]
 
     def diagnostics(self) -> dict[str, Any]:
         return {
@@ -490,10 +564,6 @@ class EventEngine:
         detector: Callable[..., Detection] = evaluate,
         *,
         source_revision: str = "UNSET",
-        on_event: Callable[[dict[str, Any]], None] | None = None,
-        on_episode: Callable[[dict[str, Any]], None] | None = None,
-        retain_enrichment: Callable[[str], bool] | None = None,
-        wide_universe: bool = False,
         watchlist_priority: Callable[[int], tuple[str, ...]] | None = None,
         on_watch_candidate: Callable[[dict[str, Any], list[Candle], OwnerSettings, float], None]
         | None = None,
@@ -502,12 +572,10 @@ class EventEngine:
             raise ValueError("Invalid detector source revision")
         self.store = store
         self.history = History(store)
+        self._retired_state_group = 0
+        self._retired_state_cursor = ""
         self.detector = detector
         self.source_revision = source_revision
-        self.on_event = on_event
-        self.on_episode = on_episode
-        self.retain_enrichment = retain_enrichment
-        self.wide_universe = wide_universe
         self.watchlist_priority = watchlist_priority
         self.on_watch_candidate = on_watch_candidate
         with store.db:
@@ -531,38 +599,22 @@ class EventEngine:
         key = "decision:telegram:" + event_id
         previous = self.history.get(key, {})
         value = {**value, "revision": previous.get("revision", 0) + 1}
-        self.history.put(f"{key}:{value['revision']:010d}", value)
-        compact = self.store.bounded and re.fullmatch(r"[0-9a-f-]{36}", event_id)
-        self.history.put(key, {DECISION_HEAD: value["revision"]} if compact else value)
+        if self.store.bounded:
+            # The legacy catalogue couples each decision head to an immutable revision.
+            self.history.put(f"{key}:{value['revision']:010d}", value)
+            self.history.put(key, {DECISION_HEAD: value["revision"]})
+        else:
+            self.history.put(key, value)
 
-    def _close_due(
-        self,
-        now_ms: int,
-        instrument: str | None = None,
-        *,
-        namespace: str = "active",
-        observation_ms: int | None = None,
-    ) -> None:
-        passive = namespace != "active"
-        prefix = namespace + ":" + (f"{instrument}/" if instrument is not None else "")
+    def _close_due(self, now_ms: int, instrument: str | None = None) -> None:
+        prefix = "active:" + (f"{instrument}/" if instrument is not None else "")
         for key, binding in self.history.items(prefix):
             episode = self.history.get("episode-head:" + binding["episode_id"])
-            if passive:
-                # Historical market time can lag wall time by hours. Replays
-                # advance that clock; wall time bounds stalled/restarted work.
-                max_life = now_ms - binding["opened_at_ms"] >= 3_600_000
-                inactive = now_ms - binding["last_received_ms"] >= 2 * episode["longest_tf_ms"]
-                if observation_ms is not None:
-                    max_life |= observation_ms - episode["started_ms"] >= 3_600_000
-                    inactive |= (
-                        observation_ms - binding["last_observation_ms"] >= 2 * episode["longest_tf_ms"]
-                    )
-            else:
-                max_life = now_ms - episode["started_ms"] >= 3_600_000
-                inactive = (
-                    now_ms - binding.get("last_observation_ms", episode["last_observation_ms"])
-                    >= 2 * episode["longest_tf_ms"]
-                )
+            max_life = now_ms - episode["started_ms"] >= 3_600_000
+            inactive = (
+                now_ms - binding.get("last_observation_ms", episode["last_observation_ms"])
+                >= 2 * episode["longest_tf_ms"]
+            )
             if not (max_life or inactive):
                 continue
             episode.update(
@@ -570,24 +622,60 @@ class EventEngine:
             )
             episode["revision"] += 1
             episode["available_at_ms"] = now_ms
-            self.history.version("episode", episode)
-            if self.on_episode is not None and not passive:
-                with exposed_conditions(self.history):
-                    self.on_episode(episode)
+            self.history.save_movement(episode)
             self.history.delete(key)
-            if passive:
-                continue  # Historical closure never blocks live re-arm.
             for condition in episode["conditions"]:
                 runtime = self.history.get(condition, {})
                 if runtime.get("non_signal_bars", 0) < 2:
                     runtime["blocked"] = True
                     self.history.put(condition, runtime)
 
+    def expire_retired_state(
+        self, instruments: Collection[str], discovered: Collection[str], now_ms: int
+    ) -> None:
+        """Sweep indexed symbol ranges after delivery with a bounded per-tick budget."""
+        if not self.store.personal_radar or not discovered:
+            return
+        deadline = time.monotonic() + 0.002
+        for _ in range(12):
+            self._visit_retired_state(instruments, discovered, now_ms)
+            if time.monotonic() >= deadline:
+                break
+
+    def _visit_retired_state(
+        self, instruments: Collection[str], discovered: Collection[str], now_ms: int
+    ) -> None:
+        groups = ("condition:", "diagnostic:", "context-diagnostic:")
+        prefix = PREFIX + groups[self._retired_state_group]
+        row = self.store.db.execute(
+            "SELECT key FROM runtime WHERE key>=? AND key<? ORDER BY key LIMIT 1",
+            (self._retired_state_cursor or prefix, upper(prefix)),
+        ).fetchone()
+        if row is None:
+            self._retired_state_group = (self._retired_state_group + 1) % len(groups)
+            self._retired_state_cursor = ""
+            return
+        key = row[0]
+        parts = key[len(prefix) :].split("/", 2)
+        if len(parts) != 3:
+            self._retired_state_cursor = key + "\x00"
+            return
+        market, symbol, _ = parts
+        start = f"{prefix}{market}/{symbol}/"
+        # The successor of the trailing slash excludes all keys for this exact instrument.
+        end = start[:-1] + "0"
+        if market in discovered and f"{market}/{symbol}" not in instruments:
+            with self.store.db:
+                self.store.db.execute(
+                    "DELETE FROM runtime WHERE key>=? AND key<? AND "
+                    "coalesce(json_extract(payload_json,'$.last_ms'),json_extract(payload_json,'$.at_ms'))<?",
+                    (start, end, now_ms - 3_600_000),
+                )
+        self._retired_state_cursor = end
+
     def tick(self, now_ms: int) -> None:
         with self.store.db:
             self._close_due(now_ms)
-            self._close_due(now_ms, namespace="historical-active")
-            self._close_due(now_ms, namespace="suppressed-active")
 
     def observe(
         self,
@@ -608,7 +696,7 @@ class EventEngine:
             raise StateError("Joined observation requires a producer transaction")
         if context_provider is not None and (source_context is not None or enrichment is not None):
             raise ValueError("Choose captured context or a synchronous context provider")
-        if not candles:
+        if not live or not candles:
             return
         snapshot = self.store.snapshot()
         current = candles[-1]
@@ -631,8 +719,6 @@ class EventEngine:
         callback_boundary = nullcontext if condition_independent_callbacks else exposed_conditions
         with self.store.db if commit else nullcontext(), condition_batch(self.history, stream):
             self._close_due(now_ms, instrument)
-            for namespace in ("historical-active", "suppressed-active"):
-                self._close_due(now_ms, instrument, namespace=namespace, observation_ms=current.end)
             for family, result in outputs:
                 diagnostic = f"diagnostic:{stream}:{family}"
                 if isinstance(result, Exception):
@@ -647,19 +733,17 @@ class EventEngine:
                     )
                     continue
                 self.history.delete(diagnostic)
+                if not 0 <= now_ms - current.end <= (2 if family == "breakout" else 1) * current.step:
+                    continue
                 directions = ("NEUTRAL",) if family in ("turnover", "volatility") else ("UP", "DOWN")
                 for direction in directions:
                     key = f"condition:{stream}:{family}:{direction}"
                     runtime = self.history.get(key, {"non_signal_bars": 2, "blocked": False, "last_ms": 0})
-                    ordered = current.end > runtime["last_ms"]
+                    if current.end <= runtime["last_ms"]:
+                        continue
                     signal = result.signal and result.direction == direction
                     recovered_rearm = False
-                    if (
-                        runtime["blocked"]
-                        and ordered
-                        and runtime["last_ms"] < current.start
-                        and len(candles) >= 3
-                    ):
+                    if runtime["blocked"] and runtime["last_ms"] < current.start and len(candles) >= 3:
                         # Recovery can establish two complete non-signal bars without replaying alerts.
                         try:
                             prior = [
@@ -672,65 +756,24 @@ class EventEngine:
                         if recovered_rearm:
                             runtime.update(blocked=False, non_signal_bars=2, last_ms=current.start)
                             self.history.put(key, runtime)
-                    timely = 0 <= now_ms - current.end <= (2 if family == "breakout" else 1) * current.step
-                    if ordered and timely:
-                        consecutive = runtime["last_ms"] == current.start
-                        runtime["non_signal_bars"] = (
-                            0 if signal else (runtime["non_signal_bars"] + 1 if consecutive else 1)
-                        )
-                        runtime["last_ms"] = current.end
-                        if runtime["non_signal_bars"] >= 2:
-                            runtime["blocked"] = False
-                        self.history.put(key, runtime)
-                    if not signal:
+                    consecutive = runtime["last_ms"] == current.start
+                    runtime["non_signal_bars"] = (
+                        0 if signal else (runtime["non_signal_bars"] + 1 if consecutive else 1)
+                    )
+                    runtime["last_ms"] = current.end
+                    if runtime["non_signal_bars"] >= 2:
+                        runtime["blocked"] = False
+                    self.history.put(key, runtime)
+                    if not signal or runtime["blocked"]:
                         continue
                     event_id = event_identity(
                         stream, family, VERSIONS[family], snapshot.revision, current.start
                     )
                     if self.history.get("event-head:" + event_id):
                         continue
-                    is_live = live and ordered and timely
-                    suppressed = is_live and runtime["blocked"]
-                    namespace = (
-                        "suppressed-active" if suppressed else "active" if is_live else "historical-active"
-                    )
-                    active_key = f"{namespace}:{instrument}/{direction}"
+                    active_key = f"active:{instrument}/{direction}"
                     binding = self.history.get(active_key)
                     episode = self.history.get("episode-head:" + binding["episode_id"]) if binding else None
-                    # A repeated/stale observation belonging to a live episode
-                    # is still that episode, never a parallel historical study.
-                    if not is_live:
-                        live_key = f"active:{instrument}/{direction}"
-                        live_binding = self.history.get(live_key)
-                        live_episode = (
-                            self.history.get("episode-head:" + live_binding["episode_id"])
-                            if live_binding
-                            else None
-                        )
-                        if live_episode is not None and current.end >= live_episode["started_ms"]:
-                            namespace, active_key = "active", live_key
-                            binding, episode = live_binding, live_episode
-                    promoted = False
-                    if is_live and not suppressed and episode is None:
-                        historical_key = f"historical-active:{instrument}/{direction}"
-                        historical = self.history.get(historical_key)
-                        if historical is not None:
-                            prior = self.history.get("episode-head:" + historical["episode_id"])
-                            if (
-                                prior["started_ms"] <= current.end
-                                and historical["last_observation_ms"] <= current.end
-                            ):
-                                episode = prior
-                                episode["state"] = "ACTIVE"
-                                binding = {"episode_id": episode["episode_id"]}
-                                self.history.delete(historical_key)
-                                promoted = True
-                    if suppressed:
-                        reason = "awaiting_rearm"
-                    elif not is_live:
-                        reason = "historical_observation"
-                    else:
-                        reason = "live_observation"
                     if episode is not None and binding is not None:
                         # Liveness is mutable stream state, not a research revision.
                         self.history.put(
@@ -742,11 +785,6 @@ class EventEngine:
                                     binding.get("last_observation_ms", episode["last_observation_ms"]),
                                     current.end,
                                 ),
-                                **(
-                                    {"last_received_ms": now_ms}
-                                    if namespace != "active" and current.end > binding["last_observation_ms"]
-                                    else {}
-                                ),
                             },
                         )
                         previous = episode["confirmations"].get(f"{family}/{tf}")
@@ -755,17 +793,13 @@ class EventEngine:
                             prior_event = self.history.get(
                                 f"event:{previous['event_id']}:{previous['revision']:010d}"
                             )
-                            same_parameters = prior_event["effective_parameters"] == effective_parameters(
-                                snapshot.settings, instrument
-                            )
-                        became_live = (
-                            is_live and not suppressed and previous and not previous.get("live", True)
-                        )
+                            same_parameters = prior_event is not None and prior_event[
+                                "effective_parameters"
+                            ] == effective_parameters(snapshot.settings, instrument)
                         if (
                             previous
                             and same_parameters
-                            and not promoted
-                            and not became_live
+                            and previous.get("live", True)
                             and result.strength < episode["strength"] * 1.5
                         ):
                             continue
@@ -781,11 +815,7 @@ class EventEngine:
                             "revision": 0,
                             "instrument": instrument,
                             "direction": direction,
-                            "state": "ACTIVE"
-                            if is_live and not suppressed
-                            else "SUPPRESSED"
-                            if suppressed
-                            else "HISTORICAL",
+                            "state": "ACTIVE",
                             "started_ms": current.end,
                             "origin_event_id": event_id,
                             "reference_time_ms": current.end,
@@ -799,18 +829,11 @@ class EventEngine:
                             "pending_notification": None,
                             "notification_sequence": 0,
                         }
-                        if self.retain_enrichment is not None:
-                            episode["outcome_selection_policy"] = "EPISODE_POOL_V1"
                         self.history.put(
                             active_key,
                             {
                                 "episode_id": episode_id,
                                 "last_observation_ms": current.end,
-                                **(
-                                    {"opened_at_ms": now_ms, "last_received_ms": now_ms}
-                                    if namespace != "active"
-                                    else {}
-                                ),
                             },
                         )
                     episode["revision"] += 1
@@ -822,8 +845,7 @@ class EventEngine:
                     episode["confirmations"][f"{family}/{tf}"] = {
                         "event_id": event_id,
                         "revision": 1,
-                        "live": (is_live and not suppressed)
-                        or bool(episode["confirmations"].get(f"{family}/{tf}", {}).get("live", False)),
+                        "live": True,
                         "detector": family,
                         "timeframe": tf,
                         "strength": result.strength,
@@ -834,31 +856,11 @@ class EventEngine:
                         "expires_at_ms": current.end + (4 if family == "breakout" else 2) * current.step,
                     }
                     multiplier = 2 if family == "breakout" else 1
-                    try:
-                        atr = atr14(candles)
-                    except ValueError:
-                        atr = None
-                    noise = max(2 * tick_size, 0.1 * atr) / current.close * 100 if atr is not None else None
-                    if noise is not None and not math.isfinite(noise):
-                        noise = None
-                    inputs = tuple(
-                        candles[
-                            -max(
-                                len(result.inputs) + (2 if recovered_rearm else 0),
-                                16 if atr is not None else 2,
-                            ) :
-                        ]
-                    )
-                    settings_payload = snapshot.settings.payload()
-                    if self.wide_universe:
-                        settings_payload["alert_universe_mode"] = "top"
                     event = {
-                        "schema": "cryptowatcher.event.v1",
+                        "schema": "cryptowatcher.event.v2",
                         "event_id": event_id,
                         "revision": 1,
                         "episode_id": episode["episode_id"],
-                        "outcome_unit": "EPISODE",
-                        "outcome_methodology_version": "2",
                         "episode_revision": episode["revision"],
                         "venue": "BYBIT",
                         "symbol": symbol,
@@ -867,7 +869,6 @@ class EventEngine:
                         "detector_id": family,
                         "detector_version": VERSIONS[family],
                         "settings_revision": snapshot.revision,
-                        "settings_snapshot": settings_payload,
                         "effective_parameters": effective_parameters(snapshot.settings, instrument),
                         "profile": snapshot.settings.profile,
                         "direction": direction,
@@ -885,49 +886,22 @@ class EventEngine:
                         "expires_at_ms": current.end + 2 * multiplier * current.step,
                         "completeness": "COMPLETE",
                         "tick_size": tick_size,
-                        "reference_atr14": atr,
-                        "continuation_threshold_pct": noise,
-                        "source_window_id": hashlib.sha256(
-                            encode([asdict(c) for c in inputs]).encode()
-                        ).hexdigest(),
-                        "source_inputs": [asdict(c) for c in inputs],
+                        "candle_close": current.close,
                         "source_context": source_context or {"ticker": None, "instrument": None},
-                        "enrichment": (
-                            enrichment or {"state": "UNAVAILABLE", "detector_input": False}
-                            if self.retain_enrichment is None
-                            or (enrichment and self.retain_enrichment(episode["episode_id"]))
-                            else {
-                                "state": "UNAVAILABLE",
-                                "reason": "OUTSIDE_EPISODE_POOL",
-                                "detector_input": False,
-                            }
-                        ),
+                        "enrichment": enrichment or {"state": "UNAVAILABLE", "detector_input": False},
                         "producer_source_revision": self.source_revision,
-                        "outcome_context_completeness": "COMPLETE"
-                        if noise is not None
-                        else "ATR_UNAVAILABLE"
-                        if atr is None
-                        else "NONFINITE_REFERENCE_THRESHOLD",
-                        "live": is_live and not suppressed,
-                        "observation_reason": reason,
+                        "live": True,
+                        "observation_reason": "live_observation",
                         "rearm_from_complete_sources": recovered_rearm,
                         "trading_authorized": False,
                         "model_invoked": False,
                     }
-                    if policy := episode.get("outcome_selection_policy"):
-                        event["outcome_selection_policy"] = policy
-                    if self.on_watch_candidate is not None and tf in BASE_TIMEFRAMES and event["live"]:
+                    if self.on_watch_candidate is not None and tf in BASE_TIMEFRAMES:
                         if freshness(event, now_ms) == "FRESH":
                             watch_candidate = event
-                    self.history.version("event", event)
-                    self.history.put(f"history:{current.end:016d}:{event_id}", {"event_id": event_id})
-                    self.history.put(
-                        f"episode-event:{episode['episode_id']}:{current.end:016d}:{event_id}",
-                        {"event_id": event_id},
-                    )
+                    self.history.save_signal(event)
                     if (
-                        event["live"]
-                        and freshness(event, now_ms) == "FRESH"
+                        freshness(event, now_ms) == "FRESH"
                         and family in snapshot.settings.alert_detectors
                         and tf in snapshot.settings.instrument_timeframes(instrument)
                     ):
@@ -937,9 +911,7 @@ class EventEngine:
                             event_id,
                             {
                                 "event_id": event_id,
-                                "reason": reason
-                                if not event["live"]
-                                else "detector_silent"
+                                "reason": "detector_silent"
                                 if family not in snapshot.settings.alert_detectors
                                 else "timeframe_silent"
                                 if tf not in snapshot.settings.instrument_timeframes(instrument)
@@ -948,12 +920,7 @@ class EventEngine:
                                 "at_ms": now_ms,
                             },
                         )
-                    self.history.version("episode", episode)
-                    if self.on_event is not None:
-                        with callback_boundary(self.history):
-                            self.on_event(
-                                event
-                            )  # Source, episode and all consumer intents share the transaction.
+                    self.history.save_movement(episode)
 
             if watch_candidate is not None and self.on_watch_candidate is not None:
                 self.on_watch_candidate(watch_candidate, candles, snapshot.settings, liquidity)
@@ -1022,14 +989,7 @@ class EventEngine:
         adds_priority = (
             change != "unchanged_episode"
             and notification_change(previous, signal) != "unchanged_episode"
-            and (
-                episode["instrument"] in watched
-                or (
-                    episode["started_ms"] < event["market_observation_ms"]
-                    and self.retain_enrichment is not None
-                    and self.retain_enrichment(episode["episode_id"])
-                )
-            )
+            and (episode["instrument"] in watched or episode["started_ms"] < event["market_observation_ms"])
         )
         coalesce = (
             candidate is not None
@@ -1062,6 +1022,11 @@ class EventEngine:
                     candidate["pending_key"] = telegram_pending_key(candidate)
                     track_priority_admission(self.store, candidate, now_ms)
                 if adds_priority:
+                    if not was_priority or event["market_observation_ms"] < candidate.get(
+                        "priority_close_ms", event["market_observation_ms"] + 1
+                    ):
+                        candidate["priority_receipt_ms"] = event["receipt_ms"]
+                        candidate["priority_detection_ms"] = event["detection_ms"]
                     for field, stamp in (
                         ("priority_close_ms", event["market_observation_ms"]),
                         ("priority_fresh_until_ms", event["fresh_until_ms"]),
@@ -1101,6 +1066,8 @@ class EventEngine:
             if predecessor is not None:
                 candidate["priority_predecessor_id"] = predecessor
             if adds_priority:
+                candidate["priority_receipt_ms"] = event["receipt_ms"]
+                candidate["priority_detection_ms"] = event["detection_ms"]
                 track_priority_admission(self.store, candidate, now_ms)
             candidate["pending_key"] = telegram_pending_key(candidate)
             self.history.put("outbox:telegram:" + candidate_id, candidate)
@@ -1130,7 +1097,8 @@ class EventEngine:
         eligible = [
             e
             for e in events
-            if e["detection_ms"] > cutoff
+            if e
+            and e["detection_ms"] > cutoff
             and e["live"]
             and e["settings_revision"] == settings.revision
             and e["detector_id"] in settings.settings.alert_detectors
@@ -1152,4 +1120,4 @@ class EventEngine:
                 if changed:
                     episode["revision"] += 1
                     episode["available_at_ms"] = now_ms
-                    self.history.version("episode", episode)
+                    self.history.save_movement(episode)

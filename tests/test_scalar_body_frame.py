@@ -297,7 +297,7 @@ def test_partial_sb2_publication_gc_and_pinned_reader_preserve_original_values(s
 
 def test_original_ceiling_singleton_preserves_exact_packet_publication_backup_and_gc(store):
     from cryptowatcher import shared_record_work as work
-    from cryptowatcher.shared_record_worker import read_batch
+    from tests.legacy_shared_batch import read_batch
 
     setup(store)
     packet_bundles.install(store.db)
@@ -390,7 +390,7 @@ def test_original_singleton_blob_damage_is_detected_after_warm_cache_without_sql
 
 
 def test_readonly_preparation_preflights_full_logical_packet_bound_before_main_publication(store):
-    from cryptowatcher.shared_record_worker import read_batch
+    from tests.legacy_shared_batch import read_batch
 
     setup(store)
     packet_bundles.install(store.db)
