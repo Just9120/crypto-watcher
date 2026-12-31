@@ -29,6 +29,7 @@ jobs:
           import os,re,subprocess
           revision=os.environ['EXPECTED_REVISION']
           assert re.fullmatch(r'[0-9a-f]{40}',revision)
+          assert revision == os.environ["GITHUB_SHA"]
           for ref in ('HEAD','refs/remotes/origin/main'):
               assert subprocess.check_output(['git','rev-parse',ref],text=True).strip()==revision
           PY

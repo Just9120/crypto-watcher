@@ -6,7 +6,9 @@ import subprocess
 
 # These files control validation only. CI still exercises changes to them.
 VALIDATION_ONLY = {
-    ".github/workflows/full-validation.yml",  # old path in the migration diff
+    ".github/workflows/ci.yml",
+    ".github/workflows/tiered-radar-validation.yml",
+    "tests/test_delivery.py",
     ".github/workflows/full-regression.yml",
     "scripts/impact.py",
     "tests/test_full_validation.py",

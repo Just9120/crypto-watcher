@@ -16,7 +16,7 @@ python -m cryptowatcher.radar_upgrade --source /data/legacy.sqlite3 --destinatio
 
 ## Документация
 
-- [Product scope и стабильные AC](docs/product_scope.md)
+- [Project Spec и критерии приёмки](docs/product_scope.md)
 - [State ownership, JSON compatibility и SQLite migration](docs/state_contract.md)
 - [Runtime boundaries](docs/architecture.md)
 - [CI/CD, VPS target, первая поставка и recovery](docs/runbooks/delivery.md)
@@ -109,7 +109,7 @@ python scripts/checks.py docs
 dev-зависимостями. Например, при правке CI/CD selector можно выбрать сценарий
 `python -m pytest -q tests/test_delivery.py::test_unknown_and_mixed_impact_require_code_checks`.
 Для автоформатирования Python передай затронутые файлы в `python -m ruff format`.
-На точном кандидате выполни отдельные REQUIRED из Validation Plan.
+Перед push ведущий сверяет совокупный diff и результаты точечных проверок на фактическом кандидате (§1 CI/CD Rules). Для изменений receiver и работы с БД действуют проверки идентичности, восстановления и совместимости на этапах, указанных в runbook (§2–3). Полная регрессия описана в §4, устройство и права pipeline — в §5–6, сверка привязок — в §7.
 Сначала прочитай сводку. При сбое открой относящийся к нему фрагмент лога.
 Успешную проверку повторяй при изменении входов, обязательном повторе или другой
 обоснованной причине.
@@ -162,7 +162,7 @@ pytesttemp и обычныйDocker cache остаются явно указан�
 
 В профиль не входят VPS/load/large-backup приёмка, visual Telegram, реальные
 Telegram и длительное наблюдение на VPS: для них нужны свои условия и Evidence.
-ОбычныеPR required jobs и post-merge release/CD сохраняют действующие gates;
+Обязательные проверки PR и post-merge release/CD сохраняют действующие gates;
 полный manual профиль их не запускает и не выдаёт себя за поставку.
 
 ### Штатные проверки GitHub Actions
@@ -170,13 +170,13 @@ Telegram и длительное наблюдение на VPS: для них н
 `python scripts/checks.py quality` включает проверку документации, Ruff lint/format и mypy.
 `python scripts/checks.py test` запускает всю обнаруженную pytest-серию. `python scripts/checks.py all` объединяет эти стадии.
 Workflow `CI` (`ci.yml`) на PR использует `scripts/impact.py` для выбора docs
-или профиля с `quality`, `test`, нагрузочной проверкой радара, проверкой
+или профиля с `checks.py all`, нагрузочной проверкой радара, проверкой
 образа и пакета. Влияющие на runtime изменения в `main` проходят `Deploy`
 (`release.yml`) на точном SHA через штатную проверку `all` и production gates.
 Путь `release.yml` — проектное исключение: production receiver сверяет его
 с записью GitHub при проверке происхождения артефакта. Имена environment
 и SSH credentials сохраняются до согласованной миграции receiver.
-Изменения только в профиле полной регрессии, его тесте, selector и документации
+Изменения только в PR CI, ручной диагностике, профиле полной регрессии, тестах pipeline из списка `VALIDATION_ONLY`, selector и документации
 проходят PR CI по обычным правилам. При push в `main` для такого набора
 `Deploy` завершает работу после `select`; ручная поставка сохраняет полный путь.
 Для diff только в корневых `.md` и `.md` под `docs/` `scripts/impact.py`
@@ -186,6 +186,8 @@ Workflow `CI` (`ci.yml`) на PR использует `scripts/impact.py` для
 проверяет diff, а сборка и `production` пропускаются для этого профиля. Ручной
 `workflow_dispatch` у `Deploy` выбирает сборку и поставку, поэтому для проверки
 документов применяется `python scripts/checks.py docs`.
+
+На кодовом PR проверку документации выполняет `checks.py all` внутри `validation`; отдельный job `documentation` пропускается. Неизвестные и смешанные изменения с runtime-файлами проходят обычную поставку.
 
 Для изменений кода отдельная задача `storage-boundary` воспроизводит две волны закрытия свечей на локальной SQLite с тестовыми транспортами. В отчёте доступны число предложенных и обработанных свечей, задержки приоритетных доставок, состояние очереди между волнами, время CPU и размер файлов. Результат хранится в артефакте GitHub Actions `radar-wave-…`.
 
