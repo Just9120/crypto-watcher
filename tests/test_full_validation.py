@@ -18,7 +18,9 @@ SHA = "a" * 40
 def test_regression_profile_changes_require_ci_and_preserve_production_gates():
     profile = [
         "README.md",
-        ".github/workflows/full-validation.yml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/tiered-radar-validation.yml",
+        "tests/test_delivery.py",
         ".github/workflows/full-regression.yml",
         "tests/test_full_validation.py",
         "scripts/impact.py",
@@ -122,6 +124,7 @@ def test_manual_workflow_has_no_delivery_schedule_or_credentials():
     assert workflow["permissions"] == {"contents": "read"}
     assert "secrets." not in text and "environment:" not in text
     assert "schedule:" not in text and "release.yml" not in text
+    assert 'assert revision == os.environ["GITHUB_SHA"]' in text
     assert "scripts/checks.py full" in text and '"$EXPECTED_REVISION"' in text
 
 

@@ -68,7 +68,7 @@ Owner export17:27:31–17:28:47 UTC подтвердил основные comman
 
 ## GitHub checks, artifact и environment
 
-Перед push выполни [локальный минимум](../../README.md#локальные-проверки-перед-push) по изменениям и рискам и отдельные REQUIRED из Validation Plan. Обычный PR использует GitHub-hosted CI. [Полная регрессия](../../README.md#полная-регрессия-exact-main-без-поставки) запускается отдельно по явному поручению на конкретный прогон и точный SHA `main`.
+Перед push выполни [локальный минимум](../../README.md#локальные-проверки-перед-push) по изменениям и рискам на актуальном кандидате (§1 CI/CD Rules). Обычный PR использует GitHub-hosted CI. [Полная регрессия](../../README.md#полная-регрессия-exact-main-без-поставки) запускается отдельно по явному поручению на конкретный прогон и точный SHA `main`.
 
 PR workflow `CI` запускается на `pull_request` к `main` в GitHub-hosted Ubuntu24.04 с Python3.11 и `contents:read`, без production secrets. Checkout проверяет PR test merge SHA. Selector включает suite и проверку образа для недокументационных и неизвестных входов. Для diff только в корневых `.md` и `.md` под `docs/` выполняются `select`, `documentation` и `ci-required`. Aggregate `ci-required` при `always()` проверяет success каждого применимого job. Сбой, отмена или неожиданный skip блокируют gate.
 

@@ -23,6 +23,8 @@ jobs:
           HEAD: ${{ github.sha }}
         run: python scripts/impact.py "$BASE" "$HEAD" >> "$GITHUB_OUTPUT"
   documentation:
+    needs: select
+    if: needs.select.outputs.code == 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -41,8 +43,7 @@ jobs:
       - run: python -m pip install --require-hashes -r requirements-dev.txt
       - run: uv pip check --python "$(command -v python)"
       - run: python scripts/build_native.py
-      - run: python scripts/checks.py quality
-      - run: python scripts/checks.py test
+      - run: python scripts/checks.py all
       - env:
           REVISION: ${{ github.sha }}
           RUN_ID: ${{ github.run_id }}
@@ -89,12 +90,13 @@ jobs:
           STORAGE_BOUNDARY: ${{ needs.storage-boundary.result }}
         run: |
           test "$SELECT" = success
-          test "$DOCUMENTATION" = success
           if [ "$CODE" = true ]; then
+            test "$DOCUMENTATION" = skipped
             test "$VALIDATION" = success
             test "$STORAGE_BOUNDARY" = success
           else
             test "$CODE" = false
+            test "$DOCUMENTATION" = success
             test "$VALIDATION" = skipped
             test "$STORAGE_BOUNDARY" = skipped
           fi

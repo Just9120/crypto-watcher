@@ -1,6 +1,9 @@
 import io
 import json
+import os
+import subprocess
 import tarfile
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -218,3 +221,37 @@ def test_workflow_trust_boundaries_and_pinned_actions():
     assert "StrictHostKeyChecking=yes" in client and "UserKnownHostsFile=" in client
     assert "IdentitiesOnly=yes" in client and "BatchMode=yes" in client
     assert "environment: production" in release
+
+
+@pytest.mark.parametrize(
+    "selection,docs,validation,wave,select,passed",
+    [
+        ("false", "success", "skipped", "skipped", "success", True),
+        ("true", "skipped", "success", "success", "success", True),
+        ("true", "skipped", "skipped", "success", "success", False),
+        ("true", "skipped", "success", "cancelled", "success", False),
+        ("false", "failure", "skipped", "skipped", "success", False),
+        ("false", "success", "skipped", "skipped", "failure", False),
+        ("", "skipped", "skipped", "skipped", "success", False),
+    ],
+)
+def test_required_gate_runs_actual_shell(selection, docs, validation, wave, select, passed):
+    root = Path(__file__).resolve().parents[1]
+    jobs = yaml.load((root / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]
+    assert jobs["documentation"]["if"] == "needs.select.outputs.code == 'false'"
+    assert jobs["validation"]["if"] == jobs["storage-boundary"]["if"] == "needs.select.outputs.code == 'true'"
+    command = jobs["ci-required"]["steps"][0]["run"]
+    shell = "bash"
+    if os.name == "nt":
+        git_exec = subprocess.check_output(["git", "--exec-path"], text=True).strip()
+        shell = str(Path(git_exec).parents[2] / "bin" / "bash.exe")
+    env = dict(
+        os.environ,
+        SELECT=select,
+        DOCUMENTATION=docs,
+        CODE=selection,
+        VALIDATION=validation,
+        STORAGE_BOUNDARY=wave,
+    )
+    result = subprocess.run([shell, "-e", "-c", command], env=env, check=False)
+    assert (result.returncode == 0) == passed
