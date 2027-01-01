@@ -1920,6 +1920,16 @@ class ControlDeck:
             ),
         )
 
+    @staticmethod
+    def is_legacy_alert_enable(update: Update) -> bool:
+        # The old Status action shared this callback with the notifications toggle.
+        markup = getattr(update.effective_message, "reply_markup", None)
+        return isinstance(markup, InlineKeyboardMarkup) and any(
+            button.callback_data == "ui:alerts:on:settings" and button.text == "Включить алерты"
+            for row in markup.inline_keyboard
+            for button in row
+        )
+
     async def history(self, update: Update, cursor: str = "", *, choose: bool = False) -> None:
         if cursor and not re.fullmatch(r"[0-9]{16}:[0-9a-f-]{36}", cursor):
             raise ConfigError("Некорректная страница истории")
@@ -2304,7 +2314,7 @@ class ControlDeck:
         target = self.c.history.get("target:telegram", {})
         if self.c.store.enabled() and target.get("state") == "BLOCKED":
             body = "⚠️ Алерты приостановлены\n\nРадар работает. Проверьте доступность чата и включите уведомления снова."
-            rows = [[("Возобновить", "ui:alerts:on:settings"), ("Статус", "ui:diagnostics:status")]]
+            rows = [[("Возобновить", "ui:alerts:resume"), ("Статус", "ui:diagnostics:status")]]
             back = None
         elif constrained or recovery_count:
             body = "\n".join(
@@ -3382,6 +3392,14 @@ class ControlDeck:
                 raise RevisionConflict("Список изменился. Откройте очистку заново")
         elif action == "alerts" and len(parts) == 2 and parts[1] in ("on", "off"):
             await self.c.command(update, "alerts", parts[1])
+        elif action == "alerts" and (
+            parts[1:] == ["resume"]
+            or parts[1:] == ["on", "settings"]
+            and not self.is_legacy_alert_enable(update)
+        ):
+            if self.c.store.enabled() and self.c.history.get("target:telegram", {}).get("state") == "BLOCKED":
+                self.c.delivery.resume()
+            await self.alerts(update, snapshot)
         elif (
             action == "alerts"
             and len(parts) == 3
