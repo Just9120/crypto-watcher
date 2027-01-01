@@ -191,6 +191,12 @@ async def test_watchlist_status_and_list_share_the_known_composition(infrastruct
                 assert "⚡ Автоотбор\n• LINK · Spot" in shown
             if command == "/watchlist" and pins:
                 assert "📌 Закреплены вручную\n• BTC · Spot и Perpetual" in shown
+            if command == "/watchlist":
+                back = request.effective_message.reply_text.call_args.kwargs["reply_markup"].inline_keyboard[
+                    -1
+                ][0]
+                assert back.callback_data == "ui:radar"
+                assert back.text == ("← Назад" if mode in ("unknown", "empty") else "← Радар")
     finally:
         await radar.close()
 
@@ -308,6 +314,120 @@ async def test_live_alert_actions_use_separate_card_and_pin_the_signal_market(in
         await controller.handle(update(callback=callback_button(choice, "ui:amu:")), None)
         assert store.mute_until(original) == 0
         assert store.enabled() and not controller.digest.preference()["enabled"]
+    finally:
+        await radar.close()
+
+
+@pytest.mark.parametrize("entry", ["alert", "manual"])
+@pytest.mark.parametrize("category", ["spot", "linear"])
+async def test_second_market_pin_opens_the_focused_watchlist_in_either_market_order(
+    infrastructure, store, entry, category
+):
+    from cryptowatcher.ingestion import BybitRadar
+
+    from .test_events import NOW, window
+    from .test_watchlist import populate
+
+    radar = BybitRadar(store)
+    initial = ("spot/BTCUSDT", "linear/BTCUSDT", "linear/ETHUSDT", "spot/LINKUSDT")
+    original, other = (
+        ("spot/SOLUSDT", "linear/SOLUSDT") if category == "spot" else ("linear/SOLUSDT", "spot/SOLUSDT")
+    )
+    market_label, other_label = ("Spot", "Perpetual") if category == "spot" else ("Perpetual", "Spot")
+    radar.instruments = populate((*initial, original, other))
+    radar.metadata_at = dict.fromkeys(("spot", "linear"), NOW)
+    radar.tickers = {key: {"turnover24h": "10000000", "lastPrice": "100"} for key in radar.instruments}
+    radar.server_now = lambda: NOW + 2000
+    controller = Controller(infrastructure, store, radar)
+    controller.change(watchlist=initial, active_detectors=("breakout",), alert_detectors=("breakout",))
+
+    async def tap(markup, label):
+        button = next(button for row in markup.inline_keyboard for button in row if button.text == label)
+        request = update(callback=button.callback_data)
+        request.effective_message.reply_markup = markup
+        await controller.handle(request, None)
+        response = (
+            request.callback_query.edit_message_text.await_args
+            or request.effective_message.reply_text.await_args
+        )
+        return request, response.args[0], response.kwargs["reply_markup"]
+
+    def labels(markup):
+        return [[button.text for button in row] for row in markup.inline_keyboard]
+
+    async def check_focus(card, instruments):
+        _, text, focus = await tap(card, "Мой список")
+        assert f"• SOL · {instruments}" in text
+        assert "• ETH · Perpetual\n• LINK · Spot\n• SOL · " in text
+        assert labels(focus) == [
+            ["Настроить SOL"],
+            ["📌 Закрепить", "Снять"],
+            ["Настройки монет", "Заглушения"],
+            ["Снять все закрепления"],
+            ["← Радар"],
+        ]
+        _, settings, _ = await tap(focus, "Настроить SOL")
+        assert settings.startswith(f"🎚 SOL · {market_label}")
+        _, radar_view, _ = await tap(focus, "← Радар")
+        assert radar_view.startswith("📡 Радар Bybit")
+
+    try:
+        if entry == "alert":
+            controller.engine.observe(
+                original + "/5m", window(NOW, "5m", 106), 10_000_000, 0.01, NOW, live=True
+            )
+            bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=10)))
+            await controller.delivery.send_due(bot, radar.server_now())
+            bot.send_message.assert_awaited_once()
+            alert = bot.send_message.await_args.kwargs["reply_markup"]
+            alert_before = alert.to_dict()
+            original_event = controller.history.events(1)[0]
+            opened, _, details = await tap(alert, "📋 Подробнее")
+            opened.callback_query.edit_message_text.assert_not_awaited()
+            _, first_body, first = await tap(details, "📌 Закрепить")
+            assert f"Можно добавить {other_label} на то же место." in first_body
+            add = "＋ Добавить " + other_label
+            assert labels(first) == [[add], ["Настроить SOL", "Мой список"], ["← Назад"]]
+            pinned = store.snapshot()
+            repeated, response, repeat = await tap(alert, "📌 Закрепить")
+            repeated.callback_query.edit_message_text.assert_not_awaited()
+            assert response == f"📌 SOL уже закреплён\n{market_label} · 4 из 10\n\nСписок не изменился."
+            assert labels(repeat) == [["Настроить SOL", "Мой список"], ["← Назад"]]
+            for card in (first, repeat):
+                _, back, _ = await tap(card, "← Назад")
+                assert back.startswith(f"📋 SOLUSDT · {market_label}")
+            assert store.snapshot() == pinned
+            await check_focus(repeat, market_label)
+            assert alert.to_dict() == alert_before
+        else:
+            await controller.handle(update(callback="ui:watchpin:" + category), None)
+            response = update("SOL")
+            await controller.handle(response, None)
+            first = response.effective_message.reply_text.await_args.kwargs["reply_markup"]
+            add = "＋ Добавить Perpetual" if category == "spot" else "Добавить Spot"
+            assert labels(first) == (
+                [[add], ["Настроить SOL"], ["← В меню"]]
+                if category == "spot"
+                else [[add, "Мой список"], ["← В меню"]]
+            )
+
+        assert store.snapshot().settings.instruments() == (*initial, original)
+        if entry == "alert" or category == "linear":
+            await check_focus(first, market_label)
+        _, body, both = await tap(first, add)
+        assert "📌 SOL закреплён на двух рынках" in body and "Мой список — 4 из 10" in body
+        assert labels(both) == [["SOL · Spot", "SOL · Perpetual"], ["Мой список"], ["← В меню"]]
+        assert store.snapshot().settings.instruments() == (*initial, original, other)
+        await check_focus(both, "Spot и Perpetual")
+        for name in ("Spot", "Perpetual"):
+            _, settings, _ = await tap(both, f"SOL · {name}")
+            assert settings.startswith(f"🎚 SOL · {name}")
+        _, home, _ = await tap(both, "← В меню")
+        assert home.startswith("📡 CryptoWatcher")
+        if entry == "alert":
+            assert alert.to_dict() == alert_before
+            assert controller.history.events(1)[0] == original_event
+            bot.send_message.assert_awaited_once()
     finally:
         await radar.close()
 

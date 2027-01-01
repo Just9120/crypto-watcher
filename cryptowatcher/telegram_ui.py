@@ -439,18 +439,7 @@ class ControlDeck:
                 watchlist.token(row.instrument, radar.instruments) == token
                 for row in watchlist.automatic(snapshot.settings, radar.instruments, radar.server_now())
             )
-            snapshot = self.c.store.update(
-                snapshot.revision,
-                snapshot.settings.changed(
-                    watchlist=selected,
-                    custom_pairs=tuple(
-                        key.split("/")[1]
-                        for key in selected
-                        if key.startswith(snapshot.settings.bybit_category + "/")
-                    ),
-                ),
-            )
-            self.c.store.put_runtime("last_poll_ts", 0)
+            snapshot = self.replace_pins(snapshot, selected)
         _, groups = self.watchlist_groups(snapshot)
         size = f"{len(groups)} из {WATCHLIST_LIMIT}"
         if compact and not second and (repeated or counterpart is None):
@@ -468,40 +457,32 @@ class ControlDeck:
                 keyboard([[("← Назад", f"ui:alertcard:more:{event_id}"), ("Меню", "ui:home")]], back=None),
             )
             return
-        rows = []
-        if counterpart in snapshot.settings.instruments():
-            text = (
-                f"📌 {token} закреплён на двух рынках\n\n• Spot и Perpetual\n• Мой список — {size}"
-                "\n\nДля каждого рынка действуют свои настройки."
+        label = short_market(category)
+        back = f"alertcard:more:{event_id}"
+        navigate = [
+            (f"Настроить {token}", "ui:instrument:" + original),
+            self.focused_watchlist(snapshot, original),
+        ]
+        if repeated and not second:
+            await self.c.send(
+                update,
+                f"📌 {token} уже закреплён\n{label} · {size}\n\nСписок не изменился.",
+                keyboard([navigate], back=back),
             )
-            if repeated:
-                text += "\nСписок не изменился."
-            spot, linear = (original, counterpart) if category == "spot" else (counterpart, original)
-            rows.append(
-                [
-                    (f"{token} · Spot", "ui:instrument:" + spot),
-                    (f"{token} · Perpetual", "ui:instrument:" + linear),
-                ]
+        elif counterpart is not None and counterpart in snapshot.settings.instruments():
+            await self.show_two_market_pin(
+                update, snapshot, original, (original, counterpart), size, repeated=repeated
             )
-            rows.append([("Мой список", "ui:watchlist")])
         else:
-            label = "Spot" if category == "spot" else "Perpetual"
-            other_label = "Spot" if other == "spot" else "Perpetual"
-            text = (
-                f"📌 {token} уже закреплён\n{label} · {size}\n\nСписок не изменился."
-                if repeated
-                else f"✅ {token} закреплён\n\n• Рынок — {label}\n• Мой список — {size}"
-            )
+            other_label = short_market(other)
+            text = f"✅ {token} закреплён\n\n• Рынок — {label}\n• Мой список — {size}"
+            rows = []
             if was_automatic:
                 text += "\n\nАвтоотбор заменён ручным приоритетом."
             if counterpart is not None:
-                if not repeated:
-                    text += f"\n\nМожно добавить {other_label} на то же место."
+                text += f"\n\nМожно добавить {other_label} на то же место."
                 rows.append([(f"＋ Добавить {other_label}", f"ui:alertcard:second:{event_id}")])
-            rows.append(
-                [(f"Настроить {token}", "ui:instrument:" + instrument), ("Мой список", "ui:watchlist")]
-            )
-        await self.c.send(update, text, keyboard(rows, back=f"alertcard:more:{event_id}"))
+            await self.c.send(update, text, keyboard([*rows, navigate], back=back))
 
     def dialog(self, update: Update) -> dict[str, Any]:
         chat = update.effective_chat
@@ -1506,12 +1487,15 @@ class ControlDeck:
         return manual, automatic, known
 
     @staticmethod
-    def watchlist_lines(groups: dict[str, list[str]]) -> list[str]:
+    def watchlist_lines(groups: dict[str, list[str]], *, separate: bool = False) -> list[str]:
         by_market: dict[tuple[str, ...], list[str]] = {}
+        lines = []
         for token, keys in groups.items():
             markets = tuple(kind for kind in SCAN_MARKETS if any(key.startswith(kind + "/") for key in keys))
-            by_market.setdefault(markets, []).append(token)
-        lines = []
+            if separate:
+                lines.append(f"• {token} · " + " и ".join(short_market(kind) for kind in markets))
+            else:
+                by_market.setdefault(markets, []).append(token)
         for markets, tokens in by_market.items():
             names = " и ".join(tokens) if len(tokens) <= 2 else ", ".join(tokens)
             lines.append(f"• {names} · " + " и ".join(short_market(kind) for kind in markets))
@@ -1535,7 +1519,7 @@ class ControlDeck:
             title = "✅ Список обновлён"
         lines = [title]
         if pinned:
-            lines.extend(["", "📌 Закреплены вручную", *self.watchlist_lines(pinned)])
+            lines.extend(["", "📌 Закреплены вручную", *self.watchlist_lines(pinned, separate=bool(focus))])
         elif result == "clear":
             lines.extend(["", "Ручных закреплений нет."])
         if auto:
@@ -1600,7 +1584,10 @@ class ControlDeck:
                 arrows.append(("Следующие →", f"ui:listpage:{(page + 1) * WATCHLIST_LIMIT}"))
             if arrows:
                 rows.append(arrows)
-        rows.append([("← Радар", "ui:radar")] if back == "radar" else [("← В меню", "ui:home")])
+        if back == "radar":
+            rows.append([("← Радар" if known and used else "← Назад", "ui:radar")])
+        else:
+            rows.append([("← В меню", "ui:home")])
         await self.c.send(update, "\n".join(lines), keyboard(rows, back=None))
 
     def replace_pins(self, snapshot: Snapshot, keys: tuple[str, ...]) -> Snapshot:
@@ -1662,7 +1649,39 @@ class ControlDeck:
         ]
         return matches[0] if len(matches) == 1 else None
 
-    async def watch_added(self, update: Update, before: Snapshot, after: Snapshot, key: str) -> None:
+    @staticmethod
+    def focused_watchlist(snapshot: Snapshot, key: str) -> tuple[str, str]:
+        index = snapshot.settings.instruments().index(key)
+        return "Мой список", f"ui:watchview:{index}:{snapshot.revision}"
+
+    async def show_two_market_pin(
+        self,
+        update: Update,
+        snapshot: Snapshot,
+        focus: str,
+        keys: tuple[str, ...],
+        size: str,
+        *,
+        repeated: bool = False,
+    ) -> None:
+        name = self.token(focus)
+        body = (
+            f"📌 {name} закреплён на двух рынках\n\n• Spot и Perpetual\n• Мой список — {size}"
+            "\n\nДля каждого рынка действуют свои настройки."
+        )
+        if repeated:
+            body += "\nСписок не изменился."
+        markets = [
+            (f"{name} · {short_market(kind)}", "ui:instrument:" + key)
+            for kind in SCAN_MARKETS
+            for key in keys
+            if key.startswith(kind + "/")
+        ]
+        await self.c.send(update, body, keyboard([markets, [self.focused_watchlist(snapshot, focus)]]))
+
+    async def watch_added(
+        self, update: Update, before: Snapshot, after: Snapshot, key: str, *, origin: str = ""
+    ) -> None:
         manual, auto, known = self.watchlist_parts(after)
         _, prior_auto, _ = self.watchlist_parts(before)
         name = self.token(key)
@@ -1675,7 +1694,7 @@ class ControlDeck:
             rows = [
                 [
                     (f"Настроить {name}", f"ui:watchfocus:{index}:{after.revision}"),
-                    ("Мой список", "ui:watchlist"),
+                    self.focused_watchlist(after, key),
                 ]
             ]
         elif name in prior_auto:
@@ -1684,15 +1703,9 @@ class ControlDeck:
                 f"• В списке по-прежнему {size}\n\n{name} останется после завершения движения."
             )
             rows = []
-        elif len(manual[name]) > 1:
-            body = f"📌 {name} закреплён на двух рынках\n\n• Spot и Perpetual\n• Мой список — {size}\n\nДля каждого рынка действуют свои настройки."
-            rows = [
-                [
-                    (f"{name} · {short_market(item.split('/')[0])}", "ui:instrument:" + item)
-                    for item in manual[name]
-                ],
-                [("Мой список", f"ui:watchview:{index}:{after.revision}")],
-            ]
+        elif len({item.split("/", 1)[0] for item in manual[name]}) > 1:
+            await self.show_two_market_pin(update, after, origin or key, tuple(manual[name]), size)
+            return
         else:
             body = f"✅ {name} закреплён\n{category} · {size}"
             add = (
@@ -1707,7 +1720,7 @@ class ControlDeck:
                 rows = [
                     [
                         *([add] if counterpart else []),
-                        ("Мой список", f"ui:watchview:{index}:{after.revision}"),
+                        self.focused_watchlist(after, key),
                     ]
                 ]
         await self.c.send(update, body, keyboard(rows))
@@ -3011,7 +3024,7 @@ class ControlDeck:
                     raise ConfigError("Второй рынок недоступен")
                 await radar.validate_instruments((counterpart,))
                 after = self.replace_pins(snapshot, tuple(dict.fromkeys((*keys, counterpart))))
-                await self.watch_added(update, snapshot, after, counterpart)
+                await self.watch_added(update, snapshot, after, counterpart, origin=key)
             else:
                 manual, _, _ = self.watchlist_parts(snapshot)
                 after = self.replace_pins(snapshot, keys[:index] + keys[index + 1 :])
