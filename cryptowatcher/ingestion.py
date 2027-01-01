@@ -1883,6 +1883,13 @@ class BybitRadar(BybitREST):
             key for key in self.watchlist.manual(settings, self.instruments) if settings.scans(key)
         ) + tuple(row.instrument for row in self.watchlist.automatic(settings, self.instruments, now_ms))
 
+    def instrument_discovery_pending(self, markets: frozenset[str]) -> bool:
+        return (
+            self._started
+            and markets.isdisjoint(self.market_errors)
+            and any(market not in self.metadata_at or market not in self.tickers_at for market in markets)
+        )
+
     async def validate_instruments(self, keys: tuple[str, ...]) -> None:
         settings = self.store.snapshot().settings
         for key in keys:

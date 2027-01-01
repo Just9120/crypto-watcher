@@ -2459,7 +2459,7 @@ async def test_persisted_ws_producer_durable_delivery_no_legacy_double_send(
     await controller.deliver(SimpleNamespace(bot=bot))
     bot.send_message.assert_awaited_once()
     text = bot.send_message.call_args.args[1]
-    assert "Совпадение цены и оборота" in text and "1m" in text
+    assert "Рост со всплеском оборота" in text and "1m" in text
     assert "Интенсивность" in text and "Оборот —" in text and "UTC ·" in text
     assert all(
         event["source_context"]["alert_candle"]["price_return"] == pytest.approx(100 * (106 / 103 - 1))

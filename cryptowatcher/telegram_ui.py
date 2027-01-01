@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
 import re
+import sqlite3
 import time
 import uuid
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
-from telegram.error import BadRequest
+from telegram.error import BadRequest, TelegramError
 
 from .config import (
     MAJOR_INSTRUMENTS,
@@ -25,6 +27,7 @@ from .config import (
 from .detector_config import FAMILIES, PARAMETERS, effective_parameters
 from .diagnostics import snapshot as diagnostic_snapshot
 from .ingestion import BybitRadar
+from .market import MarketError
 from .storage import RevisionConflict, Snapshot, read_snapshot
 from .telegram_views import (
     COMMAND_HELP,
@@ -59,11 +62,14 @@ if TYPE_CHECKING:
     from .bot import Controller
 
 INPUT = "ui:v2:input_by_chat"
+logger = logging.getLogger(__name__)
 CUSTOM = "ui:v1:custom_parameters"
 WELCOME_SEEN = "ui:welcome_seen"
 MARKET_CHOICES = {"both": SCAN_MARKETS, "spot": ("spot",), "linear": ("linear",)}
 EXCLUSION_PAGE_SIZE = 10
 PAGE_SIZE = 3
+WATCH_DISCOVERY_WAIT_SECONDS = 15.0
+WATCH_DISCOVERY_POLL_SECONDS = 0.25
 INSTRUMENT_FIELDS = {
     "price": ("price_move_min", "Порог цены"),
     "turnover": ("turnover_spike_min", "Порог оборота"),
@@ -77,6 +83,8 @@ class ControlDeck:
         self.digest_contexts: dict[str, dict[str, Any]] = {}
         self.promotions: dict[str, tuple[int, str]] = {}
         self.mute_controls: dict[str, tuple[str, float]] = {}
+        self.watch_validation: dict[int, asyncio.Task[None]] = {}
+        self.watch_tasks: set[asyncio.Task[None]] = set()
 
     @staticmethod
     def input_back(value: dict[str, Any]) -> str:
@@ -503,10 +511,24 @@ class ControlDeck:
 
     def cancel(self, update: Update) -> None:
         self.save_dialog(update, None)
+        chat = update.effective_chat
+        assert chat is not None
+        task = self.watch_validation.pop(chat.id, None)
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
 
     async def cancel_input(self, update: Update, value: dict[str, Any]) -> None:
+        chat = update.effective_chat
+        assert chat is not None
+        waiting = chat.id in self.watch_validation
         self.cancel(update)
-        if value.get("kind") == "exclude":
+        if waiting and value.get("kind") == "watchadd":
+            await self.c.send(
+                update,
+                "Ввод отменён\n\nИзменений нет.",
+                keyboard([[("Открыть список", "ui:watchlist")]], back=None),
+            )
+        elif value.get("kind") == "exclude":
             await self.radar_filters(update, self.c.store.snapshot(), self.input_back(value))
         elif value.get("kind") in ("watchadd", "setlist"):
             await self.watchlist(update, self.c.store.snapshot())
@@ -526,6 +548,18 @@ class ControlDeck:
             )
         else:
             await self.c.send(update, "Нет открытого ввода.", keyboard([]))
+
+    def threshold_input_open(self, update: Update) -> bool:
+        value = self.dialog(update)
+        return value.get("field") in PARAMETER_EDITOR or value.get("kind") == "instrument_parameter"
+
+    async def close_threshold_input(self, update: Update) -> None:
+        self.cancel(update)
+        await self.c.send(
+            update,
+            "Предыдущий ввод закрыт\n\nПорог не изменился. Можно продолжить в выбранном разделе.",
+            keyboard([[("Открыть настройки", "ui:settings")]], back=None),
+        )
 
     def remember_custom(self) -> None:
         s = self.c.store.snapshot().settings
@@ -985,6 +1019,10 @@ class ControlDeck:
         if text.casefold() in ("отмена", "назад", "/cancel"):
             await self.cancel_input(update, value)
             return True
+        chat = update.effective_chat
+        assert chat is not None
+        if chat.id in self.watch_validation:
+            return True
         snapshot = self.c.store.snapshot()
         if snapshot.revision != value["revision"] or time.time() - value.get("at", 0) > 900:
             self.cancel(update)
@@ -1015,43 +1053,19 @@ class ControlDeck:
             )
             if not pairs:
                 raise ConfigError("Нужна хотя бы одна монета")
-            if value["kind"] != "remove" and isinstance(self.c.market, BybitRadar):
-                if value["kind"] == "watchadd":
-                    await self.validate_watch_input(update, self.c.market, pairs, value["token"])
-                else:
-                    await self.c.market.validate_instruments(pairs)
-            # The same chat may cancel or replace its prompt while validation awaits.
-            if self.dialog(update).get("token") != value["token"]:
-                raise RevisionConflict("Ввод уже закрыт или заменён. Используйте текущую панель")
-            if self.c.store.snapshot().revision != snapshot.revision:
-                self.cancel(update)
-                raise RevisionConflict("Список изменился во время проверки. Откройте действие заново")
-            current = snapshot.settings.instruments()
-            selected = (
-                tuple(dict.fromkeys((*current, *pairs)))
-                if value["kind"] != "remove"
-                else tuple(p for p in current if p not in pairs)
-            )
-            if isinstance(self.c.market, BybitRadar):
-                try:
-                    self.c.market.watchlist.validate_change(current, selected, self.c.market.instruments)
-                except ConfigError:
-                    if value["kind"] != "watchadd":
-                        raise
-                    token = self.token(next((key for key in pairs if key not in current), pairs[0]))
-                    await self.c.send(
-                        update,
-                        f"⭐ Все {WATCHLIST_LIMIT} мест закреплены\n\nЧтобы добавить {token}, сначала снимите закрепление с другого токена. "
-                        "Второй рынок уже закреплённой монеты места не занимает.",
-                        keyboard([[("Снять закрепление", "ui:watchremove")]], back="watchlist"),
-                    )
+            radar = self.c.market
+            if value["kind"] != "remove" and isinstance(radar, BybitRadar):
+                markets = frozenset(key.split("/", 1)[0] for key in pairs)
+                if (
+                    value["kind"] == "watchadd"
+                    and all(snapshot.settings.scans(key) for key in pairs)
+                    and radar.instrument_discovery_pending(markets)
+                ):
+                    await self.begin_watch_validation(update, radar, pairs, value["token"], snapshot, markets)
                     return True
-            settings = snapshot.settings.changed(
-                watchlist=selected,
-                custom_pairs=tuple(
-                    p.split("/")[1] for p in selected if p.startswith(snapshot.settings.bybit_category + "/")
-                ),
-            )
+                await radar.validate_instruments(pairs)
+            await self.apply_watch_input(update, snapshot, pairs, value["token"], value["kind"])
+            return True
         elif value["kind"] == "instrument_parameter":
             field, _ = INSTRUMENT_FIELDS[value["field"]]
             instrument = value["instrument"]
@@ -1082,12 +1096,6 @@ class ControlDeck:
                 f"✅ {key.split('/', 1)[1]} · {short_market(category.lower())} исключена\n\nПара больше не участвует в отборе.",
                 keyboard([]),
             )
-            return True
-        if value["kind"] == "watchadd":
-            if len(pairs) == 1:
-                await self.watch_added(update, snapshot, after, pairs[0])
-            else:
-                await self.watchlist(update, after, result="replace")
             return True
         if value["kind"] == "instrument_parameter":
             name = self.token(instrument)
@@ -1148,27 +1156,121 @@ class ControlDeck:
         )
         return True
 
-    async def validate_watch_input(
-        self, update: Update, radar: BybitRadar, pairs: tuple[str, ...], token: str
+    async def apply_watch_input(
+        self, update: Update, snapshot: Snapshot, pairs: tuple[str, ...], token: str, kind: str
     ) -> None:
-        validation = asyncio.create_task(radar.validate_instruments(pairs))
-        try:
-            done, _ = await asyncio.wait((validation,), timeout=0.25)
-            if not done:
-                subject = "инструменты"
-                if len(pairs) == 1:
-                    kind, symbol = pairs[0].split("/", 1)
-                    subject = f"{symbol} · {short_market(kind)}"
+        if self.dialog(update).get("token") != token:
+            raise RevisionConflict("Ввод уже закрыт или заменён. Используйте текущую панель")
+        if self.c.store.snapshot().revision != snapshot.revision:
+            raise RevisionConflict("Список изменился во время проверки. Откройте действие заново")
+        current = snapshot.settings.instruments()
+        selected = (
+            tuple(key for key in current if key not in pairs)
+            if kind == "remove"
+            else tuple(dict.fromkeys((*current, *pairs)))
+        )
+        radar = self.c.market
+        if isinstance(radar, BybitRadar):
+            try:
+                radar.watchlist.validate_change(current, selected, radar.instruments)
+            except ConfigError:
+                if kind != "watchadd":
+                    raise
+                name = self.token(next((key for key in pairs if key not in current), pairs[0]))
                 await self.c.send(
                     update,
-                    f"⏳ Проверяю {subject}\n\nСверяю доступность и суточный оборот.",
-                    keyboard([[("Отмена", f"ui:cancel:{token}")]], back=None),
+                    f"⭐ Все {WATCHLIST_LIMIT} мест закреплены\n\nЧтобы добавить {name}, сначала снимите закрепление с другого токена. "
+                    "Второй рынок уже закреплённой монеты места не занимает.",
+                    keyboard([[("Снять закрепление", "ui:watchremove")]], back="watchlist"),
                 )
-            await validation
+                return
+        after = self.replace_pins(snapshot, selected)
+        self.cancel(update)
+        if isinstance(radar, BybitRadar):
+            radar.request_scope_refresh()
+        if kind == "watchadd":
+            if len(pairs) == 1:
+                await self.watch_added(update, snapshot, after, pairs[0])
+            else:
+                await self.watchlist(update, after, result="replace")
+        else:
+            await self.c.send(
+                update,
+                "Значение сохранено." if after != snapshot else "Значение уже установлено.",
+                keyboard([], back="radar"),
+            )
+
+    async def begin_watch_validation(
+        self,
+        update: Update,
+        radar: BybitRadar,
+        pairs: tuple[str, ...],
+        token: str,
+        snapshot: Snapshot,
+        markets: frozenset[str],
+    ) -> None:
+        chat = update.effective_chat
+        assert chat is not None
+        if chat.id in self.watch_validation:
+            return
+        subject = "инструменты"
+        if len(pairs) == 1:
+            kind, symbol = pairs[0].split("/", 1)
+            subject = f"{symbol} · {short_market(kind)}"
+        await self.c.send(
+            update,
+            f"⏳ Проверяю {subject}\n\nСверяю доступность и суточный оборот.",
+            keyboard([[("Отмена", f"ui:cancel:{token}")]], back=None),
+        )
+        if self.dialog(update).get("token") != token:
+            return
+        task = asyncio.create_task(
+            self.finish_watch_validation(update, radar, pairs, token, snapshot, markets, chat.id),
+            name="telegram:watch-validation",
+        )
+        self.watch_validation[chat.id] = task
+        self.watch_tasks.add(task)
+        task.add_done_callback(self.watch_tasks.discard)
+
+    async def finish_watch_validation(
+        self,
+        update: Update,
+        radar: BybitRadar,
+        pairs: tuple[str, ...],
+        token: str,
+        snapshot: Snapshot,
+        markets: frozenset[str],
+        chat_id: int,
+    ) -> None:
+        deadline = asyncio.get_running_loop().time() + WATCH_DISCOVERY_WAIT_SECONDS
+        try:
+            try:
+                while radar.instrument_discovery_pending(markets):
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise MarketError("instrument_discovery_timeout")
+                    await asyncio.sleep(WATCH_DISCOVERY_POLL_SECONDS)
+                    if self.dialog(update).get("token") != token:
+                        return
+                    if self.c.store.snapshot().revision != snapshot.revision:
+                        raise RevisionConflict("Список изменился во время проверки")
+                if not markets <= radar.metadata_at.keys() & radar.tickers_at.keys():
+                    raise MarketError("instrument_discovery_timeout")
+                await radar.validate_instruments(pairs)
+                await self.apply_watch_input(update, snapshot, pairs, token, "watchadd")
+            except (ConfigError, MarketError, RevisionConflict, sqlite3.Error) as exc:
+                if self.dialog(update).get("token") == token:
+                    await self.c.reply_ui_error(update, exc)
+        except TelegramError as exc:
+            logger.warning("Watchlist validation reply failed: %s", type(exc).__name__)
         finally:
-            if not validation.done():
-                validation.cancel()
-            await asyncio.gather(validation, return_exceptions=True)
+            if self.watch_validation.get(chat_id) is asyncio.current_task():
+                self.watch_validation.pop(chat_id)
+
+    async def close_watch_validation(self) -> None:
+        tasks = tuple(self.watch_tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def watchlist_groups(self, snapshot: Snapshot) -> tuple[tuple[str, ...], dict[str, list[str]]]:
         radar = self.c.market
@@ -2578,7 +2680,10 @@ class ControlDeck:
             return True
         if value.get("kind") in ("watchadd", "add"):
             back = "ui:watchpin:" + value["market"]
-            if "below liquidity floor" in reason:
+            if isinstance(exc, MarketError):
+                body = "Данные Bybit пока недоступны\n\nНе удалось проверить инструмент и суточный оборот. Список не изменился."
+                rows = [[("Повторить", back), ("Мой список", "ui:watchlist")]]
+            elif "below liquidity floor" in reason:
                 floor = local_amount(self.c.store.snapshot().settings.liquidity_floor_24h, compact=True)
                 entered = getattr(update.effective_message, "text", "")
                 radar = self.c.market

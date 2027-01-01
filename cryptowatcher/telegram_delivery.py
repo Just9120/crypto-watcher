@@ -368,7 +368,9 @@ class TelegramDelivery:
                     candidate["attempts"].append({"at_ms": clock(), "result": "IN_FLIGHT"})
                     self.history.put("outbox:telegram:" + candidate["delivery_id"], candidate)
                 # Persist before send. The same frozen text/identity is retained after an ambiguous ack.
-                options: dict[str, Any] = {"reply_markup": self.keyboard(event)}
+                options: dict[str, Any] = {
+                    "reply_markup": self.keyboard({**event, "notification_reason": candidate["reason"]})
+                }
                 if "text_entities" in candidate:
                     options["entities"] = MessageEntity.de_list(candidate["text_entities"], bot)
                 attempt = candidate["attempts"][-1]

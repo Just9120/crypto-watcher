@@ -1,16 +1,20 @@
+import asyncio
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from telegram import Message, Update, User
+from telegram import CallbackQuery, Message, Update, User
 from telegram.error import BadRequest, TelegramError
 
 from cryptowatcher.bot import COMMANDS, Controller, application
+from cryptowatcher.ingestion import BybitRadar
 from cryptowatcher.market import RadarResult
 from cryptowatcher.storage import Store
+from cryptowatcher.universe import classify
 
 from .conftest import update
+from .test_universe import metadata
 
 
 def result():
@@ -375,3 +379,115 @@ async def test_unknown_command_uses_the_real_ptb_router_and_current_bot(controll
     await app.process_update(command("/help@test_radar", owner))
     assert reply.await_count == 2
     assert reply.await_args.args[0].startswith("❔ Помощь")
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "discovered", "timed_out", "already_ready"])
+async def test_watch_discovery_keeps_the_ptb_update_queue_responsive(
+    infrastructure, store, monkeypatch, outcome
+):
+    radar = BybitRadar(store)
+    controller = Controller(infrastructure, store, radar)
+    release_discovery = asyncio.Event()
+
+    async def discover_locally():
+        await release_discovery.wait()
+        instrument, _ = classify("linear", metadata(symbol="SOLUSDT", market="linear"))
+        assert instrument is not None
+        now = asyncio.get_running_loop().time()
+        radar.instruments[instrument.key] = instrument
+        radar.tickers[instrument.key] = {"turnover24h": "9000000"}
+        radar.metadata_at["linear"] = radar.tickers_at["linear"] = now
+
+    async def hold():
+        await asyncio.Future()
+
+    monkeypatch.setattr(radar, "_manager", discover_locally)
+    for name in ("_diagnostic_loop", "_configuration_loop", "_worker"):
+        monkeypatch.setattr(radar, name, hold)
+    monkeypatch.setattr("cryptowatcher.telegram_ui.WATCH_DISCOVERY_POLL_SECONDS", 0.01)
+    if outcome == "timed_out":
+        monkeypatch.setattr("cryptowatcher.telegram_ui.WATCH_DISCOVERY_WAIT_SECONDS", 0.15)
+
+    app = application(controller)
+    assert app.update_processor.max_concurrent_updates == 1
+    reply, edit, answer = AsyncMock(), AsyncMock(), AsyncMock()
+    monkeypatch.setattr(Message, "reply_text", reply)
+    monkeypatch.setattr(CallbackQuery, "edit_message_text", edit)
+    monkeypatch.setattr(CallbackQuery, "answer", answer)
+    object.__setattr__(app, "_initialized", True)
+    account = User(infrastructure.expected_bot_id, "Radar", True, username="test_radar")
+    object.__setattr__(app.bot, "_bot_user", account)
+    for job in app.job_queue.jobs():
+        job.schedule_removal()
+
+    owner = {"id": store.owner_id, "first_name": "Owner", "is_bot": False}
+    message = {"message_id": 1, "date": 1_900_000_000, "chat": {"id": store.owner_id, "type": "private"}}
+
+    async def send_update(*, text=None, callback=None):
+        if callback is None:
+            data = {"message": {**message, "from": owner, "text": text}}
+        else:
+            data = {
+                "callback_query": {
+                    "id": "1",
+                    "from": owner,
+                    "chat_instance": "owner",
+                    "data": callback,
+                    "message": {**message, "from": account.to_dict(), "text": "Открытая панель"},
+                }
+            }
+        await app.update_queue.put(Update.de_json({"update_id": 1, **data}, app.bot))
+        await asyncio.wait_for(app.update_queue.join(), timeout=2)
+
+    await radar.start()
+    started = store.snapshot()
+    await app.start()
+    try:
+        await send_update(callback="ui:watchpin:linear")
+        before = edit.await_args.kwargs["reply_markup"]
+        prompt_cancel = before.inline_keyboard[-1][0].callback_data
+        await send_update(callback=prompt_cancel)
+        assert edit.await_args.args[0].startswith("⭐ Мой список")
+        await send_update(callback="ui:watchpin:linear")
+
+        if outcome == "already_ready":
+            release_discovery.set()
+            await radar._tasks[0]
+        await send_update(text="SOL")
+
+        if outcome == "already_ready":
+            assert reply.await_args.args[0].startswith("✅ SOL закреплён")
+            assert not controller.ui.watch_tasks
+        else:
+            assert (
+                reply.await_args.args[0]
+                == "⏳ Проверяю SOLUSDT · Perpetual\n\nСверяю доступность и суточный оборот."
+            )
+            (pending,) = controller.ui.watch_tasks
+            assert store.snapshot() == started and not pending.done()
+            if outcome == "cancelled":
+                cancel = reply.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+                await send_update(callback=cancel)
+                assert edit.await_args.args[0] == "Ввод отменён\n\nИзменений нет."
+                assert edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text == "Открыть список"
+                release_discovery.set()
+                await radar._tasks[0]
+                await asyncio.gather(pending, return_exceptions=True)
+                assert pending.cancelled()
+                reply.assert_awaited_once()
+            else:
+                if outcome == "discovered":
+                    release_discovery.set()
+                await asyncio.wait_for(pending, timeout=2)
+        if outcome in ("already_ready", "discovered"):
+            assert store.snapshot().settings.instruments() == ("linear/SOLUSDT",)
+            assert reply.await_args.args[0].startswith("✅ SOL закреплён")
+        else:
+            assert store.snapshot() == started
+            if outcome == "timed_out":
+                assert reply.await_args.args[0].startswith("Данные Bybit пока недоступны")
+        assert not controller.ui.watch_validation
+    finally:
+        await app.stop()
+        await controller.ui.close_watch_validation()
+        await radar.close()

@@ -86,10 +86,16 @@ async def test_scheduled_statistics_and_back_use_original_period_after_ack_and_r
         await restored.handle(request, None)
         details = request.callback_query.edit_message_text.call_args
         assert period in details.args[0]
-        assert (
-            "Spot USDT · движений: 2" in details.args[0] and "USDT Perpetual · движений: 1" in details.args[0]
-        )
+        assert "Spot · 2 движения" in details.args[0] and "Perpetual · 1 движение" in details.args[0]
         back = details.kwargs["reply_markup"].inline_keyboard[-1][0].callback_data
+        request = update(callback=back)
+        await restored.handle(request, None)
+        assert request.callback_query.edit_message_text.call_args.args[0] == sent.args[1]
+        schedule = update(callback=keyboard[0][1].callback_data)
+        await restored.handle(schedule, None)
+        schedule_card = schedule.callback_query.edit_message_text.call_args
+        assert "Дайджест включён" in schedule_card.args[0]
+        back = schedule_card.kwargs["reply_markup"].inline_keyboard[-1][0].callback_data
         request = update(callback=back)
         await restored.handle(request, None)
         assert request.callback_query.edit_message_text.call_args.args[0] == sent.args[1]

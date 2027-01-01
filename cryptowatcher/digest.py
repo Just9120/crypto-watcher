@@ -419,7 +419,7 @@ class Digest:
                             [
                                 [
                                     ("Статистика", "ui:digeststats:" + candidate["delivery_id"]),
-                                    ("Расписание", "ui:digestschedule"),
+                                    ("Расписание", "ui:digestschedule:" + candidate["delivery_id"]),
                                 ],
                                 [("⭐ Мой список", "ui:watchlist")],
                             ],

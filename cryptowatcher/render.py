@@ -141,20 +141,31 @@ def event_keyboard(event: dict[str, Any], *, history_token: str | None = None) -
     )
 
 
+def independent_movement(event: dict[str, Any], reason: str) -> bool:
+    return reason == "first_detection" and bool(event.get("rearm_from_complete_sources"))
+
+
 def live_alert_keyboard(event: dict[str, Any]) -> InlineKeyboardMarkup:
     identity = event["event_id"]
+    independent = independent_movement(event, event.get("notification_reason", "first_detection"))
     return InlineKeyboardMarkup(
         [
             [
                 InlineKeyboardButton(
-                    "📈 Открыть на Bybit ↗", url=trade_url(event["symbol"], event["market_type"])
+                    "Открыть Bybit ↗" if independent else "📈 Открыть на Bybit ↗",
+                    url=trade_url(event["symbol"], event["market_type"]),
                 )
             ],
             [
                 InlineKeyboardButton("📌 Закрепить", callback_data="al:pin:" + identity),
                 InlineKeyboardButton("🔕 Заглушить", callback_data="al:mute:" + identity),
             ],
-            [InlineKeyboardButton("📋 Подробнее", callback_data="al:more:" + identity)],
+            [
+                InlineKeyboardButton(
+                    "Подробнее" if independent else "📋 Подробнее",
+                    callback_data="ui:freshnessterms" if independent else "al:more:" + identity,
+                )
+            ],
         ]
     )
 
@@ -180,7 +191,13 @@ def alert_details_keyboard(
         header = [
             [InlineKeyboardButton("Открыть Bybit ↗", url=trade_url(event["symbol"], event["market_type"]))]
         ]
-        footer = [[InlineKeyboardButton("Как читать", callback_data="ui:terms:" + eid)]]
+        actions = [InlineKeyboardButton("Как читать", callback_data="ui:terms:" + eid)]
+        context = event.get("enrichment") or {}
+        if event["market_type"] == "spot" and (
+            context.get("metrics") or spot_without_perpetual("spot", context)
+        ):
+            actions.append(InlineKeyboardButton("Фьючерсы", callback_data=prefix + "futures:" + eid))
+        footer = [actions]
     if legacy:
         footer.extend(
             [
@@ -520,7 +537,7 @@ def notification_text(event: dict[str, Any], candidate: dict[str, Any], now_ms: 
             direction, "Движение усилилось"
         ),
     }
-    independent = reason == "first_detection" and bool(event.get("rearm_from_complete_sources"))
+    independent = independent_movement(event, reason)
     title = (
         "Новое движение цены"
         if independent and family == "price"

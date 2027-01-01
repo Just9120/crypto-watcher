@@ -115,6 +115,34 @@ MENU_ACTIONS = {
     "📋 Дайджест": "digest",
     "❔ Помощь": "help",
 }
+PANEL_NAVIGATION = frozenset(
+    (
+        "home",
+        "start",
+        "help",
+        "status",
+        "settings",
+        "radar",
+        "watchlist",
+        "history",
+        "digest",
+        "diagnostics",
+        "alerts",
+        "profiles",
+        "detectors",
+        "parameters",
+        "parameter_group",
+        "instruments",
+        "enrichment",
+        "digestschedule",
+        "terms",
+        "mutes",
+        "card",
+        "radarfilters",
+        "detector_activity",
+        "commands",
+    )
+)
 PUBLISHED_COMMANDS = (
     "start",
     "status",
@@ -336,7 +364,16 @@ class Controller:
         try:
             if update.callback_query:
                 parts = str(update.callback_query.data or "").split(":", 2)
-                input_closed = False
+                if (
+                    len(parts) >= 2
+                    and parts[0] == "ui"
+                    and parts[1] in PANEL_NAVIGATION
+                    and (len(parts) == 2 or parts[1] in ("parameter_group", "radarfilters", "diagnostics"))
+                    and self.ui.threshold_input_open(update)
+                ):
+                    await update.callback_query.answer()
+                    await self.ui.close_threshold_input(update)
+                    return
                 if parts[:2] not in (
                     ["ui", "cancel"],
                     ["ui", "input"],
@@ -348,23 +385,28 @@ class Controller:
                     ["ui", "setlistapply"],
                     ["ui", "muteapply"],
                 ):
-                    input_closed = self.ui.dialog(update).get("kind") in (
-                        "field",
-                        "setting",
-                        "instrument_parameter",
-                    )
                     self.ui.cancel(update)
-                await self.callback(update, context, input_closed=input_closed)
+                await self.callback(update, context)
             elif update.effective_message and update.effective_message.text:
                 text = update.effective_message.text.strip()
                 if text.startswith("/"):
                     parts = text.split(maxsplit=1)
                     command = parts[0][1:].split("@", 1)[0].lower()
                     raw = parts[1] if len(parts) > 1 else ""
+                    if (
+                        command in PANEL_NAVIGATION
+                        and (not raw or command == "digest" and raw == "now")
+                        and self.ui.threshold_input_open(update)
+                    ):
+                        await self.ui.close_threshold_input(update)
+                        return
                     if command not in ("input", "cancel"):
                         self.ui.cancel(update)
                 elif text in MENU_ACTIONS:
                     command, raw = MENU_ACTIONS[text], ""
+                    if command in PANEL_NAVIGATION and self.ui.threshold_input_open(update):
+                        await self.ui.close_threshold_input(update)
+                        return
                     self.ui.cancel(update)
                 else:
                     if await self.ui.input(update, text):
@@ -373,21 +415,9 @@ class Controller:
                 action = command if command in COMMANDS or command in MENU_ACTIONS.values() else "input"
                 logger.info("Telegram UI request command=%s queued_seconds=%s", action, queued)
                 await self.command(update, command, raw)
-        except (ConfigError, RevisionConflict) as exc:
+        except (ConfigError, RevisionConflict, MarketError, sqlite3.Error) as exc:
             outcome = type(exc).__name__
-            if not await self.ui.show_error(update, exc):
-                await self.send(update, f"Действие не выполнено: {exc}. Активные значения сохранены.")
-        except MarketError as exc:
-            outcome = "MarketError"
-            if not await self.ui.show_error(update, exc):
-                await self.send(update, "Данные временно недоступны. Подробности в диагностике.")
-        except sqlite3.Error as exc:
-            outcome = type(exc).__name__
-            await self.send(
-                update,
-                "⚠️ Не удалось сохранить изменения\n\nОткройте текущие значения перед повторной попыткой.",
-                keyboard([[("Проверить значения", "ui:settings")]], back=None),
-            )
+            await self.reply_ui_error(update, exc)
         except TelegramError as exc:
             # A timeout may have delivered the original reply. A second send
             # creates misleading late errors and extra traffic behind that ACK.
@@ -402,6 +432,19 @@ class Controller:
                 outcome,
                 time.monotonic() - began,
             )
+
+    async def reply_ui_error(self, update: Update, exc: Exception) -> None:
+        if isinstance(exc, sqlite3.Error):
+            await self.send(
+                update,
+                "⚠️ Не удалось сохранить изменения\n\nОткройте текущие значения перед повторной попыткой.",
+                keyboard([[("Проверить значения", "ui:settings")]], back=None),
+            )
+        elif not await self.ui.show_error(update, exc):
+            if isinstance(exc, MarketError):
+                await self.send(update, "Данные временно недоступны. Подробности в диагностике.")
+            else:
+                await self.send(update, f"Действие не выполнено: {exc}. Активные значения сохранены.")
 
     async def command(self, update: Update, command: str, raw: str = "") -> None:
         if await self.ui.command(update, command, raw):
@@ -502,16 +545,11 @@ class Controller:
                 keyboard([[("Команды", "ui:commands")]]),
             )
 
-    async def callback(
-        self, update: Update, context: ContextTypes.DEFAULT_TYPE, *, input_closed: bool = False
-    ) -> None:
+    async def callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
         if query is None:
             return
-        if input_closed:
-            await query.answer("Предыдущий ввод закрыт. Порог не изменился.")
-        else:
-            await query.answer()
+        await query.answer()
         parts = str(query.data or "").split(":")
         if parts[0] == "ui":
             await self.ui.callback(update, parts[1:])
@@ -806,6 +844,7 @@ def application(controller: Controller) -> Application[Any, Any, Any, Any, Any, 
             await controller.market.start()
 
     async def stop(app: Application[Any, Any, Any, Any, Any, Any]) -> None:
+        await controller.ui.close_watch_validation()
         await controller.delivery.close_audit()
 
     async def shutdown(app: Application[Any, Any, Any, Any, Any, Any]) -> None:

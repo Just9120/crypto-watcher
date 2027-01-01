@@ -418,6 +418,31 @@ async def test_per_tf_edit_and_explicit_all_tf_scope(deck):
     assert {p["price_" + tf] for tf in ("1m", "3m", "5m", "15m")} == {3}
 
 
+@pytest.mark.parametrize("destination", ["ui:settings", "/settings", "⚙️ Настройки"])
+async def test_navigation_during_threshold_input_shows_confirmation(deck, destination):
+    snapshot = deck.store.snapshot()
+    await deck.handle(update(callback="ui:field:price_5m"), None)
+    assert deck.store.get_runtime(INPUT)
+    request = update(callback=destination) if destination.startswith("ui:") else update(destination)
+    await deck.handle(request, None)
+    shown = (
+        request.callback_query.edit_message_text
+        if request.callback_query
+        else request.effective_message.reply_text
+    ).await_args
+    assert (
+        shown.args[0] == "Предыдущий ввод закрыт\n\nПорог не изменился. Можно продолжить в выбранном разделе."
+    )
+    (button,) = shown.kwargs["reply_markup"].inline_keyboard[0]
+    assert (button.text, button.callback_data) == ("Открыть настройки", "ui:settings")
+    assert not deck.store.get_runtime(INPUT)
+    await deck.handle(update("99"), None)
+    assert deck.store.snapshot() == snapshot
+    request = update(callback=button.callback_data)
+    await deck.handle(request, None)
+    assert request.callback_query.edit_message_text.await_args.args[0].startswith("⚙️ Настройки радара")
+
+
 async def test_profile_preview_restore_and_stale_apply_do_not_lose_custom(deck):
     deck.change(price_move_min=7)
     original = deck.store.snapshot()
