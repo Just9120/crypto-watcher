@@ -303,6 +303,42 @@ def test_two_complete_recovered_non_signal_bars_rearm_after_restart(state):
         reopened.close()
 
 
+async def test_independent_alert_after_completed_movement_uses_its_telegram_buttons(state):
+    from cryptowatcher.render import live_alert_keyboard, notification_text
+
+    snapshot = state.snapshot()
+    state.update(
+        snapshot.revision, snapshot.settings.changed(active_detectors=("price",), alert_detectors=("price",))
+    )
+    engine = EventEngine(state, selected("price"))
+    transport = TelegramDelivery(state, state.owner_id, notification_text, live_alert_keyboard)
+    bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=5)))
+
+    observe(engine)
+    await transport.send_due(bot, NOW + 2_000)
+    first = bot.send_message.await_args
+    assert first.kwargs["reply_markup"].inline_keyboard[-1][0].text == "📋 Подробнее"
+    assert "Новое движение цены" not in first.args[1]
+    engine.tick(NOW + 120_000)
+    assert not engine.history.items("active:")
+
+    rearmed_at = NOW + 180_000
+    observe(engine, rearmed_at)
+    event = engine.history.events(1)[0]
+    assert event["rearm_from_complete_sources"]
+    await transport.send_due(bot, rearmed_at + 2_000)
+    latest = bot.send_message.await_args
+    assert "⚡ Новое движение цены\n• Предыдущее движение завершено" in latest.args[1]
+    markup = latest.kwargs["reply_markup"].inline_keyboard
+    assert [[item.text for item in row] for row in markup] == [
+        ["Открыть Bybit ↗"],
+        ["📌 Закрепить", "🔕 Заглушить"],
+        ["Подробнее"],
+    ]
+    assert markup[0][0].url.endswith("/trade/spot/BTC/USDT")
+    assert markup[-1][0].callback_data == "ui:freshnessterms"
+
+
 def test_signal_and_movement_do_not_create_research_history(state):
     engine = EventEngine(state, selected("composite"))
     observe(engine)

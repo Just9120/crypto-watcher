@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import time
 import uuid
 import zlib
@@ -56,7 +57,7 @@ from .sources import Candle
 from .storage import RevisionConflict, Store
 from .telegram_delivery import TelegramDelivery
 from .telegram_ui import ControlDeck
-from .telegram_views import split_message
+from .telegram_views import keyboard, panel_entities, split_message
 
 logger = logging.getLogger(__name__)
 COMMANDS = {
@@ -114,6 +115,34 @@ MENU_ACTIONS = {
     "📋 Дайджест": "digest",
     "❔ Помощь": "help",
 }
+PANEL_NAVIGATION = frozenset(
+    (
+        "home",
+        "start",
+        "help",
+        "status",
+        "settings",
+        "radar",
+        "watchlist",
+        "history",
+        "digest",
+        "diagnostics",
+        "alerts",
+        "profiles",
+        "detectors",
+        "parameters",
+        "parameter_group",
+        "instruments",
+        "enrichment",
+        "digestschedule",
+        "terms",
+        "mutes",
+        "card",
+        "radarfilters",
+        "detector_activity",
+        "commands",
+    )
+)
 PUBLISHED_COMMANDS = (
     "start",
     "status",
@@ -273,7 +302,9 @@ class Controller:
             and len(chunks) == 1
         ):
             try:
-                await query.edit_message_text(chunks[0], reply_markup=markup)
+                await query.edit_message_text(
+                    chunks[0], reply_markup=markup, entities=panel_entities(chunks[0], title=True)
+                )
                 return
             except BadRequest as exc:
                 reason = str(exc).lower()
@@ -282,7 +313,11 @@ class Controller:
                 if "message to edit not found" not in reason and "message can't be edited" not in reason:
                     raise
         for index, chunk in enumerate(chunks):
-            await message.reply_text(chunk, reply_markup=markup if index == len(chunks) - 1 else None)
+            await message.reply_text(
+                chunk,
+                reply_markup=markup if index == len(chunks) - 1 else None,
+                entities=panel_entities(chunk, title=index == 0),
+            )
 
     def change(self, **values: Any) -> None:
         snapshot = self.store.snapshot()
@@ -316,7 +351,10 @@ class Controller:
     async def handle(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not authorized(update, self.infrastructure):
             if update.callback_query:
-                await update.callback_query.answer("Нет доступа", show_alert=True)
+                await update.callback_query.answer(
+                    "🔒 Радар доступен только владельцу\n\nОткройте личный чат с ботом из подключённого аккаунта.",
+                    show_alert=True,
+                )
             return
         began = time.monotonic()
         action = "callback" if update.callback_query else "input"
@@ -326,7 +364,27 @@ class Controller:
         try:
             if update.callback_query:
                 parts = str(update.callback_query.data or "").split(":", 2)
-                if parts[:2] not in (["ui", "cancel"], ["ui", "input"], ["ui", "digestinput"]):
+                if (
+                    len(parts) >= 2
+                    and parts[0] == "ui"
+                    and parts[1] in PANEL_NAVIGATION
+                    and (len(parts) == 2 or parts[1] in ("parameter_group", "radarfilters", "diagnostics"))
+                    and self.ui.threshold_input_open(update)
+                ):
+                    await update.callback_query.answer()
+                    await self.ui.close_threshold_input(update)
+                    return
+                if parts[:2] not in (
+                    ["ui", "cancel"],
+                    ["ui", "input"],
+                    ["ui", "digestinput"],
+                    ["ui", "excludeinput"],
+                    ["ui", "watchinput"],
+                    ["ui", "panelinput"],
+                    ["ui", "retryinput"],
+                    ["ui", "setlistapply"],
+                    ["ui", "muteapply"],
+                ):
                     self.ui.cancel(update)
                 await self.callback(update, context)
             elif update.effective_message and update.effective_message.text:
@@ -335,10 +393,20 @@ class Controller:
                     parts = text.split(maxsplit=1)
                     command = parts[0][1:].split("@", 1)[0].lower()
                     raw = parts[1] if len(parts) > 1 else ""
+                    if (
+                        command in PANEL_NAVIGATION
+                        and (not raw or command == "digest" and raw == "now")
+                        and self.ui.threshold_input_open(update)
+                    ):
+                        await self.ui.close_threshold_input(update)
+                        return
                     if command not in ("input", "cancel"):
                         self.ui.cancel(update)
                 elif text in MENU_ACTIONS:
                     command, raw = MENU_ACTIONS[text], ""
+                    if command in PANEL_NAVIGATION and self.ui.threshold_input_open(update):
+                        await self.ui.close_threshold_input(update)
+                        return
                     self.ui.cancel(update)
                 else:
                     if await self.ui.input(update, text):
@@ -347,12 +415,9 @@ class Controller:
                 action = command if command in COMMANDS or command in MENU_ACTIONS.values() else "input"
                 logger.info("Telegram UI request command=%s queued_seconds=%s", action, queued)
                 await self.command(update, command, raw)
-        except (ConfigError, RevisionConflict) as exc:
+        except (ConfigError, RevisionConflict, MarketError, sqlite3.Error) as exc:
             outcome = type(exc).__name__
-            await self.send(update, f"Действие не выполнено: {exc}. Активные значения сохранены.")
-        except MarketError:
-            outcome = "MarketError"
-            await self.send(update, "Данные/доставка временно недоступны. Подробнее в диагностике.")
+            await self.reply_ui_error(update, exc)
         except TelegramError as exc:
             # A timeout may have delivered the original reply. A second send
             # creates misleading late errors and extra traffic behind that ACK.
@@ -368,6 +433,19 @@ class Controller:
                 time.monotonic() - began,
             )
 
+    async def reply_ui_error(self, update: Update, exc: Exception) -> None:
+        if isinstance(exc, sqlite3.Error):
+            await self.send(
+                update,
+                "⚠️ Не удалось сохранить изменения\n\nОткройте текущие значения перед повторной попыткой.",
+                keyboard([[("Проверить значения", "ui:settings")]], back=None),
+            )
+        elif not await self.ui.show_error(update, exc):
+            if isinstance(exc, MarketError):
+                await self.send(update, "Данные временно недоступны. Подробности в диагностике.")
+            else:
+                await self.send(update, f"Действие не выполнено: {exc}. Активные значения сохранены.")
+
     async def command(self, update: Update, command: str, raw: str = "") -> None:
         if await self.ui.command(update, command, raw):
             return
@@ -375,34 +453,6 @@ class Controller:
         if command == "input":
             if not await self.ui.input(update, raw):
                 await self.send(update, "Откройте действие в меню или /help", menu())
-        elif command == "setlist":
-            parts = [part for part in raw.replace("\n", ",").replace(" ", ",").split(",") if part]
-            if not parts:
-                raise ConfigError("Invalid custom list")
-            pairs = tuple(
-                dict.fromkeys(instrument_key(part, snapshot.settings.bybit_category) for part in parts)
-            )
-            if isinstance(self.market, BybitRadar):
-                await self.market.validate_instruments(pairs)
-            current_pairs = snapshot.settings.instruments()
-            next_pairs = pairs
-            if isinstance(self.market, BybitRadar):
-                self.market.watchlist.validate_change(current_pairs, next_pairs, self.market.instruments)
-            values: dict[str, Any] = {
-                "watchlist": next_pairs,
-                "custom_pairs": tuple(
-                    (
-                        p.split("/")[1]
-                        for p in next_pairs
-                        if p.startswith(snapshot.settings.bybit_category + "/")
-                    )
-                ),
-            }
-            if not isinstance(self.market, BybitRadar):
-                values["alert_universe_mode"] = "custom"
-            self.store.update(snapshot.revision, snapshot.settings.changed(**values))
-            self.store.put_runtime("last_poll_ts", 0)
-            await self.send(update, "Список сохранён:\n" + (", ".join(next_pairs) or "Список пуст"))
         elif command == "set":
             parts = raw.split()
             if len(parts) != 2 or parts[0] not in MANUAL_FIELDS:
@@ -481,12 +531,18 @@ class Controller:
                 if len(parts) == 2:
                     self.change(digest_interval_min=parts[1])
                 self.digest.configure(parts[0] == "on", now)
-            await self.ui.digest_schedule(update)
+            await self.ui.digest_schedule(update, mode="settings" if parts else "")
         elif command == "sample_alert":
             await self.send(
                 update,
                 sample_alert_text(snapshot),
                 alert_keyboard(SAMPLE_SYMBOL, snapshot.settings.bybit_category),
+            )
+        else:
+            await self.send(
+                update,
+                "Команда не найдена\n\nОткройте меню или выберите команду из справки.",
+                keyboard([[("Команды", "ui:commands")]]),
             )
 
     async def callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -512,17 +568,18 @@ class Controller:
                 await self.command(update, "digest", parts[1])
         elif parts[0] == "detector":
             snapshot = self.store.snapshot()
-            if len(parts) != 4 or parts[3] != str(snapshot.revision):
+            if len(parts) not in (4, 5) or parts[3] != str(snapshot.revision):
                 raise RevisionConflict("Кнопка уведомлений устарела. Откройте семейства уведомлений заново")
             if parts[1] not in FAMILIES or parts[2] not in ("on", "off"):
                 raise ConfigError("Invalid detector selection")
             selected = set(snapshot.settings.alert_detectors)
             selected.add(parts[1]) if parts[2] == "on" else selected.discard(parts[1])
-            self.store.update(
+            after = self.store.update(
                 snapshot.revision,
                 snapshot.settings.changed(alert_detectors=tuple(f for f in FAMILIES if f in selected)),
             )
-            await self.command(update, "detectors")
+            back = parts[4] if parts[4:] in (["alerts"], ["detector_activity"]) else "settings"
+            await self.ui.detector_result(update, after, parts[1], parts[2] == "on", delivery=True, back=back)
         elif parts[0] == "st":
             action = parts[1] if len(parts) > 1 else ""
             if action == "noop":
@@ -730,8 +787,11 @@ class Controller:
         await self.digest.send_due(context.bot, self.market.server_now())
         now_ms = self.market.server_now()
         self.market.expire_retired_sources(now_ms)
+        settings = self.store.snapshot().settings
         self.engine.expire_retired_state(
-            self.market.instruments, self.market.metadata_at.keys() - self.market.market_errors.keys(), now_ms
+            {key for key in self.market.instruments if settings.scans(key)},
+            self.market.metadata_at.keys() - self.market.market_errors.keys(),
+            now_ms,
         )
 
     async def enrichment_job(self, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -784,6 +844,7 @@ def application(controller: Controller) -> Application[Any, Any, Any, Any, Any, 
             await controller.market.start()
 
     async def stop(app: Application[Any, Any, Any, Any, Any, Any]) -> None:
+        await controller.ui.close_watch_validation()
         await controller.delivery.close_audit()
 
     async def shutdown(app: Application[Any, Any, Any, Any, Any, Any]) -> None:
@@ -791,6 +852,16 @@ def application(controller: Controller) -> Application[Any, Any, Any, Any, Any, 
 
     async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         logger.error("Telegram handler failure: %s", type(context.error).__name__)
+
+    async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        message = update.effective_message
+        if message is None or not message.text:
+            return
+        command = message.text.split(maxsplit=1)[0]
+        _, _, target = command.partition("@")
+        if target and target.casefold() != context.bot.username.casefold():
+            return
+        await controller.handle(update, context)
 
     app = (
         Application.builder()
@@ -802,6 +873,7 @@ def application(controller: Controller) -> Application[Any, Any, Any, Any, Any, 
     )
     app.add_handler(CommandHandler(list(COMMANDS), controller.handle))
     app.add_handler(CallbackQueryHandler(controller.handle))
+    app.add_handler(MessageHandler(filters.COMMAND, unknown_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, controller.handle))
     app.add_error_handler(error_handler)
     if app.job_queue is None:

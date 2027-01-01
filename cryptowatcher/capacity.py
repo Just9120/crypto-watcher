@@ -205,6 +205,7 @@ def confirmed_source_reason(ingestion: dict[str, Any], frame_age: float) -> str 
 
 def stable_reason(store: Store) -> list[str]:
     ingestion = store.get_runtime("ingestion", {})
+    markets = store.snapshot().settings.scan_markets
     reasons = []
     if time.time() - ingestion.get("at", 0) > 30:
         reasons.append("INGESTION_STALE")
@@ -217,7 +218,7 @@ def stable_reason(store: Store) -> list[str]:
     ):
         if ingestion.get(key, 1) != 0:
             reasons.append(key.upper())
-    if ingestion.get("market_errors"):
+    if any(key not in ("spot", "linear") or key in markets for key in ingestion.get("market_errors", {})):
         reasons.append("MARKET_ERRORS")
     if ingestion.get("components_healthy") is not True:
         reasons.append("INGESTION_COMPONENTS_NOT_CURRENT")
@@ -237,7 +238,7 @@ def stable_reason(store: Store) -> list[str]:
             or not math.isfinite(age)
             or not 0 <= age
             or age + frame_age > cadence + SOURCE_REFRESH_GRACE_SECONDS
-            for market in ("spot", "linear")
+            for market in markets
         ):
             reasons.append(kind + "_STALE_OR_UNKNOWN")
     connections = ingestion.get("subscriptions", {})

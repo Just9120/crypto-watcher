@@ -113,6 +113,8 @@ def active_instruments(
     active: list[Instrument] = []
     excluded: dict[str, str] = {}
     for key, instrument in instruments.items():
+        if not settings.scans(key):
+            continue  # Explicit owner exclusions are outside the requested scope.
         try:
             liquidity = finite(tickers[key]["turnover24h"])
             finite(tickers[key]["lastPrice"], positive=True)
@@ -124,5 +126,6 @@ def active_instruments(
         else:
             active.append(instrument)
     for key in set(settings.instruments()) - instruments.keys():
-        excluded[key] = "instrument_ineligible_or_unknown"
+        if settings.scans(key):
+            excluded[key] = "instrument_ineligible_or_unknown"
     return active, excluded

@@ -254,14 +254,16 @@ async def test_context_plus_all_timeframes_confirmation_fits_telegram_limit(enri
     await controller.handle(request, None)
     request.callback_query.edit_message_text.assert_not_awaited()
     card = request.effective_message.reply_text.call_args
-    assert "Рост цены" in card.args[0]
+    event_id = more.split(":")[-1]
+    event = controller.history.get("event-head:" + event_id)
+    assert "Свеча закрыта" in card.args[0] and f"Цена +8% за {event['timeframe']}" in card.args[0]
     futures = next(
         button.callback_data
         for row in card.kwargs["reply_markup"].inline_keyboard
         for button in row
         if button.text == "Фьючерсы"
     )
-    assert futures.endswith(more.split(":")[-1])
+    assert futures.endswith(event_id)
     with store.db:
         save(store, "ticker", "linear/BTCUSDT", {**ticker(fundingRate="0.5"), "available_at_ms": NOW + 1})
     enriched.market.server_now = lambda: NOW + 1
@@ -276,7 +278,7 @@ async def test_context_plus_all_timeframes_confirmation_fits_telegram_limit(enri
     request = update(callback=current)
     await controller.handle(request, None)
     assert "Funding: 50 %" in request.callback_query.edit_message_text.call_args.args[0]
-    assert controller.history.get("event-head:" + more.split(":")[-1])["enrichment"] == context
+    assert controller.history.get("event-head:" + event_id)["enrichment"] == context
     assert store.db.total_changes == before
 
 

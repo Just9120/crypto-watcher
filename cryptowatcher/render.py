@@ -21,6 +21,7 @@ from .telegram_views import (
     amount,
     event_summary,
     keyboard,
+    local_amount,
     settings_summary,
     short_market,
     utc_clock,
@@ -53,11 +54,10 @@ def menu() -> ReplyKeyboardMarkup:
 def settings_keyboard(snapshot: Snapshot) -> InlineKeyboardMarkup:
     return keyboard(
         [
-            [("Профили", "ui:profiles"), ("Пороги детекторов", "ui:parameters")],
-            [("Расчёты детекторов", "ui:detector_activity"), ("Семейства уведомлений", "ui:detectors")],
-            [("Основные монеты", "ui:instruments"), ("Уведомления", "ui:alerts")],
-            [("Контекст деривативов", "ui:enrichment")],
-            [("Карточка и ввод", "ui:card")],
+            [("🔔 Уведомления", "ui:alerts"), ("🎚 Профили", "ui:profiles")],
+            [("Пороги", "ui:parameters"), ("Детекторы", "ui:detector_activity")],
+            [("Монеты", "ui:instruments"), ("Рынки и фильтры", "ui:radarfilters:settings")],
+            [("Фьючерсы", "ui:enrichment"), ("Карточка и ввод", "ui:card")],
         ]
     )
 
@@ -141,20 +141,31 @@ def event_keyboard(event: dict[str, Any], *, history_token: str | None = None) -
     )
 
 
+def independent_movement(event: dict[str, Any], reason: str) -> bool:
+    return reason == "first_detection" and bool(event.get("rearm_from_complete_sources"))
+
+
 def live_alert_keyboard(event: dict[str, Any]) -> InlineKeyboardMarkup:
     identity = event["event_id"]
+    independent = independent_movement(event, event.get("notification_reason", "first_detection"))
     return InlineKeyboardMarkup(
         [
             [
                 InlineKeyboardButton(
-                    "📈 Открыть на Bybit ↗", url=trade_url(event["symbol"], event["market_type"])
+                    "Открыть Bybit ↗" if independent else "📈 Открыть на Bybit ↗",
+                    url=trade_url(event["symbol"], event["market_type"]),
                 )
             ],
             [
                 InlineKeyboardButton("📌 Закрепить", callback_data="al:pin:" + identity),
                 InlineKeyboardButton("🔕 Заглушить", callback_data="al:mute:" + identity),
             ],
-            [InlineKeyboardButton("📋 Подробнее", callback_data="al:more:" + identity)],
+            [
+                InlineKeyboardButton(
+                    "Подробнее" if independent else "📋 Подробнее",
+                    callback_data="ui:freshnessterms" if independent else "al:more:" + identity,
+                )
+            ],
         ]
     )
 
@@ -180,9 +191,11 @@ def alert_details_keyboard(
         header = [
             [InlineKeyboardButton("Открыть Bybit ↗", url=trade_url(event["symbol"], event["market_type"]))]
         ]
+        actions = [InlineKeyboardButton("Как читать", callback_data="ui:terms:" + eid)]
         context = event.get("enrichment") or {}
-        actions = [InlineKeyboardButton("Как читать", callback_data="ui:terms")]
-        if context.get("metrics") or spot_without_perpetual(event["market_type"], context):
+        if event["market_type"] == "spot" and (
+            context.get("metrics") or spot_without_perpetual("spot", context)
+        ):
             actions.append(InlineKeyboardButton("Фьючерсы", callback_data=prefix + "futures:" + eid))
         footer = [actions]
     if legacy:
@@ -299,10 +312,6 @@ def enrichment_text(value: dict[str, Any], now_ms: int) -> str:
     return "\n".join(lines)
 
 
-def local_amount(value: Any, *, compact: bool = False) -> str:
-    return re.sub(r"(?<=\d)\.(?=\d)", ",", amount(value, compact=compact))
-
-
 def signed_pct(value: float, places: int = 2) -> str:
     sign = "+" if value >= 0 else "−"
     return sign + local_amount(abs(round(value, places))) + "%"
@@ -317,6 +326,10 @@ def alert_family(event: dict[str, Any]) -> str:
             "UP": "Пробой локального максимума",
             "DOWN": "Пробой локального минимума",
         }.get(direction, FAMILY[family])
+    if family == "composite":
+        return {"UP": "Рост со всплеском оборота", "DOWN": "Падение со всплеском оборота"}.get(
+            direction, FAMILY[family]
+        )
     return FAMILY.get(family, family)
 
 
@@ -333,9 +346,11 @@ def alert_liquidity(event: dict[str, Any]) -> float | None:
     return number if isfinite(number) and number >= 0 else None
 
 
-def alert_detail_text(event: dict[str, Any]) -> str:
+def alert_detail_text(event: dict[str, Any], receipt: dict[str, Any] | None = None) -> str:
     market = short_market(event["market_type"])
     metrics = event["metrics"]
+    if event["detector_id"] != "breakout" or event["direction"] != "UP":
+        return compact_alert_detail(event, market, receipt or {})
     rows = [
         f"📋 {event['symbol']} · {market}",
         f"{alert_family(event)} · {event['timeframe']}",
@@ -361,6 +376,88 @@ def alert_detail_text(event: dict[str, Any]) -> str:
         else f"🕒 Начало · {initial} · сигнал · {observed}",
     ]
     return "\n".join(rows)
+
+
+def compact_alert_detail(event: dict[str, Any], market: str, receipt: dict[str, Any]) -> str:
+    metrics = event["metrics"]
+    timeframe, family = event["timeframe"], event["detector_id"]
+    context = receipt.get("card_context") or {}
+    candle = (event.get("source_context") or {}).get("alert_candle") or {}
+    change = metrics.get("price_return", candle.get("price_return"))
+    price = event.get("candle_close")
+    ratio = metrics.get("turnover_ratio", candle.get("turnover_ratio"))
+    limit = metrics.get("price_threshold")
+    label = "Рост" if event["direction"] == "UP" else "Снижение"
+    rows = [
+        f"📋 {event['symbol']} · {market}",
+        f"Свеча закрыта в {utc_clock(event['market_observation_ms'])}",
+        "",
+    ]
+    strength = f"• Интенсивность ×{local_amount(round(event['strength'], 2))}"
+    reason = (
+        receipt.get("reason") if receipt.get("event_id", event["event_id"]) == event["event_id"] else None
+    )
+    if reason == "new_timeframe" and change is not None:
+        frames = [tf for tf in TIMEFRAMES if tf in context.get("timeframes", ())]
+        rows.append(f"• {label} {signed_pct(change)} за {timeframe}")
+        if frames:
+            rows.append("• Подтверждения " + " и ".join(frames))
+    elif reason == "new_detector" and ratio is not None:
+        rows.append(f"• Добавился детектор: {alert_family(event).lower()} · оборот ×{local_amount(ratio)}")
+        if change is not None:
+            rows.append(f"• {label} {signed_pct(change)} за {timeframe}")
+    elif reason == "strengthening":
+        previous = context.get("previous_strength")
+        if isinstance(previous, (int, float)):
+            strength = f"• Интенсивность ×{local_amount(round(previous, 2))} → ×{local_amount(round(event['strength'], 2))}"
+        rows.append(strength)
+        if change is not None:
+            rows.append(f"• {label} {signed_pct(change)} за {timeframe}")
+    elif family == "breakout" and price is not None and "range_low" in metrics:
+        rows.extend(
+            [f"• Закрытие {local_amount(price)} USDT ниже {local_amount(metrics['range_low'])}", strength]
+        )
+    elif (
+        family == "turnover"
+        and {"turnover", "turnover_mean", "turnover_threshold"} <= metrics.keys()
+        and ratio is not None
+    ):
+        rows.extend(
+            [
+                f"• {local_amount(metrics['turnover'], compact=True)} против {local_amount(metrics['turnover_mean'], compact=True)} USDT",
+                f"• Оборот ×{local_amount(ratio)} · порог ×{local_amount(metrics['turnover_threshold'])}",
+            ]
+        )
+    elif (
+        family == "volatility"
+        and {"true_range", "true_range_mean", "volatility_ratio", "volatility_threshold"} <= metrics.keys()
+    ):
+        rows.extend(
+            [
+                f"• Размах {local_amount(metrics['true_range'])} против {local_amount(metrics['true_range_mean'])} USDT",
+                f"• Диапазон ×{local_amount(metrics['volatility_ratio'])} · порог ×{local_amount(metrics['volatility_threshold'])}",
+            ]
+        )
+    elif family == "composite" and change is not None and limit is not None and ratio is not None:
+        rows.append(f"• {label} {local_amount(abs(change))}% при пороге {local_amount(limit)}%")
+        if "turnover_threshold" in metrics:
+            rows.append(
+                f"• Оборот ×{local_amount(ratio)} при пороге ×{local_amount(metrics['turnover_threshold'])}"
+            )
+    else:
+        if change is not None:
+            rows.append(
+                f"• Цена {signed_pct(change)} за {timeframe}"
+                + (f" · порог {local_amount(limit)}%" if limit is not None else "")
+            )
+        interest = (event.get("enrichment") or {}).get("metrics", {}).get("open_interest_base", {})
+        if interest and metric_freshness(interest, event["available_at_ms"]) != "FRESH":
+            rows.append("• OI не обновился к закрытию")
+        else:
+            rows.append(strength)
+        if price is not None and price < 0.1:
+            rows.append(f"• Цена {local_amount(price)} USDT")
+    return "\n".join([*rows, "", "Снимок на момент сигнала."])
 
 
 def alert_derivatives(event: dict[str, Any], now_ms: int) -> list[str]:
@@ -428,21 +525,51 @@ def notification_text(event: dict[str, Any], candidate: dict[str, Any], now_ms: 
     price_line = short_market(event["market_type"]) + (
         f" · {local_amount(price)} USDT" if price is not None else " · цена закрытия неизвестна"
     )
+    confirmed = {"UP": "Рост подтвердился", "DOWN": "Снижение подтвердилось"}.get(
+        direction, "Движение подтвердилось"
+    )
     titles = {
-        "new_timeframe": "Подтверждение на новом таймфрейме",
-        "new_detector": "Подтверждение другим детектором",
-        "strengthening": "Движение усилилось",
+        "new_timeframe": f"{confirmed} на {timeframe}",
+        "new_detector": "Рост подтвердился оборотом"
+        if direction == "UP" and family == "turnover"
+        else "Подтверждение другим детектором",
+        "strengthening": {"UP": "Рост усилился", "DOWN": "Снижение усилилось"}.get(
+            direction, "Движение усилилось"
+        ),
     }
-    lines = [first, price_line, "", "⚡ " + titles.get(reason, alert_family(event))]
+    independent = independent_movement(event, reason)
+    title = (
+        "Новое движение цены"
+        if independent and family == "price"
+        else titles.get(reason, alert_family(event))
+    )
+    lines = [first, price_line, "", "⚡ " + title]
     previous = episode.get("last_notified")
-    if reason == "strengthening" and previous:
+    if independent:
+        lines.append("• Предыдущее движение завершено")
+    elif reason == "strengthening" and previous:
         lines.append(
             f"• Было ×{local_amount(round(previous['strength'], 2))} · начало в {utc_clock(episode['started_ms'])}"
         )
     elif reason in ("new_timeframe", "new_detector"):
-        lines.append(f"• Начало — {utc_clock(episode['started_ms'])} · {alert_family(event).lower()}")
+        context = candidate.get("card_context", {})
+        origin = context.get("origin_family") if reason == "new_detector" else None
+        origin_label = (
+            alert_family({"detector_id": origin, "direction": context.get("origin_direction")}).lower()
+            if origin
+            else ""
+        )
+        lines.append(
+            f"• Начало — {utc_clock(episode['started_ms'])}" + (f" · {origin_label}" if origin_label else "")
+        )
     if (threshold := metrics.get("price_threshold")) is not None:
-        lines.append(f"• Порог цены — {local_amount(threshold)}%")
+        turnover_floor = metrics.get("turnover_threshold")
+        suffix = (
+            f" · оборота — ×{local_amount(turnover_floor)}"
+            if family == "composite" and turnover_floor is not None
+            else ""
+        )
+        lines.append(f"• Порог цены — {local_amount(threshold)}%{suffix}")
     if family == "breakout":
         boundary = metrics.get("range_high" if direction == "UP" else "range_low")
         if boundary is not None:
@@ -472,7 +599,8 @@ def notification_text(event: dict[str, Any], candidate: dict[str, Any], now_ms: 
     }
     timeframes = [tf for tf in TIMEFRAMES if tf in valid]
     if timeframes:
-        lines.extend(["", "✓ Подтверждение · " + " и ".join(timeframes)])
+        prefix = "✓ Подтверждено на " if len(timeframes) == 2 else "✓ Подтверждение · "
+        lines.extend(["", prefix + " и ".join(timeframes)])
     observed = event["market_observation_ms"]
     age = max(0, (now_ms - observed) // 1000)
     elapsed = f"{age} с" if age < 60 else f"{age // 60} мин {age % 60} с"
@@ -500,7 +628,7 @@ def notification_entities(text: str) -> list[MessageEntity]:
         prefix, separator, value = raw.partition(" — " if " — " in raw else ": ")
         metric = prefix.startswith("• ") and prefix[2:] in (labels | {"Оборот", "За 24ч", "Порог цены"})
         if separator and (metric or prefix.removeprefix("• ") == "Интенсивность"):
-            number = value.split(" от ")[0]
+            number = re.split(r" от | · ", value, maxsplit=1)[0]
             if re.fullmatch(r"[×+−\-]?\d[\d., eE+\-]*(?:(?:тыс[.,]|млн|млрд) )?(?:%|×|USDT)?", number):
                 entities.append(
                     MessageEntity(
@@ -549,30 +677,21 @@ def quote_text(symbol: str, quote: dict[str, Any], settings: OwnerSettings) -> s
 
 
 def sample_alert_text(snapshot: Snapshot) -> str:
-    parameters = effective_parameters(snapshot.settings)
-    s = snapshot.settings.changed(
-        price_move_min=parameters[f"price_{snapshot.settings.signal_timeframe}"],
-        turnover_spike_min=parameters["turnover_ratio"],
-        sma_periods=parameters["turnover_lookback"],
-    )
-    spike = max(s.turnover_spike_min + 0.2, 2.0)
-    turnover = 1_850_000.0
-    quote = {
-        "price": 182.45,
-        "signal_timeframe": s.signal_timeframe,
-        "price_change_tf": max(s.price_move_min + 0.3, 2.3),
-        "current_tf_turnover": turnover,
-        "sma_tf_turnover": turnover / spike,
-        "turnover_spike_ratio": spike,
-        "turnover24h": max(s.liquidity_floor_24h, 8_500_000.0),
-        "meets_signal": True,
-    }
+    s = snapshot.settings
+    values = effective_parameters(s)
+    timeframe = s.signal_timeframe
+    price_floor = values[f"price_{timeframe}"]
+    turnover_floor = values["turnover_ratio"]
+    price = max(3.60, price_floor + min(0.6, price_floor * 0.2))
+    spike = max(3.6, turnover_floor + min(0.6, turnover_floor * 0.2))
+    threshold = min(price / values[f"price_{timeframe}"], spike / values["turnover_ratio"])
+    liquidity = max(s.liquidity_floor_24h, 284_600_000.0)
     return (
-        "🧪 Пример алерта\nДемонстрационные данные, не рыночное событие.\n"
-        + quote_text(SAMPLE_SYMBOL, quote, s)
-        + f"\nПороги: ≥ {amount(s.price_move_min)}%, ≥ ×{amount(s.turnover_spike_min)}, "
-        f"≥ {amount(s.liquidity_floor_24h)} USDT. Все три условия одновременно."
-        f"\nВерсия настроек: {snapshot.revision}"
+        f"🧪 Пример · данные условные\n\n🟢 {SAMPLE_SYMBOL} +{price:.2f}% · {timeframe}\n".replace(".", ",")
+        + f"{short_market(s.bybit_category)} · 148,32 USDT\n\n⚡ Рост со всплеском оборота\n"
+        f"• Интенсивность ×{local_amount(round(threshold, 2))} от порога\n"
+        f"• Оборот ×{local_amount(round(spike, 2))} от обычного\n• За 24ч — {local_amount(liquidity, compact=True)} USDT\n\n"
+        f"✓ Подтверждение на {timeframe}\n🕒 15:00 UTC · 10 с назад\n\nПример не меняет ваши настройки."
     )
 
 

@@ -23,6 +23,51 @@ from .test_universe import metadata
 NOW = 1_800_000_000_000
 
 
+async def test_telegram_market_filters_change_real_subscriptions_without_moving_pins(
+    store, infrastructure, monkeypatch
+):
+    radar = BybitRadar(store)
+    for category in ("spot", "linear"):
+        item, _ = classify(category, metadata(symbol="BTCUSDT", market=category))
+        assert item is not None
+        radar.instruments[item.key] = item
+        radar.tickers[item.key] = {"turnover24h": "9000000", "lastPrice": "100"}
+
+    async def held_session(*args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(radar, "_session", held_session)
+    controller = Controller(infrastructure, store, radar)
+    pins = ("spot/BTCUSDT", "linear/BTCUSDT")
+    controller.change(watchlist=pins)
+
+    async def apply(button: str) -> None:
+        await controller.handle(update(callback=button), None)
+        await radar.reconcile(store.snapshot().settings)
+
+    try:
+        await radar.reconcile(store.snapshot().settings)
+        assert len(radar.streams) == 8
+        await apply(f"ui:scanmarket:linear:{store.snapshot().revision}")
+        assert radar.streams == {f"linear/BTCUSDT/{tf}" for tf in TIMEFRAMES}
+        await controller.handle(update(callback="ui:exclude"), None)
+        await controller.handle(update("linear/BTC"), None)
+        await radar.reconcile(store.snapshot().settings)
+        assert not radar.streams
+        assert store.snapshot().settings.excluded_instruments == ("linear/BTCUSDT",)
+        await apply(f"ui:cardset:bybit_category:linear:{store.snapshot().revision}")
+        assert not radar.streams
+        await apply(f"ui:scanmarket:both:{store.snapshot().revision}")
+        assert radar.streams == {f"spot/BTCUSDT/{tf}" for tf in TIMEFRAMES}
+        await apply(f"ui:unexclude:0:{store.snapshot().revision}")
+        assert len(radar.streams) == 8
+        actual = store.snapshot().settings
+        assert actual.instruments() == pins and actual.bybit_category == "linear"
+        assert "scan_markets" not in actual.payload() and "excluded_instruments" not in actual.payload()
+    finally:
+        await radar.close()
+
+
 async def test_tiered_scope_promotes_and_retires_only_fast_timeframes(store, monkeypatch):
     radar = BybitRadar(store)
     for market, symbol in (("spot", "BTCUSDT"), ("spot", "LINKUSDT"), ("linear", "LINKUSDT")):
@@ -1952,7 +1997,13 @@ async def test_warmup_keeps_polling_when_discovery_precedes_first_subscription(
 
 async def test_typed_owner_list_validation_restart_and_market_mutes(radar, infrastructure):
     controller = Controller(infrastructure, radar.store, radar)
-    await controller.handle(update("/setlist spot/BTC,linear/BTC"), None)
+    controller.change(watchlist=("spot/ETHUSDT",))
+    before = radar.store.snapshot()
+    request = update("/setlist spot/BTC,linear/BTC")
+    await controller.handle(request, None)
+    assert radar.store.snapshot() == before
+    confirm = request.effective_message.reply_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0]
+    await controller.handle(update(callback=confirm.callback_data), None)
     saved = radar.store.snapshot()
     assert saved.settings.instruments() == ("spot/BTCUSDT", "linear/BTCUSDT")
     reopened = Store(radar.store.path, radar.store.owner_id, readonly=True)
@@ -1970,7 +2021,11 @@ async def test_typed_owner_list_validation_restart_and_market_mutes(radar, infra
     before = radar.store.db.total_changes
     await controller.handle(update(callback="al:mute:BYBIT:BTCUSDT:3600"), None)
     assert radar.store.db.total_changes == before  # ambiguous legacy callback cannot guess a market
-    await controller.handle(update("/clearlist"), None)
+    request = update("/clearlist")
+    await controller.handle(request, None)
+    assert radar.store.snapshot() == saved
+    confirm = request.effective_message.reply_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0]
+    await controller.handle(update(callback=confirm.callback_data), None)
     assert radar.store.snapshot().settings.instruments() == ()
 
 
@@ -2404,7 +2459,7 @@ async def test_persisted_ws_producer_durable_delivery_no_legacy_double_send(
     await controller.deliver(SimpleNamespace(bot=bot))
     bot.send_message.assert_awaited_once()
     text = bot.send_message.call_args.args[1]
-    assert "Совпадение цены и оборота" in text and "1m" in text
+    assert "Рост со всплеском оборота" in text and "1m" in text
     assert "Интенсивность" in text and "Оборот —" in text and "UTC ·" in text
     assert all(
         event["source_context"]["alert_candle"]["price_return"] == pytest.approx(100 * (106 / 103 - 1))
