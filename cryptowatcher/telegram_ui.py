@@ -116,7 +116,7 @@ class ControlDeck:
         history_token: str = "",
         legacy: bool = False,
     ) -> None:
-        from .render import alert_detail_text, alert_details_keyboard, enrichment_text
+        from .render import alert_detail_text, alert_details_keyboard, enrichment_text, spot_without_perpetual
 
         try:
             event_id = str(uuid.UUID(event_id))
@@ -205,11 +205,14 @@ class ControlDeck:
                 )
                 title = f"Последние данные · {utc_clock(clock)}" if clock > 0 else "Ожидаем время биржи"
                 rows = [[("Данные сигнала", callback("futures"))]]
-            elif category == "spot" and context.get("state") == "N/A":
+            if spot_without_perpetual(category, context):
+                text = "Не удалось однозначно определить контракт для этой пары. Расчёты Spot продолжаются."
                 rows = [[("Как это работает", "ui:terms")]]
+            else:
+                text = enrichment_text(context, clock)
             await self.c.send(
                 update,
-                f"📊 {label}\n{title}\n\n" + enrichment_text(context, clock),
+                f"📊 {label}\n{title}\n\n" + text,
                 keyboard(rows, back=f"alertcard:futures:{event_id}" if action == "futuresnow" else back),
             )
         elif action == "confirm":

@@ -180,7 +180,11 @@ def alert_details_keyboard(
         header = [
             [InlineKeyboardButton("Открыть Bybit ↗", url=trade_url(event["symbol"], event["market_type"]))]
         ]
-        footer = [[InlineKeyboardButton("Как читать", callback_data="ui:terms")]]
+        context = event.get("enrichment") or {}
+        actions = [InlineKeyboardButton("Как читать", callback_data="ui:terms")]
+        if context.get("metrics") or spot_without_perpetual(event["market_type"], context):
+            actions.append(InlineKeyboardButton("Фьючерсы", callback_data=prefix + "futures:" + eid))
+        footer = [actions]
     if legacy:
         footer.extend(
             [
@@ -361,8 +365,10 @@ def alert_detail_text(event: dict[str, Any]) -> str:
 
 def alert_derivatives(event: dict[str, Any], now_ms: int) -> list[str]:
     metrics = (event.get("enrichment") or {}).get("metrics") or {}
-    if event["market_type"] != "linear" or not metrics:
+    if not metrics:
         return []
+    if event["market_type"] == "spot":
+        return ["", "Есть дополнительный контекст деривативов — в подробностях."]
     interest = metrics.get("open_interest_base", {})
     funding = metrics.get("funding_rate_pct", {})
     basis = metrics.get("snapshot_basis_pct", {})
@@ -386,6 +392,13 @@ def alert_derivatives(event: dict[str, Any], now_ms: int) -> list[str]:
     if basis in current:
         rows.append(f"• Базис — {signed_pct(basis['value'])}")
     return rows
+
+
+def spot_without_perpetual(category: str, context: dict[str, Any]) -> bool:
+    return category == "spot" and (
+        context.get("state") == "N/A"
+        or context.get("reason") in ("PERPETUAL_MISSING", "AMBIGUOUS_ASSET_IDENTITY")
+    )
 
 
 def notification_text(event: dict[str, Any], candidate: dict[str, Any], now_ms: int) -> str:
