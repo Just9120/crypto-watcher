@@ -313,6 +313,10 @@ class TelegramDelivery:
                             self.finish(candidate, "EXPIRED_LIVE", clock())
                         continue
                 instrument = event["market_type"] + "/" + event["symbol"]
+                if not settings.settings.scans(instrument):
+                    with self.store.db:
+                        self.finish(candidate, "OBSOLETE_CONFIGURATION", clock())
+                    continue
                 muted = self.store.muted(instrument, clock() / 1000) or (
                     event["market_type"] == settings.settings.bybit_category
                     and self.store.muted(event["symbol"], clock() / 1000)
@@ -340,6 +344,20 @@ class TelegramDelivery:
                         candidate["attempts"][-1]["result"] = "AMBIGUOUS_AFTER_RESTART"
                     if "text" not in candidate:
                         candidate["event_id"] = event["event_id"]
+                        episode = candidate.get("episode_snapshot", {})
+                        previous = episode.get("last_notified") or {}
+                        origin_id = episode.get("origin_event_id")
+                        origin = (
+                            self.history.get("event-head:" + origin_id, {})
+                            if isinstance(origin_id, str)
+                            else {}
+                        )
+                        candidate["card_context"] = {
+                            "previous_strength": previous.get("strength"),
+                            "timeframes": candidate.get("notification_state", {}).get("timeframes", []),
+                            "origin_family": origin.get("detector_id"),
+                            "origin_direction": origin.get("direction"),
+                        }
                         render_context = {**candidate, "fresh_events": fresh}
                         candidate["text"] = self.renderer(event, render_context, clock())
                         if self.emphasis is not None:

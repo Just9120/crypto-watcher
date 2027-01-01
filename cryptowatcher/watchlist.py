@@ -102,7 +102,9 @@ class Watchlist:
             tuple(
                 row.instrument
                 for row in self.selected
-                if row.active_until_ms > now_ms and self.token(row.instrument, instruments) not in manual
+                if settings.scans(row.instrument)
+                and row.active_until_ms > now_ms
+                and self.token(row.instrument, instruments) not in manual
             ),
             instruments,
         )
@@ -182,7 +184,7 @@ class Watchlist:
         manual = self.grouped(settings.instruments(), instruments)
         groups: dict[str, list[Candidate]] = {}
         for row in self.selected:
-            if row.instrument in eligible and row.active_until_ms > now_ms:
+            if settings.scans(row.instrument) and row.instrument in eligible and row.active_until_ms > now_ms:
                 token = self.token(row.instrument, instruments)
                 if token not in manual:
                     groups.setdefault(token, []).append(row)
@@ -194,7 +196,8 @@ class Watchlist:
         added: dict[str, list[Candidate]] = {}
         for row in pending:
             if (
-                row.instrument not in eligible
+                not settings.scans(row.instrument)
+                or row.instrument not in eligible
                 or not row.closed_ms + SELECTION_DELAY_MS <= now_ms <= row.fresh_until_ms
             ):
                 continue
@@ -222,6 +225,7 @@ class Watchlist:
         self.candidates = {
             key: row
             for key, row in self.candidates.items()
-            if now_ms <= row.fresh_until_ms
+            if settings.scans(key)
+            and now_ms <= row.fresh_until_ms
             and (self.token(key, instruments) not in occupied or now_ms < row.closed_ms + SELECTION_DELAY_MS)
         }

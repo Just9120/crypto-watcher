@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
 
 from .config import TIMEFRAMES
 from .detector_config import effective_parameters, preset
@@ -27,6 +27,36 @@ PROFILE = {
     "normal": "Обычный",
     "conservative": "Строгий",
     "sensitive": "Чувствительный",
+}
+DETECTOR_BUTTONS = {
+    "price": "Цена",
+    "turnover": "Оборот",
+    "breakout": "Пробой",
+    "volatility": "Диапазон",
+    "composite": "Цена и оборот",
+}
+PARAMETER_GROUPS = {
+    "price": ("Изменение цены", (*("price_" + tf for tf in TIMEFRAMES), "price_move_min")),
+    "turnover": ("Всплеск оборота", ("turnover_ratio", "turnover_lookback")),
+    "breakout": ("Пробой", ("breakout_lookback", "breakout_buffer")),
+    "volatility": ("Расширение диапазона", ("volatility_ratio", "volatility_lookback")),
+    "common": ("Общие параметры", ("liquidity_floor_24h", "watchlist_multiplier", "radar_poll_sec")),
+}
+PARAMETER_EDITOR = {
+    **{
+        f"price_{tf}": (tf, "", "%", example)
+        for tf, example in zip(TIMEFRAMES, ("1,5", "2,5", "3,5", "4,5"), strict=True)
+    },
+    "price_move_min": ("Все интервалы", "", "%", "2"),
+    "turnover_ratio": ("К обычному", "×", "", "4"),
+    "turnover_lookback": ("Среднее за", "", " свечей", "16"),
+    "breakout_lookback": ("Границы за", "", " свечей", "24"),
+    "breakout_buffer": ("Отступ", "", " ATR14", "0,2"),
+    "volatility_ratio": ("К обычному", "×", "", "2,5"),
+    "volatility_lookback": ("Среднее за", "", " свечей", "24"),
+    "liquidity_floor_24h": ("Оборот за 24ч", "", " USDT", "6000000"),
+    "watchlist_multiplier": ("Множитель списка", "×", "", "0,75"),
+    "radar_poll_sec": ("Служебная сводка", "", " с", "120"),
 }
 DIRECTION = {"UP": "вверх", "DOWN": "вниз", "NEUTRAL": "без направления"}
 FIELDS = {
@@ -125,6 +155,32 @@ def short_market(value: str) -> str:
     return {"spot": "Spot", "linear": "Perpetual"}.get(value, value)
 
 
+def quantified(value: int, forms: tuple[str, str, str]) -> str:
+    index = 2 if 11 <= value % 100 <= 14 else 0 if value % 10 == 1 else 1 if 2 <= value % 10 <= 4 else 2
+    return f"{value} {forms[index]}"
+
+
+def local_amount(value: Any, *, grouped: bool = False, compact: bool = False) -> str:
+    result = re.sub(r"(?<=\d)\.(?=\d)", ",", amount(value, compact=compact))
+    if grouped and type(value) in (int, float) and math.isfinite(value) and int(value) == value:
+        return f"{int(value):,}".replace(",", " ")
+    return result
+
+
+def parameter_value(snapshot: Snapshot, field: str, *, saved: bool = False) -> str:
+    values = effective_parameters(snapshot.settings)
+    _, prefix, suffix, _ = PARAMETER_EDITOR[field]
+    if field == "price_move_min":
+        thresholds = [local_amount(values["price_" + tf]) for tf in TIMEFRAMES]
+        return (thresholds[0] if saved and len(set(thresholds)) == 1 else " / ".join(thresholds)) + suffix
+    value = values.get(field, getattr(snapshot.settings, field, None))
+    return prefix + local_amount(value, grouped=field == "liquidity_floor_24h" and not saved) + suffix
+
+
+def profile_prices(values: dict[str, float]) -> str:
+    return " / ".join(local_amount(values["price_" + tf]) for tf in TIMEFRAMES)
+
+
 def utc_clock(milliseconds: int) -> str:
     return datetime.fromtimestamp(milliseconds / 1000, timezone.utc).strftime("%H:%M UTC")
 
@@ -133,13 +189,32 @@ def keyboard(rows: list[list[tuple[str, str]]], *, back: str | None = "home") ->
     result = [[InlineKeyboardButton(label, callback_data=data) for label, data in row] for row in rows]
     if back:
         result.append(
-            [
-                InlineKeyboardButton(
-                    "← Главное меню" if back == "home" else "← Назад", callback_data="ui:" + back
-                )
-            ]
+            [InlineKeyboardButton("← В меню" if back == "home" else "← Назад", callback_data="ui:" + back)]
         )
     return InlineKeyboardMarkup(result)
+
+
+def panel_entities(text: str, *, title: bool) -> list[MessageEntity]:
+    """Use UTF-16 code units for plain-text panel headings and key figures."""
+    result = []
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        raw = line.rstrip("\r\n")
+        before, separator, value = raw.partition(" — ")
+        if (offset == 0 and title and not raw.startswith("• ")) or re.match(
+            r"^(?:🟢 Радар|🔔 Уведомления|⏱ Закрытые свечи|⚡ Приоритет|📊 Контекст)\b", raw
+        ):
+            start, emphasized = 0, raw
+        elif before.startswith("• ") and separator and re.match(r"^[×+−\-]?\d", value):
+            start, emphasized = len((before + separator).encode("utf-16-le")) // 2, value
+        else:
+            start, emphasized = 0, ""
+        if emphasized:
+            result.append(
+                MessageEntity(MessageEntity.BOLD, offset + start, len(emphasized.encode("utf-16-le")) // 2)
+            )
+        offset += len(line.encode("utf-16-le")) // 2
+    return result
 
 
 def split_message(text: str, limit: int = 3500) -> list[str]:
@@ -277,7 +352,8 @@ def event_summary(event: dict[str, Any], now_ms: int) -> str:
 def source_summary(snapshot: Snapshot, ingestion: dict[str, Any], now: float) -> str:
     age = now - ingestion.get("at", 0)
     fresh = 0 <= age <= 30
-    result = ["Базовый охват: весь подходящий рынок на 5m/15m."]
+    markets = snapshot.settings.scan_markets
+    result = ["Базовый охват на 5m/15m: " + " и ".join(market(key) for key in markets) + "."]
     if not snapshot.settings.instruments():
         result.append("Ручных закреплений нет.")
     if not ingestion or "active_streams" not in ingestion:
@@ -307,11 +383,13 @@ def source_summary(snapshot: Snapshot, ingestion: dict[str, Any], now: float) ->
     if ingestion.get("configuration_revision") != snapshot.revision:
         result.append("Применение текущего охвата к источнику еще не подтверждено этой сводкой.")
     discovery = ingestion.get("discovery")
-    if not isinstance(discovery, dict) or set(discovery) != {"spot", "linear"}:
-        result.append("Готовность метаданных и цен обоих рынков этой сводкой не подтверждена.")
-    elif any(not item.get("metadata_ready") or not item.get("tickers_ready") for item in discovery.values()):
-        result.append("Начальная подготовка: метаданные или цены ещё не получены для всех рынков.")
-    if ingestion.get("market_errors"):
+    if not isinstance(discovery, dict) or not set(markets) <= discovery.keys():
+        result.append("Ожидаем сведения о готовности метаданных и цен выбранных рынков.")
+    elif any(
+        not discovery[key].get("metadata_ready") or not discovery[key].get("tickers_ready") for key in markets
+    ):
+        result.append("Начальная подготовка: ожидаем метаданные или цены выбранных рынков.")
+    if any(key not in ("spot", "linear") or key in markets for key in ingestion.get("market_errors", {})):
         result.append("Есть ограничения источника; причины доступны в диагностике.")
     return "\n".join(result)
 
@@ -436,22 +514,56 @@ def diagnostic_section(data: dict[str, Any], section: str) -> str:
 
 
 HELP = (
-    "❔ Помощь\nРадар находит необычную активность; он не выставляет ордера.\n\n"
-    "• Статус — работа источников и доставки.\n• Радар — охват и мой список.\n"
-    "• История — недавние сигналы и статус их доставки.\n• Дайджест — сводка движений за интервал.\n"
-    "• Настройки — профили, пороги и уведомления.\n\n"
-    "Начните с примера или выберите понятие. Команды остаются дополнительным способом управления."
+    "❔ Помощь\n\n• Радар — рынки и мой список\n• Статус — источники и доставка\n"
+    "• История — недавние сигналы\n• Дайджест — обзор за период\n• Настройки — пороги и уведомления\n\n"
+    "Сигнал описывает закрытую свечу. Радар не выставляет ордера."
 )
 TERMS_SHORT = (
-    "📖 Как читать сигналы\n\n"
-    "• Цена: изменение закрытой свечи к предыдущей; рост и падение различаются.\n"
-    "• Всплеск оборота: обычно 100 тыс. USDT, сейчас 300 тыс. — это ×3. База — предыдущие свечи, текущая исключена.\n"
-    "• Пробой: цена закрылась за прежним диапазоном с отступом от обычной волатильности.\n"
-    "• Расширение диапазона: свеча необычно широкая; само по себе не задаёт направление.\n"
-    "• Совпадение: одновременно выполнены условия цены, оборота и минимального оборота 24ч.\n\n"
-    "Интенсивность ×2: превышение порога вдвое, не вероятность успеха.\n"
-    "Эпизод объединяет подтверждения. Новое семейство/TF или усиление объясняют повторное уведомление.\n"
-    "Свежесть: для обычного события 1m свежее окно — 1 минута, истечение через 2; для пробоя — 2/4 минуты. "
-    "Поздняя доставка не обновляет исходное время.\n"
-    "История включает наблюдения без Telegram-уведомления."
+    "📖 Как читать сигнал\n\n• Цена — изменение к предыдущему закрытию за указанный интервал.\n"
+    "• Оборот ×3 — за свечу прошло втрое больше USDT, чем обычно.\n"
+    "• Интенсивность ×2 — порог превышен вдвое. Это не вероятность роста.\n"
+    "• Нейтральный сигнал не указывает направление.\n\nДавность считают от закрытия свечи."
 )
+FUTURES_TERMS = (
+    "📊 Фьючерсные показатели\n\n• OI — объём открытых контрактов в базовом активе.\n"
+    "• Δ OI — изменение за 5 минут.\n• Funding — ставка финансирования бессрочного контракта.\n"
+    "• Базис — разница между Perpetual и Spot в процентах к Spot.\n\n"
+    "У каждого значения есть собственное время обновления."
+)
+FORMULA_TERMS = (
+    "📐 Пять детекторов\n\n• Цена — изменение между двумя закрытиями в процентах.\n"
+    "• Оборот — отношение к среднему предыдущих свечей.\n• Пробой — закрытие за границей с отступом в долях ATR14.\n"
+    "• Диапазон — отношение истинного диапазона к обычному.\n"
+    "• Совпадение — цена, оборот и ликвидность одновременно.\n\nATR14 измеряет типичный размах цены за 14 свечей."
+)
+FRESHNESS_TERMS = (
+    "🕒 Актуальность движения\n\nПовторное подтверждение той же свечной серии не создаёт отдельный алерт. "
+    "Обновление приходит при новом детекторе, интервале или усилении.\n\n"
+    "Срок зависит от типа и интервала. После завершения движения следующий независимый сигнал начинает новое движение."
+)
+DELIVERY_TERMS = (
+    "⏱ Срок доставки\n\nДля списка и значимых обновлений цель — 60 секунд от закрытия свечи до подтверждения Telegram.\n\n"
+    "Первый сигнал вне списка идёт в общем потоке. Автоотбор влияет только на следующие сигналы. "
+    "Подтверждение означает приём Telegram, а не прочтение."
+)
+COMMAND_HELP = {
+    "list": (
+        "☰ Список\n\n/watchlist — открыть список\n/addcoin — закрепить\n/removecoin — снять закрепление\n"
+        "/setlist spot/BTC,linear/ETH — заменить ручной список\n/clearlist — очистить закрепления\n\n"
+        "Старые /radar_top и /radar_custom ведут к актуальному охвату."
+    ),
+    "alerts": (
+        "☰ Алерты\n\n/alerts on или off — алерты\n/mute linear/SOL 60 — пауза на час\n"
+        "/unmute linear/SOL — снять паузу\n/unmute all — снять все\n/detectors — выбор уведомлений\n"
+        "/digest on или off — подписка\n/sample_alert — пример"
+    ),
+    "settings": (
+        "☰ Настройки\n\n/profiles — список профилей\n/profile normal — обычный профиль\n/set — параметры\n"
+        "/set price_3m 2.5 — порог только для 3m\n/set price_move_min 2.5 — сразу для четырёх интервалов\n/cancel — отменить ввод"
+    ),
+    "data": (
+        "☰ Данные\n\n/terms — пояснения\n/diagnostics — состояние системы\n/event — открыть историю\n"
+        "/event <ID> — выбранное событие\n/enrichment on или off — контекст\n/derivatives spot/BTC — фьючерсы\n\n"
+        "/resetbase и /resetallbase устарели."
+    ),
+}

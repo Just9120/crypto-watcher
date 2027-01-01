@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from telegram import Message, Update, User
 from telegram.error import BadRequest, TelegramError
 
 from cryptowatcher.bot import COMMANDS, Controller, application
@@ -67,7 +68,11 @@ async def test_owner_control_deck_list_mutations_and_restart(controller):
     for command in ("/addcoin", "BTC,ETH,BTC", "/removecoin", "ETH"):
         await controller.handle(update(command), None)
     assert controller.store.snapshot().settings.custom_pairs == ("BTCUSDT",)
-    await controller.handle(update("/clearlist"), None)
+    request = update("/clearlist")
+    await controller.handle(request, None)
+    assert controller.store.snapshot().settings.custom_pairs == ("BTCUSDT",)
+    confirm = request.effective_message.reply_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0]
+    await controller.handle(update(callback=confirm.callback_data), None)
     reopened = Store(controller.store.path, controller.store.owner_id)
     try:
         assert reopened.snapshot().settings.custom_pairs == ()
@@ -106,7 +111,7 @@ async def test_profiles_manual_detectors_history_and_callbacks_remain_owner_scop
         assert controller.store.snapshot() == state
     message = update("/history")
     await controller.handle(message, None)
-    assert "пуста" in message.effective_message.reply_text.call_args.args[0]
+    assert "Сохранённых сигналов пока нет" in message.effective_message.reply_text.call_args.args[0]
 
 
 async def test_preset_status_and_sample_show_effective_values_not_legacy_fields(controller):
@@ -114,32 +119,25 @@ async def test_preset_status_and_sample_show_effective_values_not_legacy_fields(
     await controller.handle(update("/profile normal"), None)
     snapshot = controller.store.snapshot()
     assert snapshot.settings.price_move_min == 7 and snapshot.settings.sma_periods == 20
-    message = update("/settings")
+    message = update(callback="ui:parameter_group:all")
     await controller.handle(message, None)
-    text = "".join(call.args[0] for call in message.effective_message.reply_text.call_args_list)
-    assert "15m: 4%" in text and "среднее за 12 свечей" in text and "Оборот: ×3" in text
+    text = message.callback_query.edit_message_text.call_args.args[0]
+    assert "15m — 4%" in text and "Оборот — ×3 за 12 свечей" in text
     message = update("/sample_alert")
     await controller.handle(message, None)
-    assert "TF 15m · +4.3%" in message.effective_message.reply_text.call_args.args[0]
-    assert "Средний оборот (12 свечей)" in message.effective_message.reply_text.call_args.args[0]
+    assert "SOLUSDT +4,60% · 15m" in message.effective_message.reply_text.call_args.args[0]
+    assert "Оборот ×3,6" in message.effective_message.reply_text.call_args.args[0]
     assert controller.store.snapshot() == snapshot
 
 
-@pytest.mark.parametrize(
-    ("category", "timeframe", "url"),
-    [
-        ("spot", "1m", "https://www.bybit.com/trade/spot/SOL/USDT"),
-        ("linear", "15m", "https://www.bybit.com/trade/usdt/SOLUSDT"),
-    ],
-)
-async def test_sample_uses_active_settings_and_preserves_alert_controls(controller, category, timeframe, url):
+@pytest.mark.parametrize(("category", "timeframe"), [("spot", "1m"), ("linear", "15m")])
+async def test_sample_uses_active_settings_and_exposes_only_help(controller, category, timeframe):
     controller.change(
         bybit_category=category,
         signal_timeframe=timeframe,
         price_move_min=7,
         turnover_spike_min=6,
-        liquidity_floor_24h=20_000_000,
-        sma_periods=20,
+        liquidity_floor_24h=300_000_000,
     )
     before = controller.store.snapshot()
     changes = controller.store.db.total_changes
@@ -147,21 +145,13 @@ async def test_sample_uses_active_settings_and_preserves_alert_controls(controll
     await controller.handle(message, None)
     reply = message.effective_message.reply_text.call_args
     text = reply.args[0]
-    assert "Пример алерта" in text and "Демонстрационные данные" in text
-    assert f"TF {timeframe} · +7.3%" in text
-    assert "Всплеск оборота: ×6.2" in text
-    assert "Оборот 24ч: 20 млн USDT" in text
-    assert "Средний оборот (20 свечей)" in text
-    assert "≥ 7%, ≥ ×6, ≥ 20 000 000 USDT" in text
-    assert f"Версия настроек: {before.revision}" in text
-    assert ("Spot USDT" if category == "spot" else "USDT Perpetual") in text
+    assert text.startswith("🧪 Пример · данные условные")
+    assert f"🟢 SOLUSDT +7,60% · {timeframe}" in text
+    assert "Оборот ×6,6 от обычного" in text and "За 24ч — 300 млн USDT" in text
+    assert ("Spot" if category == "spot" else "Perpetual") in text
     buttons = [button for row in reply.kwargs["reply_markup"].inline_keyboard for button in row]
-    assert [button.url for button in buttons if button.url] == [url]
-    assert {button.callback_data for button in buttons if button.callback_data} == {
-        f"al:mute:BYBIT:{category}:SOLUSDT:3600",
-        f"al:mute:BYBIT:{category}:SOLUSDT:86400",
-        f"al:coin:BYBIT:{category}:SOLUSDT",
-    }
+    assert not any(button.url for button in buttons)
+    assert {button.callback_data for button in buttons} == {"ui:terms:sample", "ui:help"}
     assert controller.store.snapshot() == before
     assert controller.store.db.total_changes == changes
     controller.market.snapshot.assert_not_awaited()
@@ -188,7 +178,7 @@ async def test_noop_and_message_not_modified_are_quiet(controller):
     legacy = update(callback="st:pm:7.0")
     await controller.handle(legacy, None)
     assert controller.store.snapshot().revision == revision
-    assert "устарела" in legacy.effective_message.reply_text.call_args.args[0]
+    assert "Настройки уже изменились" in legacy.effective_message.reply_text.call_args.args[0]
     message = update(callback="st:refresh")
     message.callback_query.edit_message_text.side_effect = BadRequest("Message is not modified")
     await controller.handle(message, None)
@@ -224,7 +214,7 @@ async def test_settings_changed_during_fetch_discards_poll_and_status(controller
     assert controller.store.get_runtime("last_poll_status")["state"] == "DISCARDED"
     message = update("/status")
     await controller.handle(message, None)
-    assert "Настройки изменились" in message.effective_message.reply_text.call_args.args[0]
+    assert "Настройки уже изменились" in message.effective_message.reply_text.call_args.args[0]
 
 
 async def test_failed_send_does_not_consume_cooldown_and_same_candle_is_not_repeated(controller):
@@ -315,7 +305,8 @@ async def test_additional_owner_commands_use_same_owner_state_and_reject_foreign
     request.effective_message.reply_text.assert_awaited()
     foreign = update(callback="ui:home", owner=False)
     await controller.handle(foreign, None)
-    foreign.callback_query.answer.assert_awaited_once_with("Нет доступа", show_alert=True)
+    assert foreign.callback_query.answer.await_args.args[0].startswith("🔒 Радар доступен только владельцу")
+    assert foreign.callback_query.answer.await_args.kwargs == {"show_alert": True}
     foreign.callback_query.edit_message_text.assert_not_awaited()
     assert controller.store.snapshot() == after
     primary_request = update("/settings")
@@ -337,3 +328,50 @@ async def test_application_registers_identical_commands_for_both_owner_private_c
     calls = bot.set_my_commands.await_args_list
     assert [call.kwargs["scope"].chat_id for call in calls] == [primary, primary + 1]
     assert calls[0].args[0] == calls[1].args[0]
+
+
+async def test_unknown_command_uses_the_real_ptb_router_and_current_bot(controller, monkeypatch):
+    app = application(controller)
+    reply = AsyncMock()
+    monkeypatch.setattr(Message, "reply_text", reply)
+    object.__setattr__(app, "_initialized", True)
+    object.__setattr__(
+        app.bot,
+        "_bot_user",
+        User(controller.infrastructure.expected_bot_id, "Radar", True, username="test_radar"),
+    )
+
+    def command(message_text, user_id, chat_type="private"):
+        return Update.de_json(
+            {
+                "update_id": 1,
+                "message": {
+                    "message_id": 1,
+                    "date": 1_900_000_000,
+                    "from": {"id": user_id, "first_name": "Test", "is_bot": False},
+                    "chat": {"id": user_id if chat_type == "private" else -7, "type": chat_type},
+                    "text": message_text,
+                    "entities": [
+                        {"type": "bot_command", "offset": 0, "length": len(message_text.split()[0])}
+                    ],
+                },
+            },
+            app.bot,
+        )
+
+    owner = controller.store.owner_id
+    await app.process_update(command("/unknown@test_radar", owner))
+    reply.assert_awaited_once()
+    assert reply.await_args.args[0].startswith("Команда не найдена")
+
+    for incoming in (
+        command("/unknown@other_bot", owner),
+        command("/unknown", owner + 1),
+        command("/unknown", owner, "group"),
+    ):
+        await app.process_update(incoming)
+    reply.assert_awaited_once()
+
+    await app.process_update(command("/help@test_radar", owner))
+    assert reply.await_count == 2
+    assert reply.await_args.args[0].startswith("❔ Помощь")

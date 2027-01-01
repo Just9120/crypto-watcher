@@ -14,6 +14,7 @@ from .detector_config import FAMILIES, effective_parameters, preset, validate_pa
 FAST_TIMEFRAMES = ("1m", "3m")
 BASE_TIMEFRAMES = ("5m", "15m")
 TIMEFRAMES = FAST_TIMEFRAMES + BASE_TIMEFRAMES
+SCAN_MARKETS = ("spot", "linear")
 MAJOR_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT")
 MAJOR_INSTRUMENTS = tuple(f"{market}/{symbol}" for market in ("spot", "linear") for symbol in MAJOR_SYMBOLS)
 METADATA_REFRESH_SECONDS = 600
@@ -95,6 +96,8 @@ class InstrumentProfile:
 @dataclass(frozen=True)
 class OwnerSettings:
     bybit_category: str = "spot"
+    scan_markets: tuple[str, ...] = SCAN_MARKETS
+    excluded_instruments: tuple[str, ...] = ()
     alert_universe_mode: str = "top"
     custom_pairs: tuple[str, ...] = ()
     watchlist: tuple[str, ...] = ()
@@ -128,6 +131,16 @@ class OwnerSettings:
             raise ConfigError("Duplicate instrument profile")
         if self.bybit_category not in ("spot", "linear"):
             raise ConfigError("Invalid bybit_category")
+        if self.scan_markets not in (SCAN_MARKETS, ("spot",), ("linear",)):
+            raise ConfigError("Выберите Spot, Perpetual или оба рынка")
+        if (
+            not isinstance(self.excluded_instruments, tuple)
+            or any(
+                not isinstance(key, str) or instrument_key(key) != key for key in self.excluded_instruments
+            )
+            or len(set(self.excluded_instruments)) != len(self.excluded_instruments)
+        ):
+            raise ConfigError("Некорректный список исключений")
         if self.alert_universe_mode not in ("top", "custom"):
             raise ConfigError("Invalid alert_universe_mode")
         if self.signal_timeframe not in TIMEFRAMES:
@@ -177,6 +190,11 @@ class OwnerSettings:
     def instruments(self) -> tuple[str, ...]:
         return self.watchlist or tuple(instrument_key(x, self.bybit_category) for x in self.custom_pairs)
 
+    def scans(self, instrument: str) -> bool:
+        return (
+            instrument.split("/", 1)[0] in self.scan_markets and instrument not in self.excluded_instruments
+        )
+
     def can_configure_instrument(self, instrument: str) -> bool:
         return instrument in MAJOR_INSTRUMENTS or instrument in self.instruments()
 
@@ -209,6 +227,10 @@ class OwnerSettings:
 
     def payload(self) -> dict[str, Any]:
         values = asdict(self)
+        if self.scan_markets == SCAN_MARKETS:
+            values.pop("scan_markets")
+        if not self.excluded_instruments:
+            values.pop("excluded_instruments")
         if not self.instrument_profiles:
             values.pop("instrument_profiles")
         return values
@@ -221,7 +243,14 @@ class OwnerSettings:
         if set(values) - set(fields):
             raise ConfigError("Unknown owner settings field")
         parsed = dict(values)
-        for key in ("custom_pairs", "watchlist", "active_detectors", "alert_detectors"):
+        for key in (
+            "custom_pairs",
+            "watchlist",
+            "active_detectors",
+            "alert_detectors",
+            "scan_markets",
+            "excluded_instruments",
+        ):
             if key in parsed:
                 if not isinstance(parsed[key], (list, tuple)):
                     raise ConfigError(f"Invalid {key}")

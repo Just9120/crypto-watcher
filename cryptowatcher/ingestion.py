@@ -391,7 +391,11 @@ class BybitRadar(BybitREST):
             return
         instrument = stream.rsplit("/", 1)[0]
         settings = self.store.snapshot().settings
-        if instrument not in self.instruments:
+        if (
+            not settings.scans(instrument)
+            or instrument not in self.instruments
+            or instrument not in self.tickers
+        ):
             return
         liquidity = finite(self.tickers[instrument]["turnover24h"])
         if liquidity < settings.liquidity_floor_24h:
@@ -596,7 +600,7 @@ class BybitRadar(BybitREST):
         eligible.update(
             row.instrument
             for row in self.watchlist.selected
-            if not self.discovery_fresh(row.instrument.split("/", 1)[0])
+            if settings.scans(row.instrument) and not self.discovery_fresh(row.instrument.split("/", 1)[0])
         )
         self.watchlist.refresh(settings, self.instruments, eligible, now)
         manual = self.watchlist.manual(settings, self.instruments)
@@ -635,7 +639,17 @@ class BybitRadar(BybitREST):
                 previous = {
                     key: group for key, group in self._groups.items() if key.rsplit(":", 1)[0] == label
                 }
-                if self._started and self._groups and separate_fast and label.endswith(":auto"):
+                if (
+                    self._started
+                    and self._groups
+                    and separate_fast
+                    and label.endswith(":auto")
+                    and all(
+                        settings.scans(stream.rsplit("/", 1)[0])
+                        for group in previous.values()
+                        for stream in group
+                    )
+                ):
                     new_groups.update(previous)
                 else:
                     new_groups.update(
@@ -1865,12 +1879,15 @@ class BybitRadar(BybitREST):
 
     def watchlist_instruments(self, now_ms: int) -> tuple[str, ...]:
         settings = self.store.snapshot().settings
-        return self.watchlist.manual(settings, self.instruments) + tuple(
-            row.instrument for row in self.watchlist.automatic(settings, self.instruments, now_ms)
-        )
+        return tuple(
+            key for key in self.watchlist.manual(settings, self.instruments) if settings.scans(key)
+        ) + tuple(row.instrument for row in self.watchlist.automatic(settings, self.instruments, now_ms))
 
     async def validate_instruments(self, keys: tuple[str, ...]) -> None:
+        settings = self.store.snapshot().settings
         for key in keys:
+            if not settings.scans(key):
+                raise ConfigError("Пара исключена из наблюдения. Проверьте «Рынки и фильтры»")
             market = key.split("/", 1)[0]
             if market not in self.metadata_at or market in self.market_errors:
                 raise MarketError("metadata_unavailable_try_after_refresh")
@@ -1878,8 +1895,7 @@ class BybitRadar(BybitREST):
                 raise ConfigError("Instrument ineligible or unknown; list unchanged")
             if (
                 key not in self.tickers
-                or finite(self.tickers[key]["turnover24h"])
-                < self.store.snapshot().settings.liquidity_floor_24h
+                or finite(self.tickers[key]["turnover24h"]) < settings.liquidity_floor_24h
             ):
                 raise ConfigError("Instrument below liquidity floor; list unchanged")
 
@@ -1955,7 +1971,7 @@ class BybitRadar(BybitREST):
                         str(exc) if isinstance(exc, MarketError) else "invalid_effective_watchlist_settings"
                     )
         errors.update({key: reason for key, reason in excluded.items() if reason != "below_liquidity_floor"})
-        for market in ("spot", "linear"):
+        for market in settings.scan_markets:
             if market not in self.metadata_at or market not in self.tickers_at:
                 errors[market] = "discovery_pending"
             elif market in self.market_errors:
@@ -1980,13 +1996,11 @@ class BybitRadar(BybitREST):
             or {"manager", "configuration", "diagnostics"} & self.market_errors.keys()
         ):
             return False
-        if self._started and (
-            not self.scope_synced() or not all(self.discovery_fresh(m) for m in ("spot", "linear"))
-        ):
+        markets = self.store.snapshot().settings.scan_markets
+        if self._started and (not self.scope_synced() or not all(self.discovery_fresh(m) for m in markets)):
             return False
         if any(
-            m not in self.metadata_at or m not in self.tickers_at or m in self.market_errors
-            for m in ("spot", "linear")
+            m not in self.metadata_at or m not in self.tickers_at or m in self.market_errors for m in markets
         ):
             return False
         if any(
@@ -2095,6 +2109,8 @@ class BybitRadar(BybitREST):
         from .diagnostics import sample_storage
 
         sample_storage(self.store)
+        settings = self.store.snapshot().settings
+        active, _ = active_instruments(self.instruments, self.tickers, settings)
         self.store.put_runtime(
             "ingestion",
             {
@@ -2113,6 +2129,10 @@ class BybitRadar(BybitREST):
                     for market in ("spot", "linear")
                 },
                 "classification": CLASSIFICATION_VERSION,
+                "scan_markets": list(settings.scan_markets),
+                "eligible_scope": {
+                    market: sum(item.market == market for item in active) for market in settings.scan_markets
+                },
                 "timeframes": list(TIMEFRAMES),
                 "eligible_metadata": {
                     m: sum(i.market == m for i in self.instruments.values()) for m in ("spot", "linear")
@@ -2184,7 +2204,11 @@ class BybitRadar(BybitREST):
                 "historical_gaps_pending": len(self._history),
                 "historical_gap_errors": self._history_errors,
                 "buffered_candles": sum(map(len, self.sources.windows.values())),
-                "market_errors": self.market_errors,
+                "market_errors": {
+                    key: error
+                    for key, error in self.market_errors.items()
+                    if key not in ("spot", "linear") or key in settings.scan_markets
+                },
                 "rest": self.rest_diagnostics(),
                 "server_ms": self.server_now(),
                 "at": time.time(),

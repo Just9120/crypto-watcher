@@ -189,7 +189,7 @@ def period_label(snapshot: dict[str, Any]) -> str:
 
 
 def overview(snapshot: dict[str, Any], *, scheduled: bool = False) -> str:
-    from .telegram_views import amount
+    from .telegram_views import amount, quantified
 
     def label(key: str) -> str:
         market, symbol = key.split("/", 1)
@@ -200,10 +200,16 @@ def overview(snapshot: dict[str, Any], *, scheduled: bool = False) -> str:
     totals = {row["market"]: row["movements"] for row in snapshot.get("market_totals", [])}
     title = "📋 Дайджест" if scheduled else "📋 Обзор рынка"
     lines = [
-        f"{title} · {interval}",
+        f"{title} · {interval}" if count or scheduled else f"📋 Обзор за {interval}",
         period_label(snapshot) + (" · по расписанию" if scheduled else ""),
         "",
-        f"Движений: {count} · инструментов: {active}" if count else "Значимых движений не обнаружено.",
+        (
+            quantified(count, ("движение", "движения", "движений"))
+            + " · "
+            + quantified(active, ("инструмент", "инструмента", "инструментов"))
+        )
+        if count
+        else "Значимых движений не обнаружено.",
         f"• Spot — {totals.get('spot', 0)} · Perpetual — {totals.get('linear', 0)}",
     ]
     for heading, values in (
@@ -213,19 +219,24 @@ def overview(snapshot: dict[str, Any], *, scheduled: bool = False) -> str:
         if values:
             lines.extend(["", heading])
             lines.extend(
-                f"• {label(row['instrument'])} — ×{amount(round(row['strength'], 2))} от порога"
-                for row in values[:3]
+                f"• {label(row['instrument'])} — ×{amount(round(row['strength'], 2)).replace('.', ',')}"
+                + (" от порога" if index == 0 else "")
+                for index, row in enumerate(values[:3])
             )
     if turnover := snapshot.get("turnover"):
         lines.extend(["", "⚡ Оборот к обычному"])
         lines.extend(
-            f"• {label(row['instrument'])} — ×{amount(round(row['ratio'], 2))}" for row in turnover[:3]
+            f"• {label(row['instrument'])} — ×{amount(round(row['ratio'], 2)).replace('.', ',')}"
+            for row in turnover[:3]
         )
     if ongoing := snapshot.get("ongoing_episodes"):
         tokens = dict.fromkeys(row["instrument"].split("/", 1)[1].removesuffix("USDT") for row in ongoing)
-        lines.extend(["", "🔄 Продолжаются " + ", ".join(tokens)])
+        lines.extend(["", "🔄 Продолжаются " + " и ".join(tokens)])
     if watchlist := snapshot.get("watchlist"):
-        lines.append(f"⭐ Мой список · {len(watchlist['manual']) + len(watchlist['automatic'])} из 10")
+        size = len(watchlist["manual"]) + len(watchlist["automatic"])
+        lines.append(
+            f"⭐ Мой список · {size} из 10" if count or scheduled else f"• Мой список — {size} из 10"
+        )
     return "\n".join(lines)
 
 

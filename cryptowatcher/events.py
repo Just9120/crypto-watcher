@@ -546,9 +546,21 @@ class History:
         return [json.loads(row[0]) for row in rows]
 
     def diagnostics(self) -> dict[str, Any]:
+        pending = self.count(TELEGRAM_PENDING)
+        priority = self.count(TELEGRAM_PRIORITY)
+        retries = None
+        if pending <= 128:
+            records = (
+                self.get("outbox:telegram:" + binding["delivery_id"], {})
+                for _, binding in self.items(TELEGRAM_PENDING, 128)
+            )
+            retries = sum(record.get("state") == "RETRY" for record in records)
         return {
             "active_episodes": self.count("active:"),
-            "telegram_pending": self.count("pending:telegram:"),
+            "telegram_pending": pending,
+            "telegram_priority_pending": priority,
+            "telegram_regular_pending": pending - priority,
+            "telegram_retry_pending": retries,
             "detector_errors": {key: value for key, value in self.items("diagnostic:", 50)},
             "context_errors": dict(self.items("context-diagnostic:", 50)),
             "telegram_target": self.get("target:telegram", {"state": "READY"}),
@@ -606,19 +618,28 @@ class EventEngine:
         else:
             self.history.put(key, value)
 
-    def _close_due(self, now_ms: int, instrument: str | None = None) -> None:
+    def _close_due(
+        self, now_ms: int, instrument: str | None = None, *, settings: OwnerSettings | None = None
+    ) -> None:
         prefix = "active:" + (f"{instrument}/" if instrument is not None else "")
         for key, binding in self.history.items(prefix):
             episode = self.history.get("episode-head:" + binding["episode_id"])
+            out_of_scope = settings is not None and not settings.scans(episode["instrument"])
             max_life = now_ms - episode["started_ms"] >= 3_600_000
             inactive = (
                 now_ms - binding.get("last_observation_ms", episode["last_observation_ms"])
                 >= 2 * episode["longest_tf_ms"]
             )
-            if not (max_life or inactive):
+            if not (out_of_scope or max_life or inactive):
                 continue
             episode.update(
-                state="CLOSED", closed_ms=now_ms, close_reason="max_lifetime" if max_life else "inactivity"
+                state="CLOSED",
+                closed_ms=now_ms,
+                close_reason="scope_changed"
+                if out_of_scope
+                else "max_lifetime"
+                if max_life
+                else "inactivity",
             )
             episode["revision"] += 1
             episode["available_at_ms"] = now_ms
@@ -675,7 +696,7 @@ class EventEngine:
 
     def tick(self, now_ms: int) -> None:
         with self.store.db:
-            self._close_due(now_ms)
+            self._close_due(now_ms, settings=self.store.snapshot().settings)
 
     def observe(
         self,
@@ -706,6 +727,8 @@ class EventEngine:
             return
         market, symbol, tf = stream.split("/")
         instrument = f"{market}/{symbol}"
+        if not snapshot.settings.scans(instrument):
+            return
         watch_candidate: dict[str, Any] | None = None
         outputs: list[tuple[str, Detection | Exception]] = []
         for family in snapshot.settings.active_detectors:
