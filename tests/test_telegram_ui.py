@@ -145,6 +145,141 @@ async def test_watchlist_status_and_list_share_the_known_composition(infrastruct
         await radar.close()
 
 
+async def test_live_alert_actions_use_separate_card_and_pin_the_signal_market(infrastructure, store):
+    from cryptowatcher.ingestion import BybitRadar
+    from cryptowatcher.watchlist import SELECTION_DELAY_MS
+
+    from .test_watchlist import CLOSE, candles, populate
+
+    radar = BybitRadar(store)
+    original, second = "linear/LINKUSDT", "spot/LINKUSDT"
+    manual = tuple(f"spot/COIN{i}USDT" for i in range(9))
+    spare = "spot/SPAREUSDT"
+    radar.instruments = populate((*manual, original, second, spare))
+    radar.metadata_at = {category: CLOSE for category in ("linear", "spot")}
+    radar.tickers = {key: {"turnover24h": "10000000"} for key in radar.instruments}
+    radar.server_now = lambda: CLOSE + SELECTION_DELAY_MS
+    before = store.snapshot()
+    store.update(before.revision, before.settings.changed(watchlist=manual, custom_pairs=()))
+    try:
+        controller = Controller(infrastructure, store, radar)
+        engine = controller.engine
+        closed = candles(CLOSE)
+        for instrument in (original, spare):
+            stream = instrument + "/5m"
+            engine.observe(
+                stream,
+                closed,
+                10_000_000,
+                0.01,
+                CLOSE,
+                live=True,
+                context_provider=lambda: controller.observation_context(stream, CLOSE, closed),
+            )
+        radar.watchlist.refresh(
+            store.snapshot().settings, radar.instruments, radar.instruments, radar.server_now()
+        )
+        assert len(radar.watchlist_instruments(radar.server_now())) == 10
+        bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=43)))
+        await controller.delivery.send_due(bot, radar.server_now())
+        sent = next(call for call in bot.send_message.call_args_list if "LINKUSDT" in call.args[1])
+        markup = sent.kwargs["reply_markup"]
+        assert markup.inline_keyboard[0][0].url.endswith("/trade/usdt/LINKUSDT")
+        pin, mute = (button.callback_data for button in markup.inline_keyboard[1])
+        more = markup.inline_keyboard[2][0].callback_data
+        for owner in (False, True):
+            request = update(callback=more, owner=owner)
+            request.effective_message.reply_markup = markup
+            await controller.handle(request, None)
+            request.callback_query.edit_message_text.assert_not_awaited()
+            if owner:
+                assert "📋 LINKUSDT · Perpetual" in request.effective_message.reply_text.call_args.args[0]
+            else:
+                request.effective_message.reply_text.assert_not_awaited()
+        card_markup = request.effective_message.reply_text.call_args.kwargs["reply_markup"]
+        back = card_markup.inline_keyboard[-1][0].callback_data
+        for source in (markup, card_markup):
+            close_card = update(callback=back)
+            close_card.effective_message.reply_markup = source
+            close_card.effective_message.from_user = SimpleNamespace(id=infrastructure.expected_bot_id)
+            close_card.callback_query.delete_message = AsyncMock()
+            await controller.handle(close_card, None)
+            close_card.callback_query.edit_message_text.assert_not_awaited()
+            assert close_card.callback_query.delete_message.await_count == int(source == card_markup)
+        request = update(callback=pin)
+        await controller.handle(request, None)
+        request.callback_query.edit_message_text.assert_not_awaited()
+        reply = request.effective_message.reply_text.call_args
+        assert "Автоотбор заменён ручным приоритетом" in reply.args[0]
+        pinned = store.snapshot()
+        assert pinned.settings.instruments() == (*manual, original)
+        repeat = update(callback=pin)
+        await controller.handle(repeat, None)
+        assert "уже закреплён" in repeat.effective_message.reply_text.call_args.args[0]
+        assert store.snapshot() == pinned
+
+        spare_markup = next(
+            call.kwargs["reply_markup"]
+            for call in bot.send_message.call_args_list
+            if "SPAREUSDT" in call.args[1]
+        )
+        rejected = update(callback=spare_markup.inline_keyboard[1][0].callback_data)
+        await controller.handle(rejected, None)
+        assert "Все 10 мест закреплены" in rejected.effective_message.reply_text.call_args.args[0]
+        assert store.snapshot() == pinned
+
+        add = reply.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+        request = update(callback=add)
+        await controller.handle(request, None)
+        pair = store.snapshot()
+        assert pair.settings.instruments() == (*manual, original, second)
+        assert "на двух рынках" in request.callback_query.edit_message_text.call_args.args[0]
+        settings_button = callback_button(request, "ui:instrument:spot/LINKUSDT")
+        settings = update(callback=settings_button)
+        await controller.handle(settings, None)
+        price = callback_button(settings, "ui:instedit:spot/LINKUSDT:price:")
+        await controller.handle(update(callback=price), None)
+        await controller.handle(update("1,5"), None)
+        assert store.snapshot().settings.instrument_profile(second).price_move_min == 1.5
+        assert store.snapshot().settings.instrument_profile(original) is None
+
+        request = update(callback=mute)
+        await controller.handle(request, None)
+        request.callback_query.edit_message_text.assert_not_awaited()
+        duration = request.effective_message.reply_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0]
+        choice = update(callback=duration.callback_data)
+        await controller.handle(choice, None)
+        until = store.mute_until(original)
+        assert until and store.mute_until(second) == 0
+        await controller.handle(update(callback=duration.callback_data), None)
+        assert store.mute_until(original) == until
+        with store.db:
+            store.db.execute("DELETE FROM radar_signal_card WHERE event_id=?", (more.split(":")[-1],))
+        await controller.handle(update(callback=callback_button(choice, "ui:amu:")), None)
+        assert store.mute_until(original) == 0
+        assert store.enabled() and not controller.digest.preference()["enabled"]
+    finally:
+        await radar.close()
+
+
+async def test_legacy_alert_history_and_mute_leave_original_message_intact(deck):
+    from cryptowatcher.events import EventEngine
+    from cryptowatcher.render import event_keyboard
+
+    from .test_events import observe
+
+    engine = EventEngine(deck.store)
+    observe(engine)
+    event = engine.history.events()[0]
+    markup = event_keyboard(event)
+    for callback in ("ui:history", "ui:eventmute:" + event["event_id"]):
+        request = update(callback=callback)
+        request.effective_message.reply_markup = markup
+        await deck.handle(request, None)
+        request.callback_query.edit_message_text.assert_not_awaited()
+        request.effective_message.reply_text.assert_awaited_once()
+
+
 async def test_pending_input_cancel_navigation_and_revision_conflict(deck):
     await deck.handle(update(callback="ui:field:price_1m"), None)
     before = deck.store.snapshot()
@@ -412,7 +547,8 @@ async def test_event_details_distinguish_muted_observation_and_preserve_original
     assert "монета была заглушена" in text and "Event ID" in text and "Цена отсчёта" in text
     more = update(callback="ui:eventmore:" + event["event_id"])
     await deck.handle(more, None)
-    markup = more.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+    more.callback_query.edit_message_text.assert_not_awaited()
+    markup = more.effective_message.reply_text.call_args.kwargs["reply_markup"]
     assert any(
         b.text == "Карточка сигнала (JSON)" and b.callback_data == "ui:eventfile:" + event["event_id"]
         for row in markup.inline_keyboard
@@ -477,6 +613,8 @@ async def test_all_visible_readonly_panels_have_working_callbacks_and_bounded_da
         "ui:alerts:off",
         "ui:cardset:",
         "ui:instedit:",
+        "ui:digestswitch:",
+        "ui:digestinput:",
         "digest:on",
         "digest:off",
         "enrichment:on",
@@ -622,14 +760,13 @@ def test_notification_separates_old_settings_from_expired_confirmations(deck):
     different = {**fresh, "settings_revision": event["settings_revision"] - 1}
     delivery["episode_snapshot"]["confirmations"] = {
         "price/1m": fresh,
-        "turnover/1m": stale,
-        "composite/1m": different,
+        "turnover/3m": {**stale, "timeframe": "3m"},
+        "composite/5m": {**different, "timeframe": "5m"},
     }
     original = json.dumps(delivery, sort_keys=True)
     shown = notification_text(event, delivery, NOW)
-    assert "Актуальные подтверждения:\n• Движение цены · 1m." in shown
-    assert "Устаревших подтверждений этой настройки: 1" in shown
-    assert "Из других версий настроек: 1" in shown
+    assert "✓ Подтверждение · 1m" in shown
+    assert "3m" not in shown and "5m" not in shown
     assert json.dumps(delivery, sort_keys=True) == original
 
 
@@ -648,58 +785,17 @@ def test_notification_full_confirmation_grid_fits_without_mutating_event(deck):
     event = deepcopy(engine.history.get("event-head:" + delivery["event_ids"][0]))
     confirmation = next(iter(delivery["episode_snapshot"]["confirmations"].values()))
     delivery["episode_snapshot"]["confirmations"] = {
-        family + "/" + tf: {**confirmation, "settings_revision": event["settings_revision"]}
+        family + "/" + tf: {**confirmation, "settings_revision": event["settings_revision"], "timeframe": tf}
         for family in FAMILY
         for tf in ("1m", "3m", "5m", "15m")
     }
     original = json.dumps([event, delivery], sort_keys=True)
     shown = notification_text(event, delivery, NOW)
-    assert shown.startswith("🔔 ") and "Время наблюдения:" in shown
+    assert shown.startswith("🟢 BTCUSDT") and "UTC · 0 с назад" in shown
+    assert "✓ Подтверждение · 1m и 3m и 5m и 15m" in shown
     assert len(shown.encode("utf-16-le")) // 2 < 4096
     assert "<b>" not in shown and "**" not in shown
     assert json.dumps([event, delivery], sort_keys=True) == original
-
-
-@pytest.mark.parametrize(
-    ("direction", "side", "close", "trigger", "boundary", "invalidated"),
-    [
-        ("UP", "лонга", 102, 101, 100, "ниже"),
-        ("DOWN", "шорта", 88, 89, 90, "выше"),
-    ],
-)
-def test_combined_alert_explains_fresh_breakout_and_invalidation(
-    deck, direction, side, close, trigger, boundary, invalidated
-):
-    from cryptowatcher.events import EventEngine
-    from cryptowatcher.render import notification_entities, notification_text
-
-    from .test_events import NOW, candidate, observe
-
-    engine = EventEngine(deck.store)
-    observe(engine)
-    delivery = candidate(engine.history)
-    event = engine.history.get("event-head:" + delivery["event_ids"][0])
-    breakout = {
-        **event,
-        "detector_id": "breakout",
-        "timeframe": "5m",
-        "direction": direction,
-        "metrics": {"range_high": 100, "range_low": 90, "breakout_buffer": 1, "breakout_distance": 2},
-        "candle_close": close,
-    }
-    shown = notification_text(event, {**delivery, "fresh_events": [event, breakout]}, NOW)
-    assert f"Сценарий для {side} · 5m" in shown
-    assert f"по {close} USDT" in shown and f"порога {trigger} USDT" in shown
-    assert f"на {boundary} USDT или {invalidated}" in shown
-    assert len(shown.encode("utf-16-le")) // 2 < 4096
-    assert notification_entities(shown)
-    assert "Сценарий для" not in notification_text(event, delivery, NOW)
-    stale = {**breakout, "fresh_until_ms": NOW - 1}
-    assert "Сценарий для" not in notification_text(event, {**delivery, "fresh_events": [event, stale]}, NOW)
-    unresolved = {**breakout, "candle_close": trigger}
-    assert "Сценарий для" not in notification_text(
-        event, {**delivery, "fresh_events": [event, unresolved]}, NOW
-    )
 
 
 async def test_domain_detector_buttons_are_revision_safe_and_independent_from_legacy_notifications(deck):

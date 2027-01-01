@@ -8,13 +8,24 @@ from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, ReplyKeyboardMarkup
 
-from .config import OwnerSettings
+from .config import TIMEFRAMES, OwnerSettings
 from .detector_config import FAMILIES, effective_parameters
 from .detectors import freshness
 from .enrichment import freshness as metric_freshness
 from .market import RadarResult
 from .storage import Snapshot
-from .telegram_views import FAMILY, METRIC, PROFILE, amount, event_summary, keyboard, settings_summary, when
+from .telegram_views import (
+    FAMILY,
+    METRIC,
+    PROFILE,
+    amount,
+    event_summary,
+    keyboard,
+    settings_summary,
+    short_market,
+    utc_clock,
+    when,
+)
 
 SAMPLE_SYMBOL = "SOLUSDT"
 
@@ -130,6 +141,70 @@ def event_keyboard(event: dict[str, Any], *, history_token: str | None = None) -
     )
 
 
+def live_alert_keyboard(event: dict[str, Any]) -> InlineKeyboardMarkup:
+    identity = event["event_id"]
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "📈 Открыть на Bybit ↗", url=trade_url(event["symbol"], event["market_type"])
+                )
+            ],
+            [
+                InlineKeyboardButton("📌 Закрепить", callback_data="al:pin:" + identity),
+                InlineKeyboardButton("🔕 Заглушить", callback_data="al:mute:" + identity),
+            ],
+            [InlineKeyboardButton("📋 Подробнее", callback_data="al:more:" + identity)],
+        ]
+    )
+
+
+def alert_details_keyboard(
+    event: dict[str, Any], back: str = "", *, legacy: bool = False
+) -> InlineKeyboardMarkup:
+    eid = event["event_id"]
+    prefix = "ui:alertcard:"
+    if event["detector_id"] == "breakout" and event["direction"] == "UP":
+        header = [
+            [
+                InlineKeyboardButton("Подтверждения", callback_data=prefix + "confirm:" + eid),
+                InlineKeyboardButton("Фьючерсы", callback_data=prefix + "futures:" + eid),
+            ],
+            [
+                InlineKeyboardButton("Доставка", callback_data=prefix + "delivery:" + eid),
+                InlineKeyboardButton("JSON", callback_data="ui:eventfile:" + eid),
+            ],
+        ]
+        footer = []
+    else:
+        header = [
+            [InlineKeyboardButton("Открыть Bybit ↗", url=trade_url(event["symbol"], event["market_type"]))]
+        ]
+        footer = [[InlineKeyboardButton("Как читать", callback_data="ui:terms")]]
+    if legacy:
+        footer.extend(
+            [
+                [
+                    InlineKeyboardButton(
+                        "Монета", callback_data=f"al:coin:BYBIT:{event['market_type']}:{event['symbol']}"
+                    )
+                ],
+                [InlineKeyboardButton("Карточка сигнала (JSON)", callback_data="ui:eventfile:" + eid)],
+            ]
+        )
+    return InlineKeyboardMarkup(
+        header
+        + [
+            [
+                InlineKeyboardButton("📌 Закрепить", callback_data=prefix + "pin:" + eid),
+                InlineKeyboardButton("🔕 Заглушить", callback_data=prefix + "mute:" + eid),
+            ]
+        ]
+        + footer
+        + [[InlineKeyboardButton("← Назад", callback_data=back or "ui:alertback:" + eid)]]
+    )
+
+
 def enrichment_keyboard(snapshot: Snapshot) -> InlineKeyboardMarkup:
     enabled = snapshot.settings.enrichment_enabled
     keys = [key for key in snapshot.settings.instruments() if key.startswith("spot/")][:5] or [
@@ -148,20 +223,6 @@ def enrichment_keyboard(snapshot: Snapshot) -> InlineKeyboardMarkup:
             ],
             *[[InlineKeyboardButton(key, callback_data="derivatives:" + key)] for key in keys],
             [InlineKeyboardButton("← Настройки", callback_data="ui:settings")],
-        ]
-    )
-
-
-def digest_keyboard(enabled: bool) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    "Выключить дайджест" if enabled else "Включить дайджест",
-                    callback_data="digest:" + ("off" if enabled else "on"),
-                ),
-                InlineKeyboardButton("Обновить", callback_data="digest:status"),
-            ]
         ]
     )
 
@@ -234,95 +295,176 @@ def enrichment_text(value: dict[str, Any], now_ms: int) -> str:
     return "\n".join(lines)
 
 
-def breakout_scenario(event: dict[str, Any]) -> str | None:
-    direction = event.get("direction")
-    if event.get("detector_id") != "breakout" or direction not in ("UP", "DOWN"):
-        return None
-    metrics = event["metrics"]
-    upper = direction == "UP"
-    boundary = metrics.get("range_high" if upper else "range_low")
-    buffer = metrics.get("breakout_buffer")
-    distance = metrics.get("breakout_distance")
-    if not all(
-        type(value) in (float, int) and isfinite(value) and value > 0
-        for value in (boundary, buffer, distance)
-    ):
-        return None
-    sign = 1 if upper else -1
-    trigger = boundary + sign * buffer
-    closed = event.get("candle_close")
-    if closed is None and event.get("source_inputs"):
-        # Pending notifications from the earlier schema carry the original candle.
-        candle = event["source_inputs"][-1]
-        start, step = candle.get("start"), candle.get("step")
-        end = start + step if type(start) is int and type(step) is int else candle.get("end")
-        if end == event["market_observation_ms"]:
-            closed = candle.get("close")
-    if closed is None:
-        closed = boundary + sign * distance
-    if (
-        type(closed) not in (float, int)
-        or not isfinite(closed)
-        or closed <= 0
-        or trigger <= 0
-        or sign * (closed - trigger) <= 0
-    ):
-        return None
+def local_amount(value: Any, *, compact: bool = False) -> str:
+    return re.sub(r"(?<=\d)\.(?=\d)", ",", amount(value, compact=compact))
 
-    side, beyond, invalidated = ("лонга", "выше", "ниже") if upper else ("шорта", "ниже", "выше")
-    timeframe = event["timeframe"]
-    return (
-        f"Сценарий для {side} · {timeframe}\n"
-        f"Свеча закрылась по {amount(closed)} USDT, {beyond} порога {amount(trigger)} USDT.\n"
-        f"Отмена при закрытии свечи {timeframe} на {amount(boundary)} USDT или {invalidated}."
-    )
+
+def signed_pct(value: float, places: int = 2) -> str:
+    sign = "+" if value >= 0 else "−"
+    return sign + local_amount(abs(round(value, places))) + "%"
+
+
+def alert_family(event: dict[str, Any]) -> str:
+    family, direction = event["detector_id"], event["direction"]
+    if family == "price":
+        return {"UP": "Рост цены", "DOWN": "Снижение цены"}.get(direction, FAMILY[family])
+    if family == "breakout":
+        return {
+            "UP": "Пробой локального максимума",
+            "DOWN": "Пробой локального минимума",
+        }.get(direction, FAMILY[family])
+    return FAMILY.get(family, family)
+
+
+def alert_liquidity(event: dict[str, Any]) -> float | None:
+    source = event.get("source_context") or {}
+    value = event["metrics"].get("liquidity_24h", source.get("alert_candle", {}).get("liquidity_24h"))
+    if value is None:
+        ticker = source.get("ticker") or {}
+        value = ticker.get("values", {}).get("turnover24h")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if isfinite(number) and number >= 0 else None
+
+
+def alert_detail_text(event: dict[str, Any]) -> str:
+    market = short_market(event["market_type"])
+    metrics = event["metrics"]
+    rows = [
+        f"📋 {event['symbol']} · {market}",
+        f"{alert_family(event)} · {event['timeframe']}",
+        "",
+    ]
+    if (price := event.get("candle_close")) is not None:
+        rows.append(f"• Цена закрытия — {local_amount(price)} USDT")
+    for key, value in metrics.items():
+        unit = event.get("units", {}).get(key, "")
+        shown = local_amount(value, compact=unit == "USDT")
+        shown = "×" + shown if unit == "ratio" else f"{shown} {unit}".rstrip()
+        rows.append(f"• {METRIC.get(key, key)} — {shown}")
+    context = (event.get("source_context") or {}).get("higher_timeframes") or {}
+    if context:
+        rendered = " · ".join(f"за {tf} {signed_pct(bar['change_pct'])}" for tf, bar in context.items())
+        rows.extend(["", "📊 Контекст", f"• {rendered.capitalize()}"])
+    initial = utc_clock(event["reference_time_ms"])
+    observed = utc_clock(event["market_observation_ms"])
+    rows += [
+        "",
+        f"🕒 Начало и сигнал · {observed}"
+        if initial == observed
+        else f"🕒 Начало · {initial} · сигнал · {observed}",
+    ]
+    return "\n".join(rows)
+
+
+def alert_derivatives(event: dict[str, Any], now_ms: int) -> list[str]:
+    metrics = (event.get("enrichment") or {}).get("metrics") or {}
+    if event["market_type"] != "linear" or not metrics:
+        return []
+    interest = metrics.get("open_interest_base", {})
+    funding = metrics.get("funding_rate_pct", {})
+    basis = metrics.get("snapshot_basis_pct", {})
+    change = metrics.get("oi_change_pct_5min", {})
+    current = [
+        item for item in (interest, funding, basis, change) if metric_freshness(item, now_ms) == "FRESH"
+    ]
+    if not current:
+        return []
+    clock = utc_clock(max(item["market_observation_ms"] for item in current))
+    rows = ["", f"📊 Фьючерсы · {clock}"]
+    if metric_freshness(interest, now_ms) == "FRESH":
+        suffix = f" ({signed_pct(change['value'])} за 5m)" if change in current else ""
+        rows.append(
+            f"• OI — {local_amount(interest['value'], compact=True)} {interest.get('base_asset', '')}{suffix}"
+        )
+    elif interest or funding:
+        rows.append("• OI — нет свежих данных")
+    if funding in current:
+        rows.append(f"• Funding — {signed_pct(funding['value'], places=8)}")
+    if basis in current:
+        rows.append(f"• Базис — {signed_pct(basis['value'])}")
+    return rows
 
 
 def notification_text(event: dict[str, Any], candidate: dict[str, Any], now_ms: int) -> str:
     episode = candidate["episode_snapshot"]
-    breakouts = [
-        item
-        for item in candidate.get("fresh_events", (event,))
-        if item["detector_id"] == "breakout" and freshness(item, now_ms) == "FRESH"
-    ]
-    scenario = (
-        breakout_scenario(max(breakouts, key=lambda item: (item["market_observation_ms"], item["strength"])))
-        if breakouts
-        else None
+    reason = candidate["reason"]
+    family, direction = event["detector_id"], event["direction"]
+    change = (
+        "🔄"
+        if reason != "first_detection"
+        else {"UP": "🟢", "DOWN": "🔴", "NEUTRAL": "🟡"}.get(direction, "🟡")
     )
-    reasons = {
-        "first_detection": "Первое уведомление",
-        "new_detector": "Подтверждение другим детектором",
+    source = event.get("source_context") or {}
+    candle = source.get("alert_candle") or {}
+    metrics = event["metrics"]
+    price_return = metrics.get("price_return", candle.get("price_return"))
+    turnover = metrics.get("turnover_ratio", candle.get("turnover_ratio"))
+    headline = (
+        f"×{local_amount(round(turnover, 2))}"
+        if family == "turnover" and turnover is not None
+        else signed_pct(price_return)
+        if price_return is not None
+        else ""
+    )
+    timeframe = event["timeframe"]
+    first = f"{change} {event['symbol']}" + (f"   {headline}" if headline else "") + f" · {timeframe}"
+    price = event.get("candle_close")
+    price_line = short_market(event["market_type"]) + (
+        f" · {local_amount(price)} USDT" if price is not None else " · цена закрытия неизвестна"
+    )
+    titles = {
         "new_timeframe": "Подтверждение на новом таймфрейме",
-        "strengthening": "Усиление эпизода: интенсивность выросла не менее чем в 1,5 раза",
+        "new_detector": "Подтверждение другим детектором",
+        "strengthening": "Движение усилилось",
     }
-    active = [
-        key
-        for key, value in episode["confirmations"].items()
+    lines = [first, price_line, "", "⚡ " + titles.get(reason, alert_family(event))]
+    previous = episode.get("last_notified")
+    if reason == "strengthening" and previous:
+        lines.append(
+            f"• Было ×{local_amount(round(previous['strength'], 2))} · начало в {utc_clock(episode['started_ms'])}"
+        )
+    elif reason in ("new_timeframe", "new_detector"):
+        lines.append(f"• Начало — {utc_clock(episode['started_ms'])} · {alert_family(event).lower()}")
+    if (threshold := metrics.get("price_threshold")) is not None:
+        lines.append(f"• Порог цены — {local_amount(threshold)}%")
+    if family == "breakout":
+        boundary = metrics.get("range_high" if direction == "UP" else "range_low")
+        if boundary is not None:
+            label = "Верхняя" if direction == "UP" else "Нижняя"
+            lines.append(f"• {label} граница — {local_amount(boundary)} USDT")
+    if family == "turnover" and "turnover" in metrics:
+        lines.append(f"• Оборот свечи — {local_amount(metrics['turnover'], compact=True)} USDT")
+        lines.append(f"• Обычно — {local_amount(metrics['turnover_mean'], compact=True)} USDT")
+    if family == "volatility" and "true_range" in metrics:
+        lines.append(
+            f"• Диапазон — {local_amount(metrics['true_range'])} USDT при норме {local_amount(metrics['true_range_mean'])}"
+        )
+    if direction == "NEUTRAL":
+        lines.append("• Направление не определено")
+        if family == "turnover" and price_return is not None:
+            lines.append(f"• Цена {signed_pct(price_return)} за {timeframe}")
+    lines.append(f"• Интенсивность — ×{local_amount(round(event['strength'], 2))} от порога")
+    if turnover is not None:
+        lines.append(f"• Оборот — ×{local_amount(round(turnover, 2))} от обычного")
+    if (liquidity := alert_liquidity(event)) is not None:
+        lines.append(f"• За 24ч — {local_amount(liquidity, compact=True)} USDT")
+    lines += alert_derivatives(event, now_ms)
+    valid = {
+        value["timeframe"]
+        for value in episode["confirmations"].values()
         if freshness(value, now_ms) == "FRESH" and value["settings_revision"] == event["settings_revision"]
-    ]
-    expired = sum(
-        freshness(value, now_ms) != "FRESH" and value["settings_revision"] == event["settings_revision"]
-        for value in episode["confirmations"].values()
-    )
-    other_settings = sum(
-        value["settings_revision"] != event["settings_revision"]
-        for value in episode["confirmations"].values()
-    )
-    confirmations = "\n".join(
-        f"• {FAMILY.get(key.split('/')[0], key)} · {key.split('/')[-1]}" for key in active
-    )
-    return (
-        "🔔 "
-        + reasons[candidate["reason"]]
-        + "\n\n"
-        + event_summary(event, now_ms)
-        + (f"\n\n{scenario}" if scenario else "")
-        + f"\n\nАктуальные подтверждения:\n{confirmations or 'нет'}."
-        + (f"\nУстаревших подтверждений этой настройки: {expired}." if expired else "")
-        + (f"\nИз других версий настроек: {other_settings}." if other_settings else "")
-        + "\n\nКнопка «Подробности» открывает карточку сигнала."
-    )
+    }
+    timeframes = [tf for tf in TIMEFRAMES if tf in valid]
+    if timeframes:
+        lines.extend(["", "✓ Подтверждение · " + " и ".join(timeframes)])
+    observed = event["market_observation_ms"]
+    age = max(0, (now_ms - observed) // 1000)
+    elapsed = f"{age} с" if age < 60 else f"{age // 60} мин {age % 60} с"
+    lines.append(f"🕒 {utc_clock(observed)} · {elapsed} назад")
+    return "\n".join(lines)
 
 
 def notification_entities(text: str) -> list[MessageEntity]:
@@ -333,11 +475,20 @@ def notification_entities(text: str) -> list[MessageEntity]:
     entities = []
     offset = 0
     for line in text.splitlines(keepends=True):
-        prefix, separator, value = line.rstrip("\r\n").partition(": ")
-        metric = prefix.startswith("• ") and prefix[2:] in labels
-        if separator and (metric or prefix == "Интенсивность"):
-            number = value if metric else value.partition(" от порога")[0]
-            if re.fullmatch(r"[×+\-]?\d[\d., eE+\-]*(?:(?:тыс\.|млн|млрд) )?(?:%|×|USDT)?", number):
+        raw = line.rstrip("\r\n")
+        if offset == 0 and raw.startswith(("🟢 ", "🔴 ", "🟡 ", "🔄 ")):
+            entities.append(
+                MessageEntity(
+                    MessageEntity.BOLD,
+                    len(raw[:2].encode("utf-16-le")) // 2,
+                    len(raw[2:].encode("utf-16-le")) // 2,
+                )
+            )
+        prefix, separator, value = raw.partition(" — " if " — " in raw else ": ")
+        metric = prefix.startswith("• ") and prefix[2:] in (labels | {"Оборот", "За 24ч", "Порог цены"})
+        if separator and (metric or prefix.removeprefix("• ") == "Интенсивность"):
+            number = value.split(" от ")[0]
+            if re.fullmatch(r"[×+−\-]?\d[\d., eE+\-]*(?:(?:тыс[.,]|млн|млрд) )?(?:%|×|USDT)?", number):
                 entities.append(
                     MessageEntity(
                         MessageEntity.BOLD,

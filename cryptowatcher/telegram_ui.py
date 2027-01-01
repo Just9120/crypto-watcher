@@ -11,7 +11,8 @@ import uuid
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from telegram import Update
+from telegram import InlineKeyboardMarkup, Update
+from telegram.error import BadRequest
 
 from .config import MAJOR_INSTRUMENTS, TIMEFRAMES, ConfigError, InstrumentProfile, instrument_key
 from .detector_config import FAMILIES, PARAMETERS, effective_parameters
@@ -33,9 +34,12 @@ from .telegram_views import (
     observation_kind,
     parameters_text,
     profile_text,
+    short_market,
     source_summary,
+    utc_clock,
     when,
 )
+from .watchlist import WATCHLIST_LIMIT
 
 if TYPE_CHECKING:
     from .bot import Controller
@@ -53,10 +57,13 @@ class ControlDeck:
     def __init__(self, controller: Controller) -> None:
         self.c = controller
         self.history_contexts: dict[str, dict[str, Any]] = {}
+        self.digest_contexts: dict[str, dict[str, Any]] = {}
 
     @staticmethod
     def input_back(value: dict[str, Any]) -> str:
         field = value.get("field", "")
+        if field == "digest_interval_min":
+            return "digestschedule"
         if value.get("kind") in ("add", "remove"):
             return "radar"
         if value.get("kind") == "instrument_parameter":
@@ -98,6 +105,258 @@ class ControlDeck:
             + self.delivery_note(event_id)
         )
         await self.c.send(update, body, event_keyboard(event, history_token=nav))
+
+    async def alert_action(
+        self,
+        update: Update,
+        action: str,
+        event_id: str,
+        stamp: int = 0,
+        *,
+        history_token: str = "",
+        legacy: bool = False,
+    ) -> None:
+        from .render import alert_detail_text, alert_details_keyboard, enrichment_text
+
+        try:
+            event_id = str(uuid.UUID(event_id))
+        except ValueError as exc:
+            raise ConfigError("Некорректная ссылка на событие") from exc
+        event = self.c.history.get("event-head:" + event_id)
+        if event is None:
+            await self.c.send(update, "Подробности события уже недоступны.", keyboard([], back="history"))
+            return
+
+        category, symbol = event["market_type"], event["symbol"]
+        instrument = instrument_key(f"{category}/{symbol}")
+
+        def callback(name: str) -> str:
+            return f"ui:alertcard:{name}:{event_id}"
+
+        back = f"alertcard:more:{event_id}"
+        now = int(time.time())
+        label = f"{symbol} · {short_market(category)}"
+        if action == "more":
+            await self.c.send(
+                update,
+                alert_detail_text(event),
+                alert_details_keyboard(
+                    event,
+                    "ui:returnhistory:" + history_token if history_token else "",
+                    legacy=legacy,
+                ),
+            )
+        elif action in ("pin", "second"):
+            await self.pin_alert(update, event_id, instrument, second=action == "second")
+        elif action == "mute":
+            await self.c.send(
+                update,
+                f"🔕 {label}\n\nВыберите срок заглушения. Другие инструменты и дайджест останутся без изменений.",
+                keyboard(
+                    [
+                        [
+                            ("На 1 час", f"ui:am:1:{event_id}:{now}"),
+                            ("На 24 часа", f"ui:am:24:{event_id}:{now}"),
+                        ],
+                        [("Отмена", callback("more"))],
+                    ],
+                    back=None,
+                ),
+            )
+        elif action in ("mute1h", "mute24h"):
+            if not 0 <= now - stamp < 900:
+                raise RevisionConflict("Кнопка заглушения устарела. Откройте действие заново")
+            duration = 3600 if action == "mute1h" else 86400
+            existing = self.c.store.mute_until(instrument)
+            if existing < stamp + duration:
+                until = now + duration
+                self.c.store.mute(instrument, until)
+            else:
+                until = int(existing)
+            days = until // 86400 - now // 86400
+            day = "сегодня" if days == 0 else "завтра"
+            deadline = f"{utc_clock(until * 1000)} {day}" if days <= 1 else when(until * 1000)
+            unmute = f"ui:amu:{instrument}:{until}"
+            control = (
+                ("Снять заглушение", unmute)
+                if len(unmute.encode()) <= 64
+                else ("Заглушённые монеты", "ui:mutes")
+            )
+            await self.c.send(
+                update,
+                f"🔕 {label}\n\nАлерты выключены до {deadline}.",
+                keyboard(
+                    [[control], [("← В меню", "ui:home")]],
+                    back=None,
+                ),
+            )
+        elif action == "delivery":
+            await self.c.send(update, "Доставка · " + self.delivery_note(event_id), keyboard([], back=back))
+        elif action in ("futures", "futuresnow"):
+            context = event.get("enrichment") or {"state": "UNAVAILABLE"}
+            clock = event["available_at_ms"]
+            title = "Данные на момент сигнала"
+            rows = [[("Текущие данные", callback("futuresnow")), ("Термины", "ui:terms")]]
+            if action == "futuresnow":
+                radar = self.c.market
+                clock = radar.server_now() if isinstance(radar, BybitRadar) else 0
+                context = (
+                    self.c.enrichment_context(instrument, clock) if clock > 0 else {"state": "UNAVAILABLE"}
+                )
+                title = f"Последние данные · {utc_clock(clock)}" if clock > 0 else "Ожидаем время биржи"
+                rows = [[("Данные сигнала", callback("futures"))]]
+            elif category == "spot" and context.get("state") == "N/A":
+                rows = [[("Как это работает", "ui:terms")]]
+            await self.c.send(
+                update,
+                f"📊 {label}\n{title}\n\n" + enrichment_text(context, clock),
+                keyboard(rows, back=f"alertcard:futures:{event_id}" if action == "futuresnow" else back),
+            )
+        elif action == "confirm":
+            episode = self.c.history.get("episode-head:" + event["episode_id"], {})
+            confirmations = episode.get("confirmations", {})
+            lines = [
+                f"• {key.split('/')[-1]} — {FAMILY[key.split('/')[0]]}"
+                for key, confirmation in confirmations.items()
+                if confirmation["settings_revision"] == event["settings_revision"]
+                and confirmation["market_observation_ms"] <= event["market_observation_ms"]
+                and confirmation["fresh_until_ms"] >= event["market_observation_ms"]
+            ]
+            await self.c.send(
+                update,
+                f"✓ {symbol} · {market(category)}\n\n"
+                + "\n".join(lines or [f"• {event['timeframe']} — {FAMILY[event['detector_id']]}"])
+                + "\n\n30m и 1h дают контекст без отдельных алертов.",
+                keyboard([], back=back),
+            )
+
+    async def clear_alert_mute(self, update: Update, instrument: str, stamp: int) -> None:
+        if instrument_key(instrument) != instrument:
+            raise ConfigError("Некорректная ссылка на инструмент")
+        deadline = self.c.store.mute_until(instrument)
+        if deadline > time.time():
+            if int(deadline) != stamp:
+                raise RevisionConflict("Срок заглушения изменился. Откройте действующее заглушение")
+            self.c.store.mute(instrument, 0)
+        category, symbol = instrument.split("/", 1)
+        await self.c.send(
+            update,
+            f"🔔 {symbol} · {short_market(category)}\n\nЗаглушение снято. Действуют общие правила алертов.",
+            keyboard([[("← В меню", "ui:home")]], back=None),
+        )
+
+    async def close_alert_card(self, update: Update) -> None:
+        query = update.callback_query
+        message = update.effective_message
+        markup = getattr(message, "reply_markup", None)
+        sender = getattr(message, "from_user", None)
+        if (
+            query is None
+            or not isinstance(markup, InlineKeyboardMarkup)
+            or getattr(sender, "id", None) != self.c.infrastructure.expected_bot_id
+        ):
+            return
+        callbacks = {button.callback_data for row in markup.inline_keyboard for button in row}
+        if query.data not in callbacks or not any(
+            isinstance(data, str) and data.startswith("ui:alertcard:pin:") for data in callbacks
+        ):
+            return
+        try:
+            await query.delete_message()
+        except BadRequest as exc:
+            reason = str(exc).lower()
+            if "message to delete not found" in reason:
+                return
+            if "message can't be deleted" not in reason:
+                raise
+            await self.c.send(update, "Карточка закрыта.", keyboard([], back="history"))
+
+    async def pin_alert(self, update: Update, event_id: str, original: str, *, second: bool) -> None:
+        radar = self.c.market
+        if not isinstance(radar, BybitRadar):
+            raise ConfigError("Закрепление доступно после получения списка инструментов Bybit")
+        snapshot = self.c.store.snapshot()
+        current = snapshot.settings.instruments()
+        watchlist = radar.watchlist
+        token = watchlist.token(original, radar.instruments)
+        category = original.split("/", 1)[0]
+        other = "linear" if category == "spot" else "spot"
+        candidates = [
+            key
+            for key in radar.instruments
+            if key.startswith(other + "/") and watchlist.token(key, radar.instruments) == token
+        ]
+        counterpart = candidates[0] if len(candidates) == 1 else None
+        if second and (counterpart is None or original not in current):
+            raise ConfigError("Второй рынок недоступен или снято исходное закрепление")
+        instrument = counterpart if second and counterpart is not None else original
+        repeated = instrument in current
+        was_automatic = False
+        if not repeated:
+            await radar.validate_instruments((instrument,))
+            selected = (*current, instrument)
+            try:
+                watchlist.validate_change(current, selected, radar.instruments)
+            except ConfigError:
+                await self.c.send(
+                    update,
+                    f"⭐ Все {WATCHLIST_LIMIT} мест закреплены\n\nЧтобы добавить {token}, сначала снимите закрепление с другого токена. "
+                    "Второй рынок уже закреплённой монеты места не занимает.",
+                    keyboard([[("Снять закрепление", "ui:removecoin")]], back=f"alertcard:more:{event_id}"),
+                )
+                return
+            was_automatic = radar.server_now() > 0 and any(
+                watchlist.token(row.instrument, radar.instruments) == token
+                for row in watchlist.automatic(snapshot.settings, radar.instruments, radar.server_now())
+            )
+            snapshot = self.c.store.update(
+                snapshot.revision,
+                snapshot.settings.changed(
+                    watchlist=selected,
+                    custom_pairs=tuple(
+                        key.split("/")[1]
+                        for key in selected
+                        if key.startswith(snapshot.settings.bybit_category + "/")
+                    ),
+                ),
+            )
+            self.c.store.put_runtime("last_poll_ts", 0)
+        _, groups = self.watchlist_groups(snapshot)
+        size = f"{len(groups)} из {WATCHLIST_LIMIT}"
+        rows = []
+        if counterpart in snapshot.settings.instruments():
+            text = (
+                f"📌 {token} закреплён на двух рынках\n\n• Spot и Perpetual\n• Мой список — {size}"
+                "\n\nДля каждого рынка действуют свои настройки."
+            )
+            if repeated:
+                text += "\nСписок не изменился."
+            spot, linear = (original, counterpart) if category == "spot" else (counterpart, original)
+            rows.append(
+                [
+                    (f"{token} · Spot", "ui:instrument:" + spot),
+                    (f"{token} · Perpetual", "ui:instrument:" + linear),
+                ]
+            )
+            rows.append([("Мой список", "ui:watchlist")])
+        else:
+            label = "Spot" if category == "spot" else "Perpetual"
+            other_label = "Spot" if other == "spot" else "Perpetual"
+            text = (
+                f"📌 {token} уже закреплён\n{label} · {size}\n\nСписок не изменился."
+                if repeated
+                else f"✅ {token} закреплён\n\n• Рынок — {label}\n• Мой список — {size}"
+            )
+            if was_automatic:
+                text += "\n\nАвтоотбор заменён ручным приоритетом."
+            if counterpart is not None:
+                if not repeated:
+                    text += f"\n\nМожно добавить {other_label} на то же место."
+                rows.append([(f"＋ Добавить {other_label}", f"ui:alertcard:second:{event_id}")])
+            rows.append(
+                [(f"Настроить {token}", "ui:instrument:" + instrument), ("Мой список", "ui:watchlist")]
+            )
+        await self.c.send(update, text, keyboard(rows, back=f"alertcard:more:{event_id}"))
 
     def dialog(self, update: Update) -> dict[str, Any]:
         chat = update.effective_chat
@@ -180,9 +439,94 @@ class ControlDeck:
             content = io.BytesIO(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False).encode())
             await update.effective_message.reply_document(document=content, filename=name)
 
+    async def digest_overview(self, update: Update) -> None:
+        from .digest import overview
+
+        now = self.c.market.server_now() if hasattr(self.c.market, "server_now") else int(time.time() * 1000)
+        if now > 0:
+            snapshot = self.c.digest.current_snapshot(now)
+            token = uuid.uuid4().hex[:12]
+            if len(self.digest_contexts) >= 16:
+                self.digest_contexts.pop(next(iter(self.digest_contexts)))
+            self.digest_contexts[token] = snapshot
+            rows = [[("Подробности", "ui:digeststats:" + token), ("Обновить", "ui:digestnow")]]
+            body = overview(snapshot)
+        else:
+            rows = [[("Обновить", "ui:digestnow")]]
+            body = "📋 Дайджест\nОжидаем время биржи."
+        await self.c.send(
+            update,
+            body,
+            keyboard(rows + [[("⚙️ Расписание", "ui:digestschedule")], [("← В меню", "ui:home")]], back=None),
+        )
+
+    async def digest_schedule(self, update: Update) -> None:
+        from .digest import duration, period_label
+
+        enabled = self.c.digest.preference()["enabled"]
+        interval = self.c.store.snapshot().settings.digest_interval_min
+        unknown = self.c.digest.history.get("digest-ack:last-unknown")
+        if enabled:
+            body = (
+                f"🔔 Дайджест включён\n\n• Интервал — {duration(interval)}\n"
+                "• Отправка по границам интервалов UTC\n\nЗаглушения и мгновенные алерты не меняют расписание."
+            )
+            toggle = ("Отключить подписку", "ui:digestswitch:off")
+        else:
+            body = "🔕 Дайджест выключен\n\nСводка доступна по запросу. Мгновенные алерты не изменились."
+            toggle = ("Включить подписку", "ui:digestswitch:on")
+        if unknown:
+            period = (
+                period_label(unknown) if {"start_ms", "end_ms"} <= unknown.keys() else when(unknown["at_ms"])
+            )
+            body += f"\n\n⚠️ Доставка не подтверждена · {period}. Повтор за этот интервал не запланирован."
+        rows = [[("Изменить интервал", "ui:field:digest_interval_min")], [toggle]]
+        if not enabled:
+            rows.reverse()
+            rows.append([("Открыть сводку", "ui:digest")])
+        await self.c.send(update, body, keyboard(rows, back="digest"))
+
+    async def digest_details(self, update: Update, token: str) -> None:
+        from .digest import period_label
+
+        if token in self.digest_contexts:
+            snapshot = self.digest_contexts[token]
+            back = "digestview:" + token
+        elif re.fullmatch(r"[0-9a-f-]{36}", token):
+            receipt = self.c.digest.history.get("digest-outbox:" + token, {})
+            snapshot = receipt.get("card") or receipt.get("snapshot")
+            back = "digestview:" + token
+        else:
+            snapshot = None
+            back = "digest"
+        if snapshot is None:
+            await self.c.send(update, "Подробности этой сводки уже недоступны.", keyboard([], back="digest"))
+            return
+        lines = [f"📊 Активность · {period_label(snapshot)}", "", "🔥 Чаще всего в сводке"]
+        lines.extend(
+            f"• {row['instrument'].split('/')[1].removesuffix('USDT')} · "
+            f"{'Spot' if row['instrument'].startswith('spot/') else 'Perpetual'} — {row['events']}"
+            for row in snapshot.get("most_active_instruments", [])
+        )
+        totals = {row["market"]: row["movements"] for row in snapshot.get("market_totals", [])}
+        for category in ("spot", "linear"):
+            count = f" · движений: {totals.get(category, 0)}" if "market_totals" in snapshot else ""
+            lines.extend(["", market(category) + count])
+            lines.extend(
+                f"• {FAMILY[row['detector']]} — {row['events']}"
+                for row in snapshot["groups"]
+                if row["market"] == category
+            )
+        lines.extend(
+            ["", "В одном движении могут сработать несколько детекторов. В общем итоге оно учтено один раз."]
+        )
+        await self.c.send(
+            update, "\n".join(lines), keyboard([[("⭐ Мой список", "ui:watchlist")]], back=back)
+        )
+
     async def instrument(self, update: Update, snapshot: Snapshot, instrument: str) -> None:
-        if instrument not in MAJOR_INSTRUMENTS:
-            raise ConfigError("Выберите основной инструмент")
+        if not snapshot.settings.can_configure_instrument(instrument):
+            raise ConfigError("Выберите основной или закреплённый инструмент")
         category, symbol = instrument.split("/")
         parameters = effective_parameters(snapshot.settings, instrument)
         alerts = snapshot.settings.instrument_timeframes(instrument)
@@ -238,6 +582,12 @@ class ControlDeck:
                 f"Введите {constraint} или «по умолчанию», чтобы наследовать общий профиль."
             )
             rows = []
+        elif field == "digest_interval_min":
+            text = (
+                f"⏱ Интервал дайджеста\n\nСейчас {snapshot.settings.digest_interval_min} минут. "
+                "Введите интервал в минутах. Например, 120 для двух часов."
+            )
+            rows = [[("Ввести 120", f"ui:digestinput:{token}")]]
         elif kind in ("add", "remove"):
             text = ("Добавление" if kind == "add" else "Удаление") + " монет\n"
             text += f"Рынок ввода: {market(selected or snapshot.settings.bybit_category)}.\n"
@@ -334,6 +684,9 @@ class ControlDeck:
         after = self.c.store.update(snapshot.revision, settings)
         self.c.store.put_runtime("last_poll_ts", 0)
         self.cancel(update)
+        if value["field"] == "digest_interval_min" and after != snapshot:
+            await self.c.send(update, "✅ Интервал изменён.", keyboard([], back="digestschedule"))
+            return True
         await self.c.send(
             update,
             "Значение сохранено." if after != snapshot else "Значение уже установлено.",
@@ -630,40 +983,8 @@ class ControlDeck:
             await self.history(update)
         elif command == "event" and not raw:
             await self.history(update)
-        elif command == "digest" and raw == "now":
-            now = (
-                self.c.market.server_now()
-                if hasattr(self.c.market, "server_now")
-                else int(time.time() * 1000)
-            )
-            await self.c.send(
-                update,
-                self.c.digest.current(now) if now > 0 else "Ожидаем время биржи.",
-                keyboard([], back="digest"),
-            )
-        elif command == "digest" and not raw:
-            enabled = self.c.digest.preference()["enabled"]
-            unknown = self.c.digest.history.get("digest-ack:last-unknown")
-            last_unknown = (
-                f"\n• Последний неподтверждённый ACK: {when(unknown['at_ms'])}. Этот интервал не повторяется."
-                if unknown
-                else ""
-            )
-            await self.c.send(
-                update,
-                f"📋 Дайджест: {'включён' if enabled else 'выключен'}\n"
-                f"Интервал: {s.digest_interval_min} минут.\n\n"
-                "• Независим от мгновенных уведомлений и заглушений.\n"
-                "• После включения — следующий полный интервал UTC." + last_unknown,
-                keyboard(
-                    [
-                        [("Выключить" if enabled else "Включить", "digest:" + ("off" if enabled else "on"))],
-                        [("Сводка сейчас", "ui:digestnow")],
-                        [("Изменить интервал", "ui:field:digest_interval_min")],
-                    ],
-                    back="home",
-                ),
-            )
+        elif command == "digest" and raw in ("", "now"):
+            await self.digest_overview(update)
         elif command == "diagnostics":
             data = await self.data()
             await self.c.send(
@@ -721,8 +1042,42 @@ class ControlDeck:
             if len(parts) != 2 or parts[1] != value.get("token"):
                 raise RevisionConflict("Кнопка ввода устарела. Откройте текущую панель заново")
             await self.cancel_input(update, value)
-        elif action == "digestnow":
-            await self.command(update, "digest", "now")
+        elif action in ("digest", "digestnow") and len(parts) == 1:
+            await self.digest_overview(update)
+        elif action == "digestschedule" and len(parts) == 1:
+            await self.digest_schedule(update)
+        elif action == "digestswitch" and len(parts) == 2 and parts[1] in ("on", "off"):
+            await self.c.command(update, "digest", parts[1])
+        elif action == "digeststats" and len(parts) == 2:
+            await self.digest_details(update, parts[1])
+        elif action == "digestview" and len(parts) == 2:
+            from .digest import overview
+
+            token = parts[1]
+            saved = self.digest_contexts.get(token)
+            if saved is None and re.fullmatch(r"[0-9a-f-]{36}", token):
+                receipt = self.c.digest.history.get("digest-outbox:" + token, {})
+                saved = receipt.get("card") or receipt.get("snapshot")
+            if saved is None:
+                await self.digest_overview(update)
+            else:
+                await self.c.send(
+                    update,
+                    overview(saved, scheduled=len(token) == 36),
+                    keyboard(
+                        [
+                            [("Подробности", "ui:digeststats:" + token), ("Обновить", "ui:digestnow")],
+                            [("⚙️ Расписание", "ui:digestschedule")],
+                            [("← В меню", "ui:home")],
+                        ],
+                        back=None,
+                    ),
+                )
+        elif action == "digestinput" and len(parts) == 2:
+            value = self.dialog(update)
+            if value.get("field") != "digest_interval_min" or value.get("token") != parts[1]:
+                raise RevisionConflict("Кнопка ввода устарела. Откройте текущую панель заново")
+            await self.input(update, "120")
         elif action == "home":
             self.cancel(update)
             await self.c.command(update, "home")
@@ -743,8 +1098,8 @@ class ControlDeck:
             await self.instrument(update, snapshot, parts[1])
         elif action == "instedit" and len(parts) == 4:
             instrument, field, revision = parts[1:]
-            if instrument not in MAJOR_INSTRUMENTS:
-                raise ConfigError("Выберите основной инструмент")
+            if not snapshot.settings.can_configure_instrument(instrument):
+                raise ConfigError("Выберите основной или закреплённый инструмент")
             if revision != str(snapshot.revision):
                 raise RevisionConflict("Настройки монеты изменились. Откройте панель заново")
             if field in INSTRUMENT_FIELDS:
@@ -951,35 +1306,24 @@ class ControlDeck:
             )
         elif action == "open" and len(parts) == 3:
             await self.show_event(update, parts[1], parts[2])
+        elif action == "alertcard" and len(parts) == 3:
+            await self.alert_action(update, parts[1], parts[2])
+        elif action == "alertback" and len(parts) == 2:
+            await self.close_alert_card(update)
+        elif action == "am" and len(parts) == 4 and parts[2] and parts[3].isascii() and parts[3].isdecimal():
+            mute_action = {"1": "mute1h", "24": "mute24h"}.get(parts[1])
+            if mute_action:
+                await self.alert_action(update, mute_action, parts[2], int(parts[3]))
+        elif action == "amu" and len(parts) == 3 and parts[2].isascii() and parts[2].isdecimal():
+            await self.clear_alert_mute(update, parts[1], int(parts[2]))
         elif action in ("eventmore", "eventmute") and len(parts) in (2, 3):
-            from .render import alert_keyboard
-
-            event = self.c.history.get("event-head:" + str(uuid.UUID(parts[1])))
-            if event is None:
-                await self.c.send(update, "Событие уже недоступно.", keyboard([], back="history"))
-            else:
-                token = parts[2] if len(parts) == 3 else ""
-                back = "open:" + parts[1] + ":" + token if token else None
-                original = alert_keyboard(event["symbol"], event["market_type"]).inline_keyboard
-                copied = [
-                    [(b.text, b.callback_data) for b in row if isinstance(b.callback_data, str)]
-                    for row in original
-                ]
-                rows: list[list[tuple[str, str]]] = (
-                    [copied[1]]
-                    if action == "eventmute"
-                    else [
-                        [("Монета", copied[2][0][1])],
-                        [("Карточка сигнала (JSON)", "ui:eventfile:" + parts[1])],
-                    ]
-                )
-                if not back:
-                    rows.append([("← Событие", "event:" + parts[1])])
-                await self.c.send(
-                    update,
-                    "Заглушение уведомлений" if action == "eventmute" else "Дополнительные действия события",
-                    keyboard(rows, back=back),
-                )
+            await self.alert_action(
+                update,
+                "more" if action == "eventmore" else "mute",
+                parts[1],
+                history_token=parts[2] if len(parts) == 3 else "",
+                legacy=True,
+            )
         elif action == "listpage" and len(parts) == 2 and parts[1].isdecimal():
             await self.command(update, "watchlist", parts[1])
         elif action == "mutespage" and len(parts) == 2 and parts[1].isdecimal():

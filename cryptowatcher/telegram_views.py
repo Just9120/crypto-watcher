@@ -121,6 +121,14 @@ def market(value: str) -> str:
     return {"spot": "Spot USDT", "linear": "USDT Perpetual"}.get(value, value)
 
 
+def short_market(value: str) -> str:
+    return {"spot": "Spot", "linear": "Perpetual"}.get(value, value)
+
+
+def utc_clock(milliseconds: int) -> str:
+    return datetime.fromtimestamp(milliseconds / 1000, timezone.utc).strftime("%H:%M UTC")
+
+
 def keyboard(rows: list[list[tuple[str, str]]], *, back: str | None = "home") -> InlineKeyboardMarkup:
     result = [[InlineKeyboardButton(label, callback_data=data) for label, data in row] for row in rows]
     if back:

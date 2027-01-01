@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from typing import Any
 
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
@@ -11,6 +12,19 @@ from .events import History, identity
 from .storage import Store, read_transaction
 
 MINUTE = 60_000
+CARD_FIELDS = (
+    "start_ms",
+    "end_ms",
+    "event_count",
+    "active_instruments",
+    "market_totals",
+    "groups",
+    "most_active_instruments",
+    "strongest_by_direction",
+    "turnover",
+    "ongoing_episodes",
+    "watchlist",
+)
 
 
 def aggregate(store: Store, start: int, end: int, now: int) -> dict[str, Any]:
@@ -156,6 +170,65 @@ def text(snapshot: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def duration(minutes: int) -> str:
+    value, forms = (
+        (minutes // 60, ("час", "часа", "часов"))
+        if minutes % 60 == 0
+        else (minutes, ("минута", "минуты", "минут"))
+    )
+    index = 2 if 11 <= value % 100 <= 14 else 0 if value % 10 == 1 else 1 if 2 <= value % 10 <= 4 else 2
+    return f"{value} {forms[index]}"
+
+
+def period_label(snapshot: dict[str, Any]) -> str:
+    start, end = (
+        datetime.fromtimestamp(snapshot[key] / 1000, timezone.utc) for key in ("start_ms", "end_ms")
+    )
+    fmt = "%H:%M" if start.date() == end.date() else "%d.%m %H:%M"
+    return f"{start:{fmt}}–{end:{fmt}} UTC"
+
+
+def overview(snapshot: dict[str, Any], *, scheduled: bool = False) -> str:
+    from .telegram_views import amount
+
+    def label(key: str) -> str:
+        market, symbol = key.split("/", 1)
+        return f"{symbol.removesuffix('USDT')} · {'Spot' if market == 'spot' else 'Perpetual'}"
+
+    interval = duration(round((snapshot["end_ms"] - snapshot["start_ms"]) / MINUTE))
+    count, active = snapshot["event_count"], snapshot["active_instruments"]
+    totals = {row["market"]: row["movements"] for row in snapshot.get("market_totals", [])}
+    title = "📋 Дайджест" if scheduled else "📋 Обзор рынка"
+    lines = [
+        f"{title} · {interval}",
+        period_label(snapshot) + (" · по расписанию" if scheduled else ""),
+        "",
+        f"Движений: {count} · инструментов: {active}" if count else "Значимых движений не обнаружено.",
+        f"• Spot — {totals.get('spot', 0)} · Perpetual — {totals.get('linear', 0)}",
+    ]
+    for heading, values in (
+        ("🟢 Рост по интенсивности", snapshot.get("strongest_by_direction", {}).get("UP", [])),
+        ("🔴 Снижение", snapshot.get("strongest_by_direction", {}).get("DOWN", [])),
+    ):
+        if values:
+            lines.extend(["", heading])
+            lines.extend(
+                f"• {label(row['instrument'])} — ×{amount(round(row['strength'], 2))} от порога"
+                for row in values[:3]
+            )
+    if turnover := snapshot.get("turnover"):
+        lines.extend(["", "⚡ Оборот к обычному"])
+        lines.extend(
+            f"• {label(row['instrument'])} — ×{amount(round(row['ratio'], 2))}" for row in turnover[:3]
+        )
+    if ongoing := snapshot.get("ongoing_episodes"):
+        tokens = dict.fromkeys(row["instrument"].split("/", 1)[1].removesuffix("USDT") for row in ongoing)
+        lines.extend(["", "🔄 Продолжаются " + ", ".join(tokens)])
+    if watchlist := snapshot.get("watchlist"):
+        lines.append(f"⭐ Мой список · {len(watchlist['manual']) + len(watchlist['automatic'])} из 10")
+    return "\n".join(lines)
+
+
 class Digest:
     def __init__(self, store: Store, chat_id: int) -> None:
         if chat_id != store.owner_id:
@@ -191,12 +264,24 @@ class Digest:
         )
 
     def finish_unknown(self, key: str, candidate: dict[str, Any], now: int, reason: str) -> None:
-        candidate.update(state="UNKNOWN", completed_ms=now, reason=reason)
+        snapshot = candidate.get("snapshot", {})
+        candidate.update(
+            state="UNKNOWN",
+            completed_ms=now,
+            reason=reason,
+            card={field: snapshot[field] for field in CARD_FIELDS if field in snapshot},
+        )
         candidate["attempts"][-1]["acknowledgement"] = "UNKNOWN"
         self.history.put("digest-outbox:" + candidate["delivery_id"], candidate)
         self.history.put(
             "digest-ack:last-unknown",
-            {"state": "UNKNOWN", "delivery_id": candidate["delivery_id"], "at_ms": now, "reason": reason},
+            {
+                "state": "UNKNOWN",
+                "delivery_id": candidate["delivery_id"],
+                "at_ms": now,
+                "reason": reason,
+                **{field: snapshot[field] for field in ("start_ms", "end_ms") if field in snapshot},
+            },
         )
         self.history.delete(key)
 
@@ -214,8 +299,11 @@ class Digest:
             self.history.delete(key)
 
     def current(self, now: int) -> str:
+        return text(self.current_snapshot(now))
+
+    def current_snapshot(self, now: int) -> dict[str, Any]:
         interval = self.store.snapshot().settings.digest_interval_min * MINUTE
-        return text(aggregate(self.store, now - interval, now + 1, now))
+        return aggregate(self.store, now - interval, now + 1, now)
 
     def schedule(self, now: int) -> None:
         interval = self.store.snapshot().settings.digest_interval_min * MINUTE
@@ -266,7 +354,7 @@ class Digest:
                         "delivery_id": delivery_id,
                         "state": "PENDING",
                         "snapshot": snapshot,
-                        "text": text(snapshot),
+                        "text": overview(snapshot, scheduled=True),
                         "attempts": [],
                         "next_attempt_ms": now,
                         "preference_changed_ms": pref["changed_ms"],
@@ -288,6 +376,8 @@ class Digest:
             self.history.put("digest-preferences", pref)
 
     async def send_due(self, bot: Any, now: int) -> None:
+        from .telegram_views import keyboard
+
         async with self.lock:
             if not self.preference()["enabled"]:
                 return
@@ -311,7 +401,20 @@ class Digest:
                     candidate["attempts"].append({"at_ms": now, "result": "IN_FLIGHT"})
                     self.history.put("digest-outbox:" + candidate["delivery_id"], candidate)
                 try:
-                    message = await bot.send_message(self.chat_id, candidate["text"])
+                    message = await bot.send_message(
+                        self.chat_id,
+                        candidate["text"],
+                        reply_markup=keyboard(
+                            [
+                                [
+                                    ("Статистика", "ui:digeststats:" + candidate["delivery_id"]),
+                                    ("Расписание", "ui:digestschedule"),
+                                ],
+                                [("⭐ Мой список", "ui:watchlist")],
+                            ],
+                            back=None,
+                        ),
+                    )
                 except TelegramError as exc:
                     candidate["attempts"][-1]["result"] = type(exc).__name__
                     with self.store.db:
@@ -339,6 +442,8 @@ class Digest:
                 with self.store.db:
                     candidate["attempts"][-1].update(result="ACKNOWLEDGED", message_id=message.message_id)
                     current = self.preference()
+                    snapshot = candidate.get("snapshot", {})
+                    candidate["card"] = {field: snapshot[field] for field in CARD_FIELDS if field in snapshot}
                     candidate.update(
                         state="DELIVERED"
                         if current["enabled"] and current["changed_ms"] == candidate["preference_changed_ms"]

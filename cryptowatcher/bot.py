@@ -7,6 +7,7 @@ import time
 import uuid
 import zlib
 from datetime import datetime
+from math import isfinite
 from typing import Any
 
 from telegram import BotCommand, BotCommandScopeChat, InlineKeyboardMarkup, Update
@@ -28,7 +29,8 @@ from .config import (
     normalize_pair,
     number,
 )
-from .detector_config import FAMILIES, PARAMETERS
+from .detector_config import FAMILIES, PARAMETERS, effective_parameters
+from .detectors import DetectorUnavailable, baseline
 from .digest import Digest
 from .enrichment_runtime import Enrichment
 from .events import EventEngine, History
@@ -39,7 +41,7 @@ from .render import (
     alert_keyboard,
     enrichment_keyboard,
     enrichment_text,
-    event_keyboard,
+    live_alert_keyboard,
     menu,
     notification_entities,
     notification_text,
@@ -162,7 +164,7 @@ class Controller:
             store,
             infrastructure.delivery_chat_id,
             notification_text,
-            event_keyboard,
+            live_alert_keyboard,
             self.engine.reconcile_notifications if self.engine else None,
             emphasis=notification_entities,
             audit_chat_id=infrastructure.additional_owner_id,
@@ -187,7 +189,9 @@ class Controller:
                     tick,
                     now,
                     live=live,
-                    context_provider=lambda: self.observation_context(stream, now, candles),
+                    context_provider=lambda: self.observation_context(
+                        stream, now, candles, liquidity=liquidity
+                    ),
                     condition_independent_callbacks=True,
                     commit=commit,
                 )
@@ -200,7 +204,7 @@ class Controller:
             )
 
     def observation_context(
-        self, stream: str, available_ms: int, candles: list[Candle]
+        self, stream: str, available_ms: int, candles: list[Candle], *, liquidity: float | None = None
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         instrument = stream.rsplit("/", 1)[0]
         errors: dict[str, str] = {}
@@ -211,6 +215,20 @@ class Controller:
         public = public_context(self.store, instrument, available_ms, on_error=failed)
         if isinstance(self.market, BybitRadar):
             public["higher_timeframes"] = self.market.sources.higher_timeframes(stream, candles)
+        parameters = effective_parameters(self.store.snapshot().settings, instrument)
+        metrics: dict[str, float] = {}
+        if liquidity is not None and liquidity >= 0:
+            metrics["liquidity_24h"] = liquidity
+        try:
+            previous, closed = baseline(candles, 2)
+            metrics["price_return"] = 100 * (closed.close / previous.close - 1)
+            window = baseline(candles, int(parameters["turnover_lookback"]) + 1)
+            average = sum(candle.turnover for candle in window[:-1]) / (len(window) - 1)
+            if average > 0:
+                metrics["turnover_ratio"] = closed.turnover / average
+        except DetectorUnavailable:
+            pass
+        public["alert_candle"] = {key: value for key, value in metrics.items() if isfinite(value)}
         derivatives = self.enrichment_context(instrument, candles[-1].end)
         if derivatives.get("state") == "INVALID":
             reason = derivatives.get("reason")
@@ -236,10 +254,21 @@ class Controller:
             return
         chunks = split_message(text)
         query = update.callback_query
+        callback = str(query.data or "") if query is not None else ""
+        original_markup = getattr(message, "reply_markup", None)
+        from_alert = isinstance(original_markup, InlineKeyboardMarkup) and any(
+            data.startswith(("al:pin:", "al:more:"))
+            or (data.startswith("ui:eventmore:") and data.count(":") == 2)
+            for row in original_markup.inline_keyboard
+            for button in row
+            if isinstance(data := button.callback_data, str)
+        )
         if (
             query is not None
-            and str(query.data or "").startswith("ui:")
-            and not str(query.data).startswith(("ui:eventfile:", "ui:diag:file"))
+            and not from_alert
+            and callback.startswith("ui:")
+            and not callback.startswith(("ui:eventfile:", "ui:diag:file"))
+            and not (callback.startswith(("ui:eventmore:", "ui:eventmute:")) and callback.count(":") == 2)
             and isinstance(markup, InlineKeyboardMarkup)
             and len(chunks) == 1
         ):
@@ -297,7 +326,7 @@ class Controller:
         try:
             if update.callback_query:
                 parts = str(update.callback_query.data or "").split(":", 2)
-                if parts[:2] not in (["ui", "cancel"], ["ui", "input"]):
+                if parts[:2] not in (["ui", "cancel"], ["ui", "input"], ["ui", "digestinput"]):
                     self.ui.cancel(update)
                 await self.callback(update, context)
             elif update.effective_message and update.effective_message.text:
@@ -452,8 +481,7 @@ class Controller:
                 if len(parts) == 2:
                     self.change(digest_interval_min=parts[1])
                 self.digest.configure(parts[0] == "on", now)
-            enabled = self.digest.preference()["enabled"]
-            await self.ui.command(update, "digest", "")
+            await self.ui.digest_schedule(update)
         elif command == "sample_alert":
             await self.send(
                 update,
@@ -478,7 +506,10 @@ class Controller:
         elif parts[0] == "enrichment" and len(parts) == 2 and parts[1] in ("on", "off", "status"):
             await self.command(update, "enrichment", "" if parts[1] == "status" else parts[1])
         elif parts[0] == "digest" and len(parts) == 2 and parts[1] in ("on", "off", "status"):
-            await self.command(update, "digest", "" if parts[1] == "status" else parts[1])
+            if parts[1] == "status":
+                await self.ui.digest_schedule(update)
+            else:
+                await self.command(update, "digest", parts[1])
         elif parts[0] == "detector":
             snapshot = self.store.snapshot()
             if len(parts) != 4 or parts[3] != str(snapshot.revision):
@@ -527,6 +558,8 @@ class Controller:
             except BadRequest as exc:
                 if "message is not modified" not in str(exc).lower():
                     raise
+        elif parts[0] == "al" and len(parts) == 3 and parts[1] in ("more", "pin", "mute"):
+            await self.ui.alert_action(update, parts[1], parts[2])
         elif parts[0] == "al" and len(parts) >= 4:
             if parts[2] != "BYBIT":
                 await self.command(update, "resetbase")

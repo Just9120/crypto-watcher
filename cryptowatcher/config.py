@@ -118,11 +118,12 @@ class OwnerSettings:
         if not isinstance(self.instrument_profiles, tuple) or any(
             not isinstance(entry, tuple)
             or len(entry) != 2
-            or entry[0] not in MAJOR_INSTRUMENTS
+            or not isinstance(entry[0], str)
+            or instrument_key(entry[0]) != entry[0]
             or not isinstance(entry[1], InstrumentProfile)
             for entry in self.instrument_profiles
         ):
-            raise ConfigError("Invalid major instrument profile")
+            raise ConfigError("Invalid instrument profile")
         if len(dict(self.instrument_profiles)) != len(self.instrument_profiles):
             raise ConfigError("Duplicate instrument profile")
         if self.bybit_category not in ("spot", "linear"):
@@ -176,7 +177,12 @@ class OwnerSettings:
     def instruments(self) -> tuple[str, ...]:
         return self.watchlist or tuple(instrument_key(x, self.bybit_category) for x in self.custom_pairs)
 
+    def can_configure_instrument(self, instrument: str) -> bool:
+        return instrument in MAJOR_INSTRUMENTS or instrument in self.instruments()
+
     def instrument_profile(self, instrument: str) -> InstrumentProfile | None:
+        if not self.can_configure_instrument(instrument):
+            return None
         for key, profile in self.instrument_profiles:
             if instrument == key:
                 return profile
@@ -190,8 +196,8 @@ class OwnerSettings:
         return tuple(tf for tf in self.instrument_timeframes(instrument) if tf in FAST_TIMEFRAMES)
 
     def with_instrument_profile(self, instrument: str, profile: InstrumentProfile) -> OwnerSettings:
-        if instrument not in MAJOR_INSTRUMENTS:
-            raise ConfigError("Instrument profile is available for major instruments")
+        if not self.can_configure_instrument(instrument):
+            raise ConfigError("Настройки доступны для основных и закреплённых инструментов")
         configured = dict(self.instrument_profiles)
         if profile == InstrumentProfile():
             configured.pop(instrument, None)
