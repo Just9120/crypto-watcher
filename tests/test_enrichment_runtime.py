@@ -9,13 +9,12 @@ from cryptowatcher.enrichment_runtime import Enrichment
 from cryptowatcher.events import EventEngine, History, identity
 from cryptowatcher.ingestion import BybitRadar
 from cryptowatcher.market import MarketError
-from cryptowatcher.render import event_text, notification_text
+from cryptowatcher.render import event_text
 from cryptowatcher.source_context import at, save
 from cryptowatcher.storage import Store
 
 from .conftest import update
 from .test_enrichment import NOW, instruments, ticker
-from .test_events import candidate
 from .test_events import window as history
 
 
@@ -227,24 +226,83 @@ async def test_reopened_cards_contain_frozen_enrichment_and_no_future_replacemen
         reader.close()
 
 
-async def test_context_plus_all_timeframes_confirmation_fits_telegram_limit(enriched, store):
-    store.update(store.snapshot().revision, store.snapshot().settings.changed(enrichment_enabled=True))
+async def test_context_plus_all_timeframes_confirmation_fits_telegram_limit(enriched, store, infrastructure):
+    owner = store.snapshot()
+    store.update(
+        owner.revision,
+        owner.settings.changed(
+            enrichment_enabled=True, active_detectors=("price",), alert_detectors=("price",)
+        ),
+    )
     await enriched.work(NOW)
     context = enriched.context("spot/BTCUSDT", NOW)
-    engine = EventEngine(store)
+    controller = Controller(infrastructure, store, enriched.market)
     for tf in ("1m", "3m", "5m", "15m"):
-        engine.observe(
+        controller.engine.observe(
             "spot/BTCUSDT/" + tf, history(tf=tf, close=108), 1e6, 0.01, NOW, live=True, enrichment=context
         )
-    pending = candidate(engine.history)
-    event = engine.history.get("event-head:" + pending["event_ids"][0])
-    text = notification_text(event, pending, NOW + 2000)
+    bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=3)))
+    await controller.delivery.send_due(bot, NOW + 2000)
+    sent = bot.send_message.call_args
+    text = sent.args[1]
     assert "Есть дополнительный контекст деривативов — в подробностях." in text
-    details = event_text(event, NOW + 2000)
-    assert "Funding: 0.01 % · свежий" in details and "Разница Spot/Perpetual:" in details
-    assert "BYBIT_REST_TICKERS" in details
-    assert event["enrichment"] == context
+    assert "✓ Подтверждение · 1m и 3m и 5m и 15m" in text
     assert len(text.encode("utf-16-le")) // 2 < 4096
+
+    more = sent.kwargs["reply_markup"].inline_keyboard[-1][0].callback_data
+    request = update(callback=more)
+    await controller.handle(request, None)
+    request.callback_query.edit_message_text.assert_not_awaited()
+    card = request.effective_message.reply_text.call_args
+    assert "Рост цены" in card.args[0]
+    futures = next(
+        button.callback_data
+        for row in card.kwargs["reply_markup"].inline_keyboard
+        for button in row
+        if button.text == "Фьючерсы"
+    )
+    assert futures.endswith(more.split(":")[-1])
+    with store.db:
+        save(store, "ticker", "linear/BTCUSDT", {**ticker(fundingRate="0.5"), "available_at_ms": NOW + 1})
+    enriched.market.server_now = lambda: NOW + 1
+    before = store.db.total_changes
+    request = update(callback=futures)
+    await controller.handle(request, None)
+    details = request.callback_query.edit_message_text.call_args
+    assert "Funding: 0.01 % · свежий" in details.args[0] and "Разница Spot/Perpetual:" in details.args[0]
+    assert "BYBIT_REST_TICKERS" in details.args[0]
+    assert len(details.args[0].encode("utf-16-le")) // 2 < 4096
+    current = details.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    request = update(callback=current)
+    await controller.handle(request, None)
+    assert "Funding: 50 %" in request.callback_query.edit_message_text.call_args.args[0]
+    assert controller.history.get("event-head:" + more.split(":")[-1])["enrichment"] == context
+    assert store.db.total_changes == before
+
+
+async def test_spot_details_explain_missing_contract_without_showing_a_futures_quote(
+    enriched, store, infrastructure
+):
+    owner = store.snapshot()
+    store.update(owner.revision, owner.settings.changed(enrichment_enabled=True))
+    enriched.market.instruments.pop("linear/BTCUSDT")
+    await enriched.work(NOW)
+    context = enriched.context("spot/BTCUSDT", NOW)
+    assert context["reason"] == "PERPETUAL_MISSING"
+    controller = Controller(infrastructure, store, enriched.market)
+    controller.engine.observe("spot/BTCUSDT/1m", history(), 1e6, 0.01, NOW, live=True, enrichment=context)
+    event = next(event for event in controller.history.events() if event["detector_id"] == "price")
+    request = update(callback="al:more:" + event["event_id"])
+    await controller.handle(request, None)
+    markup = request.effective_message.reply_text.call_args.kwargs["reply_markup"]
+    futures = next(
+        button.callback_data for row in markup.inline_keyboard for button in row if button.text == "Фьючерсы"
+    )
+    request = update(callback=futures)
+    await controller.handle(request, None)
+    reply = request.callback_query.edit_message_text.call_args
+    assert "Не удалось однозначно определить контракт" in reply.args[0] and "Funding:" not in reply.args[0]
+    assert reply.kwargs["reply_markup"].inline_keyboard[0][0].text == "Как это работает"
 
 
 def test_g3_settings_default_off_readback_backup_and_method_change_fail_closed(store, tmp_path):

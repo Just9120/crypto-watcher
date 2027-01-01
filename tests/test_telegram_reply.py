@@ -10,6 +10,7 @@ from telegram.error import NetworkError, TimedOut
 
 from cryptowatcher.bot import Controller
 from cryptowatcher.config import OwnerSettings
+from cryptowatcher.enrichment import metric
 from cryptowatcher.events import EventEngine, History
 from cryptowatcher.market_storage import enable
 from cryptowatcher.render import notification_entities, notification_text
@@ -94,6 +95,41 @@ def test_signal_entities_emphasize_exact_values_with_utf16_and_literal_markup():
     ]
     assert notification_entities("• Изменение цены: неизвестно\nИнтенсивность: nan от порога") == []
     assert "<b>буквальный текст</b> [_]" in text
+
+
+def test_live_alert_entities_and_derivatives_use_real_values_and_freshness(tmp_path):
+    store, engine = population(tmp_path / "alert-format.sqlite3", False, 1)
+    try:
+        event = engine.history.events()[0]
+        options = {"symbol": "COIN0USDT", "source": "fixture", "observed": NOW, "available": NOW}
+        event.update(
+            market_type="linear",
+            direction="DOWN",
+            candle_close=0.0081248,
+            enrichment={
+                "metrics": {
+                    "open_interest_base": metric(1400, unit="BASE", asset="COIN0", cadence=1000, **options),
+                    "funding_rate_pct": metric(0.012, unit="%", cadence=60_000, **options),
+                }
+            },
+        )
+        event["metrics"].update(price_return=-2.5, liquidity_24h=3200)
+        entry = candidate(engine.history)
+        fresh = notification_text(event, entry, NOW + 1000)
+        stale = notification_text(event, entry, NOW + 2000)
+        assert "0,0081248 USDT" in fresh and "3,2 тыс. USDT" in fresh
+        assert "OI — 1,4 тыс. COIN0" in fresh and "OI — нет свежих данных" in stale
+        assert "Funding — +0,012%" in fresh and "Funding — +0,012%" in stale
+        assert "UTC · 2 с назад" in stale
+        assert entity_values(stale, notification_entities(stale)) == [
+            "COIN0USDT   −2,5% · 1m",
+            "2%",
+            "×1",
+            "×3",
+            "3,2 тыс. USDT",
+        ]
+    finally:
+        store.close()
 
 
 async def test_new_alert_entities_are_frozen_across_unknown_ack_and_reopen(tmp_path):

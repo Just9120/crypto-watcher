@@ -724,8 +724,11 @@ class Store:
             )
 
     def muted(self, symbol: str, now: float) -> bool:
+        return self.mute_until(symbol) > now
+
+    def mute_until(self, symbol: str) -> float:
         row = self.db.execute("SELECT mute_until FROM mutes WHERE symbol=?", (symbol,)).fetchone()
-        return bool(row and row[0] > now)
+        return float(row[0]) if row else 0.0
 
     def mute(self, symbol: str, until: float) -> None:
         symbol = instrument_key(symbol) if "/" in symbol else normalize_pair(symbol)

@@ -126,7 +126,10 @@ async def test_digest_unknown_ack_is_terminal_and_next_period_keeps_its_schedule
         saved = digest.history.get("digest-outbox:" + candidate["delivery_id"])
         assert saved["state"] == "UNKNOWN" and saved["attempts"][-1]["acknowledgement"] == "UNKNOWN"
         assert {"text", "snapshot"}.isdisjoint(saved)
-        assert digest.diagnostics()["last_unknown"]["delivery_id"] == candidate["delivery_id"]
+        unknown = digest.diagnostics()["last_unknown"]
+        assert unknown["delivery_id"] == candidate["delivery_id"]
+        assert (unknown["start_ms"], unknown["end_ms"]) == (start, end)
+        assert saved["card"]["event_count"] == 3
         assert digest.preference()["next_end_ms"] == end + 60 * MINUTE
         digest.schedule(end + 60 * MINUTE - 1)
         assert digest.history.count("digest-pending:") == 0

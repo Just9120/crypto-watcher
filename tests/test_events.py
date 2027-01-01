@@ -13,7 +13,7 @@ from telegram.error import Forbidden, NetworkError, RetryAfter, TimedOut
 from cryptowatcher.config import InstrumentProfile, OwnerSettings
 from cryptowatcher.detectors import FORMULAS, Detection, evaluate
 from cryptowatcher.events import EventEngine
-from cryptowatcher.render import event_keyboard, notification_text
+from cryptowatcher.render import notification_text
 from cryptowatcher.sources import Candle
 from cryptowatcher.storage import StateError, Store, encode
 from cryptowatcher.telegram_delivery import TelegramDelivery
@@ -326,16 +326,16 @@ def test_alert_toggle_mute_preserve_all_history(state, muted):
 
 
 @pytest.mark.parametrize(
-    ("market", "price", "direction", "side", "invalidated", "url"),
+    ("market", "price", "direction", "label", "boundary_label", "url"),
     [
-        ("spot", 106, "UP", "лонга", "ниже", "https://www.bybit.com/trade/spot/BTC/USDT"),
-        ("linear", 94, "DOWN", "шорта", "выше", "https://www.bybit.com/trade/usdt/BTCUSDT"),
+        ("spot", 106, "UP", "максимума", "Верхняя", "https://www.bybit.com/trade/spot/BTC/USDT"),
+        ("linear", 94, "DOWN", "минимума", "Нижняя", "https://www.bybit.com/trade/usdt/BTCUSDT"),
     ],
 )
-async def test_real_breakout_alert_invalidation_and_frozen_retry(
-    state, market, price, direction, side, invalidated, url
+async def test_real_breakout_alert_explains_boundary_and_freezes_retry(
+    state, market, price, direction, label, boundary_label, url
 ):
-    from cryptowatcher.render import breakout_scenario, notification_entities
+    from cryptowatcher.render import live_alert_keyboard, notification_entities
 
     snapshot = state.snapshot()
     state.update(
@@ -347,21 +347,16 @@ async def test_real_breakout_alert_invalidation_and_frozen_retry(
     item = candidate(engine.history)
     event = engine.history.events()[0]
     assert event["detector_id"] == "breakout" and event["direction"] == direction
-    assert f"по {price} USDT" in breakout_scenario(event)
     boundary = event["metrics"]["range_high" if direction == "UP" else "range_low"]
-    invalid = {
-        **event,
-        "candle_close": boundary,
-    }
-    assert breakout_scenario(invalid) is None
     transport = TelegramDelivery(
-        state, state.owner_id, notification_text, event_keyboard, emphasis=notification_entities
+        state, state.owner_id, notification_text, live_alert_keyboard, emphasis=notification_entities
     )
     bot = SimpleNamespace(send_message=AsyncMock(side_effect=NetworkError("unknown receipt")))
     await transport.send_due(bot, NOW + 2000)
     first = bot.send_message.await_args
     text = first.args[1]
-    assert f"Сценарий для {side}" in text and f"или {invalidated}" in text
+    assert f"Пробой локального {label}" in text and f"{boundary_label} граница — {boundary:g} USDT" in text
+    assert f"{price} USDT" in text and "Сценарий для" not in text
     assert len(text.encode("utf-16-le")) // 2 < 4096
     assert first.kwargs["entities"]
     assert url in {b.url for row in first.kwargs["reply_markup"].inline_keyboard for b in row}
@@ -1092,6 +1087,8 @@ def test_frozen_formula_replay_and_all_namespaces_backup(state, tmp_path, monkey
 
 
 async def test_compact_notification_full_confirmation_set_and_controls(state):
+    from cryptowatcher.render import live_alert_keyboard
+
     engine = EventEngine(state)
     for tf in ("1m", "3m", "5m", "15m"):
         observe(engine, tf=tf, close=108)
@@ -1102,17 +1099,18 @@ async def test_compact_notification_full_confirmation_set_and_controls(state):
     )
     text = notification_text(event, item, NOW + 2000)
     assert len(text.encode("utf-16-le")) // 2 < 4096
-    assert all(
-        value in text
-        for value in ("Spot USDT", "Интенсивность", "свежее", "Первое уведомление", "подтверждения")
-    )
+    assert all(value in text for value in ("Spot ·", "Интенсивность", "UTC · 2 с назад", "Подтверждение"))
     assert event["event_id"] not in text and "Episode ID" not in text
-    markup = event_keyboard(event)
+    markup = live_alert_keyboard(event)
     assert markup.inline_keyboard[0][0].url.endswith("/BTC/USDT")
-    assert markup.inline_keyboard[1][0].callback_data == "event:" + event["event_id"]
-    assert len(markup.inline_keyboard[1]) == 1
-    assert markup.inline_keyboard[2][0].callback_data == "ui:eventmute:" + event["event_id"]
-    assert markup.inline_keyboard[2][1].callback_data == "ui:eventmore:" + event["event_id"]
+    assert [[button.text for button in row] for row in markup.inline_keyboard] == [
+        ["📈 Открыть на Bybit ↗"],
+        ["📌 Закрепить", "🔕 Заглушить"],
+        ["📋 Подробнее"],
+    ]
+    assert {button.callback_data for row in markup.inline_keyboard[1:] for button in row} == {
+        "al:" + action + ":" + event["event_id"] for action in ("pin", "mute", "more")
+    }
     assert all(
         len(button.callback_data.encode()) <= 64
         for row in markup.inline_keyboard
@@ -1120,7 +1118,7 @@ async def test_compact_notification_full_confirmation_set_and_controls(state):
         if button.callback_data
     )
     bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=1)))
-    transport = TelegramDelivery(state, state.owner_id, notification_text, event_keyboard)
+    transport = TelegramDelivery(state, state.owner_id, notification_text, live_alert_keyboard)
     await transport.send_due(bot, NOW + 2000)
     assert bot.send_message.await_count == 1 and bot.send_message.call_args.args[1] == text
 

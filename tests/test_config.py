@@ -62,7 +62,7 @@ def test_instrument_profiles_round_trip_without_changing_legacy_defaults(store):
 @pytest.mark.parametrize(
     "entries",
     [
-        [["spot/LINKUSDT", {"timeframes": ["1m"]}]],
+        [["not-a-market/LINKUSDT", {"timeframes": ["1m"]}]],
         [["spot/BTCUSDT", {"timeframes": ["30s"]}]],
         [["spot/BTCUSDT", {"timeframes": ["3m", "3m"]}]],
         [["spot/BTCUSDT", {"turnover_spike_min": 1}]],
@@ -72,6 +72,16 @@ def test_instrument_profiles_round_trip_without_changing_legacy_defaults(store):
 def test_invalid_instrument_profiles_are_rejected(entries):
     with pytest.raises(ConfigError):
         OwnerSettings.from_payload({"instrument_profiles": entries})
+
+
+def test_watchlist_profile_is_preserved_but_inactive_after_unpinning():
+    key = "spot/LINKUSDT"
+    pinned = OwnerSettings(watchlist=(key,)).with_instrument_profile(key, InstrumentProfile(("3m",)))
+    assert pinned.instrument_timeframes(key) == ("3m",)
+    unpinned = pinned.changed(watchlist=())
+    restored = OwnerSettings.from_stored(unpinned.payload())
+    assert "1m" in restored.instrument_timeframes(key)
+    assert restored.changed(watchlist=(key,)).instrument_timeframes(key) == ("3m",)
 
 
 def test_auth_checks_user_and_private_chat(infrastructure):

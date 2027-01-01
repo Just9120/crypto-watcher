@@ -2404,8 +2404,14 @@ async def test_persisted_ws_producer_durable_delivery_no_legacy_double_send(
     await controller.deliver(SimpleNamespace(bot=bot))
     bot.send_message.assert_awaited_once()
     text = bot.send_message.call_args.args[1]
-    assert "Совпадение цены и оборота" in text and "свежее" in text and "1m" in text
-    assert "Первое уведомление" in text and "Интенсивность" in text and "Оборот свечи" in text
+    assert "Совпадение цены и оборота" in text and "1m" in text
+    assert "Интенсивность" in text and "Оборот —" in text and "UTC ·" in text
+    assert all(
+        event["source_context"]["alert_candle"]["price_return"] == pytest.approx(100 * (106 / 103 - 1))
+        for event in events
+    )
+    assert all(event["source_context"]["alert_candle"]["turnover_ratio"] > 1 for event in events)
+    assert all(event["source_context"]["alert_candle"]["liquidity_24h"] == 1_000_000 for event in events)
     assert all(e["settings_revision"] == 1 for e in events)
     radar.sources.blocked[stream] = "candle_gap"
     count = len(history_store.events())
