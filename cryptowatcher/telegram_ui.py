@@ -2681,12 +2681,20 @@ class ControlDeck:
             rows = [[("Открыть историю", "ui:history")]]
             back = None
         elif receipt.get("attempts") and not str(receipt.get("state", "")).startswith("DELIVERED"):
+            from datetime import datetime, timezone
+
+            closed = datetime.fromtimestamp(observed / 1000, timezone.utc)
+            close_clock = closed.strftime("%H:%M:%S UTC" if closed.second else "%H:%M UTC")
             first = receipt["attempts"][0].get("send_ms") or receipt["attempts"][0].get("at_ms")
-            first_line = f"\n• Первая попытка — {utc_clock(first)}" if type(first) is int else ""
-            body = f"⚠️ Приём не подтверждён\n{label} · {event['timeframe']}\n\n• Закрытие — {utc_clock(observed)}{first_line}\n• Подтверждения пока нет"
+            first_line = ""
+            if type(first) is int:
+                attempted = datetime.fromtimestamp(first / 1000, timezone.utc).strftime("%H:%M:%S")
+                first_line = f"\n• Первая попытка — {attempted}"
+            body = f"⚠️ Приём не подтверждён\n{label} · {event['timeframe']}\n\n• Закрытие — {close_clock}{first_line}\n• Подтверждения пока нет"
             if receipt.get("state") in ("PENDING", "RETRY", "IN_FLIGHT"):
                 body += "\n\nПеред повторной отправкой радар проверит актуальность сигнала."
             rows = [[("Очередь", "ui:diag:queues"), ("История", "ui:history")]]
+            back = "home"
         else:
             body = f"📨 Доставка\n{label}\n\n{self.history_delivery(event_id)}"
             if decision.get("reason") and not receipt:

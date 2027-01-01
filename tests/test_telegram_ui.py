@@ -194,6 +194,67 @@ async def test_stale_resume_button_does_not_enable_owner_alerts(deck, source):
     assert deck.store.snapshot() == before
 
 
+async def test_unacknowledged_delivery_shows_recorded_attempt_clock_and_returns_to_menu(deck):
+    from datetime import datetime, timezone
+
+    from telegram.error import Forbidden
+
+    from cryptowatcher.events import EventEngine
+
+    from .test_events import selected, window
+
+    closed = int(datetime(2027, 1, 15, 15, tzinfo=timezone.utc).timestamp() * 1000)
+    sent = closed + 10_000
+    deck.change(active_detectors=("breakout",), alert_detectors=("breakout",))
+    deck.store.set_enabled(True)
+    engine = EventEngine(deck.store, selected("breakout"))
+    engine.observe("linear/SOLUSDT/5m", window(closed, "5m", 106), 10_000_000, 0.01, closed, live=True)
+    (event,) = engine.history.events()
+    bot = SimpleNamespace(send_message=AsyncMock(side_effect=Forbidden("private transport detail")))
+    await deck.delivery.send_due(bot, sent)
+    bot.send_message.assert_awaited_once()
+    _, receipt = deck.ui.delivery_record(event["event_id"])
+    assert receipt["state"] == "RETRY" and receipt["attempts"][0]["send_ms"] == sent
+    assert engine.history.get("target:telegram")["state"] == "BLOCKED"
+
+    def button(panel, label):
+        return next(
+            item.callback_data
+            for row in panel.kwargs["reply_markup"].inline_keyboard
+            for item in row
+            if item.text == label
+        )
+
+    async def open_button(panel, label):
+        request = update(callback=button(panel, label))
+        request.effective_message.reply_markup = panel.kwargs["reply_markup"]
+        await deck.handle(request, None)
+        return (
+            request.callback_query.edit_message_text.await_args
+            or request.effective_message.reply_text.await_args
+        )
+
+    request = update("/event " + event["event_id"])
+    await deck.handle(request, None)
+    details = await open_button(request.effective_message.reply_text.await_args, "Ещё")
+    panel = await open_button(details, "Доставка")
+    assert panel.args[0] == (
+        "⚠️ Приём не подтверждён\nSOLUSDT · Perpetual · 5m\n\n"
+        "• Закрытие — 15:00 UTC\n• Первая попытка — 15:00:10\n• Подтверждения пока нет\n\n"
+        "Перед повторной отправкой радар проверит актуальность сигнала."
+    )
+    assert [[item.text for item in row] for row in panel.kwargs["reply_markup"].inline_keyboard] == [
+        ["Очередь", "История"],
+        ["← В меню"],
+    ]
+    assert button(panel, "← В меню") == "ui:home"
+    menu = await open_button(panel, "← В меню")
+    assert menu.args[0].startswith("📡 CryptoWatcher")
+    assert deck.ui.delivery_record(event["event_id"])[1] == receipt
+    assert engine.history.get("target:telegram")["state"] == "BLOCKED"
+    bot.send_message.assert_awaited_once()
+
+
 async def test_digest_refresh_back_and_period_prompt_preserve_preferences(deck):
     from cryptowatcher.events import EventEngine
 
