@@ -134,20 +134,33 @@ class ControlDeck:
         summary = self.history_delivery(event_id)
         if sent:
             metrics = event["metrics"]
-            price = []
-            if "price_return" in metrics:
-                price.append("Цена " + self.signed(metrics["price_return"]) + "%")
-            if "turnover_ratio" in metrics:
-                price.append("оборот ×" + amount(metrics["turnover_ratio"]).replace(".", ","))
+            candle = (event.get("source_context") or {}).get("alert_candle") or {}
+            change = metrics.get("price_return", candle.get("price_return"))
+            turnover = metrics.get("turnover_ratio", candle.get("turnover_ratio"))
+            figures = []
+            if type(change) in (int, float):
+                figures.append(f"Цена {self.signed(change)}%")
+            if type(turnover) in (int, float):
+                figures.append(f"{'оборот' if figures else 'Оборот'} ×{local_amount(turnover)}")
             lines = [
                 f"{self.event_marker(event)} {title}",
-                f"{FAMILY[event['detector_id']]} · {event['timeframe']} · {stamp}",
+                f"{self.history_title(event)} · {event['timeframe']} · {stamp}",
                 "",
-                f"• Закрытие — {amount(event.get('candle_close', event['reference_price'])).replace('.', ',')} USDT",
             ]
-            if price:
-                lines.append("• " + " · ".join(price))
-            lines.extend(["", "✓ Отправка разрешена", "✓ " + summary])
+            close = event.get("candle_close")
+            if type(close) in (int, float):
+                lines.append(f"• Закрытие — {local_amount(close)} USDT")
+            if figures:
+                lines.append("• " + " · ".join(figures))
+            if receipt.get("event_id", event_id) == event_id:
+                context = receipt.get("card_context") or {}
+                timeframes = context.get("timeframes") or ()
+                confirmed = [tf for tf in TIMEFRAMES if tf in timeframes]
+                if confirmed:
+                    lines.append("• Подтверждение на " + " и ".join(confirmed))
+            if lines[-1]:
+                lines.append("")
+            lines.extend(["✓ Отправка разрешена", "✓ " + summary])
             body = "\n".join(lines)
             extra = ":" + token if token else ""
             rows = [
@@ -1707,15 +1720,21 @@ class ControlDeck:
     def event_marker(event: dict[str, Any]) -> str:
         return {"UP": "🟢", "DOWN": "🔴"}.get(event.get("direction", ""), "🟡")
 
+    @staticmethod
+    def history_title(event: dict[str, Any]) -> str:
+        detector = event["detector_id"]
+        names = {
+            ("breakout", "UP"): "Пробой максимума",
+            ("breakout", "DOWN"): "Пробой минимума",
+            ("price", "UP"): "Рост цены",
+            ("price", "DOWN"): "Снижение цены",
+        }
+        return names.get((detector, event.get("direction", "")), FAMILY[detector])
+
     def history_metric(self, event: dict[str, Any]) -> str:
         detector = event["detector_id"]
         metrics = event["metrics"]
-        names = {"turnover": "Всплеск оборота", "volatility": "Расширение диапазона"}
-        title = names.get(detector, FAMILY[detector])
-        if detector == "breakout":
-            title = "Пробой максимума" if event.get("direction") == "UP" else "Пробой минимума"
-        if detector == "price":
-            title = "Рост цены" if event.get("direction") == "UP" else "Снижение цены"
+        title = self.history_title(event)
         if detector == "turnover" and "turnover_ratio" in metrics:
             return f"{title} · ×{amount(metrics['turnover_ratio']).replace('.', ',')}"
         if "price_return" in metrics:
@@ -1793,6 +1812,8 @@ class ControlDeck:
             return
         page_size = 6
         paginated = len(entries) > page_size or offset > 0
+        if paginated:
+            entries.sort(key=lambda entry: (not entry[0].startswith("spot/"), entry[0]))
         title = (
             f"🔕 Заглушения · {offset // page_size + 1} из {(len(entries) + page_size - 1) // page_size}"
             if paginated

@@ -835,6 +835,121 @@ async def test_mutes_pages_expose_all_saved_instruments_and_explicit_unmute(deck
     assert deck.store.muted("spot/COIN12USDT", time.time()) and deck.store.snapshot() == before
 
 
+@pytest.mark.parametrize(("symbol", "label"), [("spot/ETHUSDT", "ETH"), ("linear/XRPUSDT", "Снять для XRP")])
+async def test_mixed_market_mutes_follow_figma_order_and_keep_market_identity(
+    deck, monkeypatch, symbol, label
+):
+    now = 1_800_000_000 // 86_400 * 86_400 + 15 * 3600
+    monkeypatch.setattr("cryptowatcher.telegram_ui.time.time", lambda: now)
+    entries = {
+        "spot/ADAUSDT": now + 3600,
+        "spot/BTCUSDT": now + 3600,
+        "spot/ETHUSDT": now + 7200,
+        "spot/LINKUSDT": now + 7200,
+        "linear/SOLUSDT": now + 10_800,
+        "linear/SUIUSDT": now + 10_800,
+        "linear/XRPUSDT": now + 3600,
+    }
+    for key, expiry in reversed(tuple(entries.items())):
+        deck.store.mute(key, expiry)
+    first = update(callback="ui:mutes")
+    await deck.handle(first, None)
+    shown = first.callback_query.edit_message_text.await_args
+    assert shown.args[0].splitlines()[2:5] == [
+        "• ADA и BTC · Spot до 16:00 UTC",
+        "• ETH и LINK · Spot до 17:00 UTC",
+        "• SOL и SUI · Perpetual до 18:00 UTC",
+    ]
+    assert [[button.text for button in row] for row in shown.kwargs["reply_markup"].inline_keyboard] == [
+        ["ADA", "BTC"],
+        ["ETH", "LINK"],
+        ["SOL", "SUI"],
+        ["Следующие →"],
+        ["← Уведомления"],
+    ]
+    second = update(callback=callback_button(first, "ui:mutespage:6:"))
+    await deck.handle(second, None)
+    page_two = second.callback_query.edit_message_text.await_args
+    assert "• XRP · Perpetual до 16:00 UTC" in page_two.args[0]
+    assert [[button.text for button in row] for row in page_two.kwargs["reply_markup"].inline_keyboard] == [
+        ["Снять для XRP"],
+        ["← Предыдущие"],
+        ["← Уведомления"],
+    ]
+    returned = update(callback=callback_button(second, "ui:mutespage:0:"))
+    await deck.handle(returned, None)
+    assert returned.callback_query.edit_message_text.await_args.args[0] == shown.args[0]
+
+    source = returned.callback_query.edit_message_text.await_args if symbol.startswith("spot/") else page_two
+    target = next(
+        button.callback_data
+        for row in source.kwargs["reply_markup"].inline_keyboard
+        for button in row
+        if button.text == label
+    )
+    request = update(callback=target)
+    await deck.handle(request, None)
+    removed = request.callback_query.edit_message_text.await_args.args[0]
+    assert (
+        removed
+        == f"🔔 Заглушение снято\n\n{symbol.split('/')[1]} · {'Spot' if symbol.startswith('spot/') else 'Perpetual'}\n\nНастройки остальных пар сохранены."
+    )
+    assert {key: deck.store.mute_until(key) for key in entries} == {**entries, symbol: 0}
+
+
+@pytest.mark.parametrize("with_context", [True, False])
+async def test_delivered_breakout_history_shows_stored_candle_and_confirmation_details(deck, with_context):
+    from cryptowatcher.events import EventEngine
+    from cryptowatcher.telegram_views import utc_clock
+
+    from .test_events import NOW, window
+
+    deck.change(active_detectors=("breakout",), alert_detectors=("breakout",), watchlist=("linear/SOLUSDT",))
+    engine = EventEngine(deck.store)
+    key = "linear/SOLUSDT"
+    for tf, close in (("15m", 102), ("5m", 104.82)):
+        candles = window(NOW, tf, close, turnover=1480)
+        source, enrichment = deck.observation_context(key + "/" + tf, NOW, candles)
+        engine.observe(
+            key + "/" + tf,
+            candles,
+            1e6,
+            0.01,
+            NOW,
+            live=True,
+            source_context=source if with_context else None,
+            enrichment=enrichment,
+        )
+    bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=10)))
+    await deck.delivery.send_due(bot, NOW + 12_000)
+    bot.send_message.assert_awaited_once()
+    event = next(item for item in deck.history.events() if item["timeframe"] == "5m")
+    decision, receipt = deck.ui.delivery_record(event["event_id"])
+    assert receipt["event_id"] == event["event_id"]
+    assert set(receipt["card_context"]["timeframes"]) == {"5m", "15m"}
+    if not with_context:
+        # Deliveries made before the card metadata existed remain readable.
+        receipt.pop("card_context")
+        deck.history.put("outbox:telegram:" + decision["delivery_id"], receipt)
+
+    history = update("🗂 История")
+    await deck.handle(history, None)
+    button = callback_button(history, "ui:open:" + event["event_id"] + ":")
+    opened = update(callback=button)
+    await deck.handle(opened, None)
+    shown = opened.callback_query.edit_message_text.await_args
+    assert f"Пробой максимума · 5m · {utc_clock(NOW)}" in shown.args[0]
+    assert "• Закрытие — 104,82 USDT" in shown.args[0]
+    assert "Telegram подтвердил приём за 12 с" in shown.args[0]
+    assert ("• Цена +4,82% · оборот ×3,7" in shown.args[0]) is with_context
+    assert ("• Подтверждение на 5m и 15m" in shown.args[0]) is with_context
+    assert [[button.text for button in row] for row in shown.kwargs["reply_markup"].inline_keyboard] == [
+        ["Показатели", "Доставка"],
+        ["📌 Закрепить", "🔕 Заглушить"],
+        ["← История"],
+    ]
+
+
 def test_notification_separates_old_settings_from_expired_confirmations(deck):
     from copy import deepcopy
 
